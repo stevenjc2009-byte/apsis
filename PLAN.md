@@ -1724,8 +1724,24 @@ no way to catch, plus the repository work 11.4 had deliberately left alone.
   devkitARM tree whose sources are compiled under MSYS2 and whose asset pipeline is
   POSIX shell and Python). README gained the pause menu, the overwrite prompt, the
   licence section and the corrected test count.
-- `[~]` **12.2 — The default craft's roll, and the 3.8 km break-up.** Split by the
+- `[x]` **12.2 — The default craft's roll, and the 3.8 km break-up.** Split by the
   evidence, which did not agree with the report.
+
+  **The roll is fixed, and it took two attempts.** `craftBodyZeroSpin` kills the
+  angular velocity and leaves the linear velocity alone; `world.c` calls it for any
+  craft whose lowest hull point is within `touch_clear` (0.50 m) of the terrain.
+  Ground contact is the ONLY condition, and the throttle deliberately is not one —
+  the first version gated on `!craftBodyCommanded` as well, on the reasonable theory
+  that the pad was the culprit, and the measurement killed it: the pad then read a
+  clean **+0.0 °/s** while the craft still left the ground at **−1.4 °/s** and held
+  −1.4 unchanged from t=8 s to t=55 s. Constant spin under thrust means thrust
+  imparts no torque; the whole of it is one impulse at the instant the hull breaks
+  contact, which happens with the throttle already open and is therefore exactly the
+  moment a throttle-zero rule cannot reach.
+  **Measured after:** **0.0 °/s** at t=4, 6, 8, 15, 25, 45 and 55 s, through to
+  21,995 m and 1,011 m/s, `brk 0` throughout, `st+0` and `gim +0.0` the whole way.
+  Host suite still 2,216 passed, 0 failed. **What it costs:** a craft cannot begin to
+  topple while it is still touching the ground — steve's call, taken 2026-08-19.
   **The break-up does not reproduce.** A host probe integrated the whole ascent
   through the game's own `sim/aero.c` and `sim/damage.c`: worst joint load anywhere
   **98,069.8 N** at liftoff against the 4,000,000 N `joint_strength` — a 41× margin —
@@ -1738,16 +1754,24 @@ no way to catch, plus the repository work 11.4 had deliberately left alone.
   **+1.0 °/s** at t=7 s just after throttle-up, +1.0 at 17 s, +1.0 at 46 s, **+1.1**
   at 54 s. So roughly 1 °/s is imparted around liftoff and then conserved, because
   nothing damps it — about 60° of visible tilt over a minute's ascent.
-  **Left open deliberately.** Every candidate fix (spawn the body at rest, add a
-  launch clamp, add angular damping, zero the spin while landed at zero throttle)
-  changes how the rocket feels to fly, and that is steve's call, not an
-  implementation detail.
-- `[~]` **12.5 / 12.6 — Repository and release.** `git init` done, `core.autocrlf`
-  turned off locally and the index rebuilt through `.gitattributes` so the first
-  commit is 332 files and 4.1 MB with no CRLF churn. **Blocked at the GitHub step:**
-  creating the remote requires choosing public or private, which is steve's decision.
-  The release and the QR both hang off it — `tools/gen_qr.py` needs the real asset
-  URL, and a guessed one would scan perfectly and lead nowhere.
+  **The choice of fix was his, not mine**, because every candidate — spawn the body
+  at rest, add a launch clamp, add angular damping, hold the spin at zero on the
+  ground — changes how the rocket feels to fly. He picked the ground-contact hold on
+  2026-08-19, and picked again when the first measurement showed the kick arrives
+  under throttle.
+- `[x]` **12.5 — Repository.** `git init`, `core.autocrlf` turned off locally and the
+  index rebuilt through `.gitattributes` so the first commit is 332 files and 4.1 MB
+  with no CRLF churn. Secret scan clean — the one grep hit was the word "secretly" in
+  a comment at `source/scene/spike.c:40`. **Public**, by his decision:
+  <https://github.com/stevenjc2009-byte/apsis>.
+- `[x]` **12.6 — Release v1.0.0.** Tagged `v1.0.0` and published with `apsis.cia`
+  (754,624 B) and `apsis.3dsx` (625,540 B) attached.
+  **The QR is real and was proven twice.** `tools/gen_qr.py` was run on the actual
+  asset URL and produced a version-8, 49×49-module, 732×732 px `gfx/qr.png`; OpenCV's
+  `QRCodeDetector` decoded it back to that exact string. Then the URL itself was
+  fetched: **HTTP 200, 754,624 bytes, MD5 `de01d627…` identical to the local
+  `apsis.cia`**. Decoding the image alone would only have proved the generator works;
+  fetching the URL is what proves the QR leads somewhere.
 
 ---
 
