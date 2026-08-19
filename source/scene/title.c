@@ -12,14 +12,21 @@
 #include "gfx/screen.h"
 #include "gfx/text.h"
 #include "gfx/vertex.h"
+#include "net/updater.h"
+#include "sim/version.h"
+
+#include <stdio.h>
+#include <string.h>
 
 
-// Background stars, the wordmark, the subtitle, three menu rows and the hint line.
-// Worst case is 96 star quads plus about 70 glyph quads plus 4 panel quads — 1,020
-// vertices. 1,536 is that with room for a longer menu, and at 20 bytes a vertex the
-// whole buffer is 30 KB of linear memory, which is nothing against the 2.46 MB the
-// 9.4 audit measured for the game.
-#define MAX_VERTS   1536
+// Background stars, the wordmark, the subtitle, four menu rows and the hint line.
+// Worst case is no longer the menu — it is the UPDATE PANEL, which replaces the menu
+// text with a header, two version rows, up to three wrapped lines of message, a percent
+// readout and a hint: about 190 glyphs at six vertices each, on top of the backdrop, the
+// 96 stars and three panel rectangles. That is roughly 1,730, so 1,536 is no longer
+// enough and 2,048 is, with room left over. At 20 bytes a vertex the whole buffer is
+// 40 KB of linear memory, against the 2.46 MB the 9.4 audit measured for the game.
+#define MAX_VERTS   2048
 
 #define STAR_COUNT  96
 
@@ -40,8 +47,14 @@
 #define SHADE_G     0.573f
 #define SHADE_B     0.620f
 
-// The three rows, in the order they are drawn and selected.
-#define MENU_COUNT  3
+// BRANDING.md's amber, used here only for a failed update — the one thing on this
+// screen the player has to notice rather than read.
+#define HAZARD_R    0.941f
+#define HAZARD_G    0.706f
+#define HAZARD_B    0.161f
+
+// The four rows, in the order they are drawn and selected.
+#define MENU_COUNT  4
 
 // Layout. Pixels, top-left origin, +y DOWN — gfx/text.h's convention, which it shares
 // with sim/uilayout and gfx/uidraw, so nothing on this screen needs a second frame of
@@ -53,22 +66,59 @@
 #define WORDMARK_SCALE 3.0f
 #define SUBTITLE_Y     70.0f
 #define SUBTITLE_SCALE 1.0f
-#define MENU_TOP_Y     116.0f
-#define MENU_STEP_Y    30.0f
+// A fourth row did not fit under the old 116/30 ladder: the last row would have started
+// at 206 and, at scale 2, run to 222 — through the hint line at 220. Tightened to
+// 108/27, which puts the rows at 108/135/162/189 and the last one's baseline at 205.
+#define MENU_TOP_Y     108.0f
+#define MENU_STEP_Y    27.0f
 #define MENU_SCALE     2.0f
 #define HINT_Y         220.0f
 #define HINT_SCALE     1.0f
 
 // The selection bar. Full width of the text plus this much breathing room each side,
-// so a 3-letter row and a 5-letter row look like the same control.
+// so a 3-letter row and a 6-letter row look like the same control.
 #define BAR_PAD_X      10.0f
 #define BAR_PAD_Y      3.0f
 
-static const char *const s_menu[MENU_COUNT] = { "FLY", "BUILD", "QUIT" };
+// --- the update panel ------------------------------------------------------------
+//
+// A mode of this scene rather than a scene of its own — see title.h. It covers the menu
+// but not the star field, so the screen still reads as the title screen with something
+// open on it rather than as a different place.
+#define PANEL_X        26.0f
+#define PANEL_Y        86.0f
+#define PANEL_W        348.0f
+#define PANEL_H        124.0f
+#define PANEL_ALPHA    0.94f
 
+#define PANEL_HEAD_Y   94.0f
+#define PANEL_HEAD_SC  2.0f
+#define PANEL_ROW_Y    120.0f   // "INSTALLED" row
+#define PANEL_ROW_STEP 11.0f
+#define PANEL_MSG_Y    148.0f
+#define PANEL_ROW_SC   1.0f
+
+// The message is one line from the updater and can be a curl error of any length, so it
+// is wrapped rather than clipped. Three lines of 46 characters at scale 1 is 276 px of
+// the panel's 348 — wide enough for every message in net/updater.c and for
+// curl_easy_strerror's longest, and short enough that the wrap never touches the frame.
+#define PANEL_MSG_COLS 46
+#define PANEL_MSG_ROWS 3
+
+#define PANEL_BAR_Y    186.0f
+#define PANEL_BAR_H    6.0f
+#define PANEL_BAR_INSET 14.0f
+
+static const char *const s_menu[MENU_COUNT] = { "FLY", "BUILD", "UPDATE", "QUIT" };
+
+// UPDATE has no TitleChoice of its own: choosing it opens the panel here instead of
+// handing control back to main.c, so its entry is TITLE_NONE and the row is special-
+// cased in titleUpdate. TITLE_RELAUNCH is reached from inside the panel, not from a row.
 static const TitleChoice s_menuChoice[MENU_COUNT] = {
-	TITLE_FLY, TITLE_BUILD, TITLE_QUIT
+	TITLE_FLY, TITLE_BUILD, TITLE_NONE, TITLE_QUIT
 };
+
+#define MENU_ROW_UPDATE 2
 
 static int             s_locProjection;
 
@@ -77,6 +127,10 @@ static int     s_used;
 
 static int         s_sel;
 static TitleChoice s_choice;
+
+// True while the update panel is open. Cleared by titleInit, so re-entering the title
+// after a flight always comes back to the menu.
+static bool s_panel;
 
 // The star field is generated once, at init, from a fixed seed — same reasoning as
 // scene/spike.c's: a title screen whose stars move between runs cannot be compared
@@ -190,6 +244,7 @@ bool titleInit(void)
 
 	s_sel    = 0;
 	s_choice = TITLE_NONE;
+	s_panel  = false;
 	s_used   = 0;
 	return true;
 }
@@ -208,6 +263,64 @@ void titleExit(void)
 // Update
 // ---------------------------------------------------------------------------
 
+// What A does on the panel, given where the updater has got to. Returns false when
+// there is nothing for A to do — while the worker is busy, and when the updater could
+// not start at all.
+static bool panelActionAvailable(void)
+{
+	if (!updaterAvailable() || updaterBusy())
+		return false;
+	return true;
+}
+
+// One frame of the update panel. Split out so titleUpdate reads as "menu, or panel"
+// rather than as one function with two jobs interleaved.
+static void panelUpdate(u32 down)
+{
+	const UpdateState state = updaterState();
+
+	// B leaves — except while the worker owns the job. A download cancelled halfway
+	// leaves a half-written title on the SD card that the player then has to find and
+	// delete through Data Management, so the way out is simply not offered.
+	if ((down & KEY_B) && !updaterBusy()) {
+		s_panel = false;
+		audioPlay(AUDIO_SND_UI_OK);
+		return;
+	}
+
+	if (!(down & KEY_A) || !panelActionAvailable())
+		return;
+
+	switch (state) {
+	case UPDATE_AVAILABLE:
+		audioPlay(AUDIO_SND_UI_OK);
+		updaterStartInstall();
+		break;
+
+	case UPDATE_DONE:
+		// The install has already happened; this points the chainloader at it and asks
+		// main.c to fall out of the loop. Nothing else may run after this — see
+		// net/updater.h's updaterRelaunch.
+		audioPlay(AUDIO_SND_UI_OK);
+		updaterRelaunch();
+		s_choice = TITLE_RELAUNCH;
+		break;
+
+	default:
+		// IDLE, UP_TO_DATE and FAILED all mean "ask again". A failed check that the
+		// player can simply retry is most of what goes wrong here — wifi that was not
+		// up yet, an access point that wanted a login page.
+		audioPlay(AUDIO_SND_UI_OK);
+		updaterStartCheck();
+		break;
+	}
+}
+
+bool titleUpdatePanelOpen(void)
+{
+	return s_panel;
+}
+
 void titleUpdate(float dt)
 {
 	(void)dt;
@@ -217,6 +330,11 @@ void titleUpdate(float dt)
 
 	const u32 down = hidKeysDown();
 
+	if (s_panel) {
+		panelUpdate(down);
+		return;
+	}
+
 	// D-pad and circle pad both move the highlight. The circle pad is read through
 	// hidKeysDown's KEY_C* aliases rather than the analogue position, so a held stick
 	// steps once — a menu that scrolls at 60 rows a second is unusable, and that is
@@ -225,14 +343,22 @@ void titleUpdate(float dt)
 	                 ((down & (KEY_UP   | KEY_CSTICK_UP   | KEY_CPAD_UP))   ? 1 : 0);
 
 	if (step) {
-		// Wraps, because three rows on a screen with no scrollbar read as a ring, and
+		// Wraps, because four rows on a screen with no scrollbar read as a ring, and
 		// a player holding down at QUIT expecting FLY is not making a mistake.
 		s_sel = (s_sel + step + MENU_COUNT) % MENU_COUNT;
 		audioPlay(AUDIO_SND_UI_TICK);
 	}
 
 	if (down & KEY_A) {
-		s_choice = s_menuChoice[s_sel];
+		if (s_sel == MENU_ROW_UPDATE) {
+			// Opening the panel starts the check. The player asked the question by
+			// choosing UPDATE; making them press A a second time to actually ask it
+			// would be a step that exists only because the code is in two parts.
+			s_panel = true;
+			updaterStartCheck();
+		} else {
+			s_choice = s_menuChoice[s_sel];
+		}
 		audioPlay(AUDIO_SND_UI_OK);
 	}
 
@@ -247,6 +373,82 @@ void titleUpdate(float dt)
 TitleChoice titleChoice(void)
 {
 	return s_choice;
+}
+
+// ---------------------------------------------------------------------------
+// The update panel's text
+// ---------------------------------------------------------------------------
+
+// One line of `text` starting at `from`, at most `cols` characters, broken on a space
+// where there is one. Returns the index to start the next line at, which skips the space
+// that was broken on so it does not open the following line. Returns `from` unchanged
+// only when there is nothing left, which is what ends the caller's loop.
+static size_t wrapLine(const char *text, size_t from, size_t cols,
+                       char *out, size_t outSize)
+{
+	const size_t length = strlen(text);
+	out[0] = '\0';
+
+	if (from >= length)
+		return from;
+
+	size_t take = length - from;
+	if (take > cols)
+		take = cols;
+
+	// Only look for a space when the line is actually being cut. A line that fits ends
+	// at the end of the string and must not be shortened to the last space in it.
+	if (from + take < length) {
+		size_t brk = take;
+		while (brk > 0 && text[from + brk] != ' ')
+			brk--;
+		if (brk > 0)
+			take = brk;
+	}
+
+	if (take + 1 > outSize)
+		take = outSize - 1;
+
+	memcpy(out, text + from, take);
+	out[take] = '\0';
+
+	size_t next = from + take;
+	while (text[next] == ' ')
+		next++;
+	return next;
+}
+
+// The short label above the message — what state the updater is in, in the player's
+// words rather than the enum's.
+static const char *panelStateLabel(UpdateState state)
+{
+	switch (state) {
+	case UPDATE_IDLE:        return "READY";
+	case UPDATE_CHECKING:    return "CHECKING";
+	case UPDATE_UP_TO_DATE:  return "UP TO DATE";
+	case UPDATE_AVAILABLE:   return "UPDATE AVAILABLE";
+	case UPDATE_DOWNLOADING: return "DOWNLOADING";
+	case UPDATE_INSTALLING:  return "INSTALLING";
+	case UPDATE_DONE:        return "INSTALLED";
+	case UPDATE_FAILED:      return "FAILED";
+	}
+	return "";
+}
+
+// What the bottom line of the panel offers, which is the only thing telling the player
+// that A does something different in each state.
+static const char *panelHint(UpdateState state)
+{
+	if (!updaterAvailable())
+		return "B BACK";
+	if (updaterBusy())
+		return "PLEASE WAIT";
+
+	switch (state) {
+	case UPDATE_AVAILABLE: return "A INSTALL   B BACK";
+	case UPDATE_DONE:      return "A RESTART INTO THE NEW VERSION";
+	default:               return "A CHECK AGAIN   B BACK";
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -291,10 +493,38 @@ void titleDraw(void)
 		pushRect(s_starX[i], s_starY[i], 1.0f, 1.0f,
 		         STAR_R, STAR_G, STAR_B, s_starA[i]);
 
-	// The selection bar, behind the row it belongs to. Orbit teal at low alpha rather
-	// than an outline: an outline at this size is one pixel wide and disappears on a
-	// 3-inch panel, which is the same reason gfx/uidraw.c fills its selected cells.
-	{
+	if (s_panel) {
+		// The panel body, near-opaque VOID so the stars behind it do not read through
+		// the text. Not fully opaque: a hair of the star field showing through the
+		// corners is what makes it look like a panel on this screen rather than a
+		// screen of its own.
+		pushRect(PANEL_X, PANEL_Y, PANEL_W, PANEL_H,
+		         VOID_R, VOID_G, VOID_B, PANEL_ALPHA);
+
+		// A one-pixel ORBIT rule under the header, which is all the separation two
+		// rows of 8 px text need at this size.
+		pushRect(PANEL_X + PANEL_BAR_INSET, PANEL_Y + 26.0f,
+		         PANEL_W - PANEL_BAR_INSET * 2.0f, 1.0f,
+		         ORBIT_R, ORBIT_G, ORBIT_B, 0.55f);
+
+		// The progress bar, drawn only when the updater has a real percentage. A bar
+		// invented from an unknown length would be a lie about how long this takes.
+		const int progress = updaterProgress();
+		if (progress >= 0) {
+			const float bx = PANEL_X + PANEL_BAR_INSET;
+			const float bw = PANEL_W - PANEL_BAR_INSET * 2.0f;
+			const float pct = (progress > 100 ? 100.0f : (float)progress) * 0.01f;
+
+			pushRect(bx, PANEL_BAR_Y, bw, PANEL_BAR_H,
+			         SHADE_R, SHADE_G, SHADE_B, 0.30f);
+			if (pct > 0.0f)
+				pushRect(bx, PANEL_BAR_Y, bw * pct, PANEL_BAR_H,
+				         ORBIT_R, ORBIT_G, ORBIT_B, 0.90f);
+		}
+	} else {
+		// The selection bar, behind the row it belongs to. Orbit teal at low alpha rather
+		// than an outline: an outline at this size is one pixel wide and disappears on a
+		// 3-inch panel, which is the same reason gfx/uidraw.c fills its selected cells.
 		const float y = MENU_TOP_Y + MENU_STEP_Y * (float)s_sel;
 		const float w = textWidth(s_menu[s_sel], MENU_SCALE);
 		const float h = (float)textHeight(MENU_SCALE);
@@ -327,24 +557,116 @@ void titleDraw(void)
 		                   ORBIT_R, ORBIT_G, ORBIT_B, 1.0f,
 		                   &s_vbo[s_used], MAX_VERTS - s_used);
 
-		for (int i = 0; i < MENU_COUNT; i++) {
-			const bool on = (i == s_sel);
-			s_used += textDraw(s_menu[i],
+		if (s_panel) {
+			const UpdateState state = updaterState();
+			const bool failed = (state == UPDATE_FAILED);
+
+			// Header. The state, not the word "UPDATE" — the player already knows
+			// which panel they opened, and what they came to find out is the answer.
+			const char *const head = panelStateLabel(state);
+			s_used += textDraw(head,
 			                   ((float)APSIS_TOP_W -
-			                    textWidth(s_menu[i], MENU_SCALE)) * 0.5f,
-			                   MENU_TOP_Y + MENU_STEP_Y * (float)i, MENU_SCALE,
-			                   APSIS_TOP_H,
-			                   on ? STAR_R : SHADE_R,
-			                   on ? STAR_G : SHADE_G,
-			                   on ? STAR_B : SHADE_B, 1.0f,
+			                    textWidth(head, PANEL_HEAD_SC)) * 0.5f,
+			                   PANEL_HEAD_Y, PANEL_HEAD_SC, APSIS_TOP_H,
+			                   failed  ? HAZARD_R : ORBIT_R,
+			                   failed  ? HAZARD_G : ORBIT_G,
+			                   failed  ? HAZARD_B : ORBIT_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+
+			// The two version rows. INSTALLED is always known; NEWEST only once a
+			// check has come back, and a row reading "NEWEST" with nothing after it
+			// would look like a bug rather than like a question not yet asked.
+			char row[64];
+			snprintf(row, sizeof(row), "INSTALLED  %s", APSIS_VERSION);
+			s_used += textDraw(row, PANEL_X + PANEL_BAR_INSET, PANEL_ROW_Y,
+			                   PANEL_ROW_SC, APSIS_TOP_H,
+			                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+
+			if (updaterLatestVersion()[0] != '\0') {
+				snprintf(row, sizeof(row), "NEWEST     %s", updaterLatestVersion());
+				s_used += textDraw(row, PANEL_X + PANEL_BAR_INSET,
+				                   PANEL_ROW_Y + PANEL_ROW_STEP,
+				                   PANEL_ROW_SC, APSIS_TOP_H,
+				                   STAR_R, STAR_G, STAR_B, 1.0f,
+				                   &s_vbo[s_used], MAX_VERTS - s_used);
+			}
+
+			// The message, wrapped. An updater that could not start at all never sets
+			// one, so that case gets its own line rather than an empty panel — this is
+			// what a .3dsx build shows, every time, and "nothing happened" would be
+			// the worst possible way to report it.
+			const char *const msg =
+				updaterAvailable()
+					? updaterMessage()
+					: "UPDATES NEED THE CIA BUILD ON A CONSOLE RUNNING CFW";
+
+			size_t at = 0;
+			for (int line = 0; line < PANEL_MSG_ROWS; line++) {
+				char wrapped[PANEL_MSG_COLS + 1];
+				const size_t next = wrapLine(msg, at, PANEL_MSG_COLS,
+				                             wrapped, sizeof(wrapped));
+				if (next == at)
+					break;
+				at = next;
+
+				s_used += textDraw(wrapped, PANEL_X + PANEL_BAR_INSET,
+				                   PANEL_MSG_Y + (float)line * PANEL_ROW_STEP,
+				                   PANEL_ROW_SC, APSIS_TOP_H,
+				                   failed ? HAZARD_R : SHADE_R,
+				                   failed ? HAZARD_G : SHADE_G,
+				                   failed ? HAZARD_B : SHADE_B, 1.0f,
+				                   &s_vbo[s_used], MAX_VERTS - s_used);
+			}
+
+			// The percentage, right-aligned over its own bar so the number and the
+			// fill can never disagree about where they came from.
+			const int progress = updaterProgress();
+			if (progress >= 0) {
+				snprintf(row, sizeof(row), "%d%%", progress);
+				s_used += textDraw(row,
+				                   PANEL_X + PANEL_W - PANEL_BAR_INSET -
+				                       textWidth(row, PANEL_ROW_SC),
+				                   PANEL_BAR_Y - 11.0f, PANEL_ROW_SC, APSIS_TOP_H,
+				                   STAR_R, STAR_G, STAR_B, 1.0f,
+				                   &s_vbo[s_used], MAX_VERTS - s_used);
+			}
+
+			const char *const phint = panelHint(state);
+			s_used += textDraw(phint,
+			                   ((float)APSIS_TOP_W -
+			                    textWidth(phint, HINT_SCALE)) * 0.5f,
+			                   HINT_Y, HINT_SCALE, APSIS_TOP_H,
+			                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+		} else {
+			for (int i = 0; i < MENU_COUNT; i++) {
+				const bool on = (i == s_sel);
+
+				// UPDATE greys out when the updater could not bring its services up —
+				// the .3dsx case, where installing a title is not something the
+				// process has the rights to do. It is still selectable, because the
+				// panel is where the reason is explained.
+				const bool dim = (i == MENU_ROW_UPDATE) && !updaterAvailable();
+
+				s_used += textDraw(s_menu[i],
+				                   ((float)APSIS_TOP_W -
+				                    textWidth(s_menu[i], MENU_SCALE)) * 0.5f,
+				                   MENU_TOP_Y + MENU_STEP_Y * (float)i, MENU_SCALE,
+				                   APSIS_TOP_H,
+				                   on ? STAR_R : SHADE_R,
+				                   on ? STAR_G : SHADE_G,
+				                   on ? STAR_B : SHADE_B,
+				                   dim ? 0.45f : 1.0f,
+				                   &s_vbo[s_used], MAX_VERTS - s_used);
+			}
+
+			s_used += textDraw(hint,
+			                   ((float)APSIS_TOP_W - textWidth(hint, HINT_SCALE)) * 0.5f,
+			                   HINT_Y, HINT_SCALE, APSIS_TOP_H,
+			                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
 			                   &s_vbo[s_used], MAX_VERTS - s_used);
 		}
-
-		s_used += textDraw(hint,
-		                   ((float)APSIS_TOP_W - textWidth(hint, HINT_SCALE)) * 0.5f,
-		                   HINT_Y, HINT_SCALE, APSIS_TOP_H,
-		                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
-		                   &s_vbo[s_used], MAX_VERTS - s_used);
 	}
 	const int fontCount = s_used - fontFirst;
 

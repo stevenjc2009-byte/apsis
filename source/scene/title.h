@@ -2,8 +2,8 @@
 //
 // WHAT IT IS
 //
-// The first thing the game shows: the wordmark, the subtitle, and three choices —
-// FLY, BUILD, QUIT. It owns the TOP screen only. That is deliberate and it is the
+// The first thing the game shows: the wordmark, the subtitle, and four choices —
+// FLY, BUILD, UPDATE, QUIT. It owns the TOP screen only. That is deliberate and it is the
 // whole reason this scene is cheap to add: gfx/screen.h says a C3D render target and
 // the text console cannot share the bottom framebuffer, and scene/editor.c pays for
 // that by having no console at all. The title has nothing to put on the bottom screen
@@ -37,7 +37,8 @@ typedef enum {
 	TITLE_NONE = 0,   // still on the menu
 	TITLE_FLY,        // scene/world.c
 	TITLE_BUILD,      // scene/editor.c
-	TITLE_QUIT        // leave APSIS
+	TITLE_QUIT,       // leave APSIS
+	TITLE_RELAUNCH    // leave APSIS into the build the updater just installed
 } TitleChoice;
 
 bool titleInit(void);
@@ -51,4 +52,20 @@ void titleDraw(void);
 
 // TITLE_NONE until the player commits. main.c polls this and leaves the loop the
 // frame it changes.
+//
+// TITLE_RELAUNCH means the updater has installed a newer build and already pointed the
+// chainloader at this title, so main.c must tear down and RETURN — not loop back to the
+// title, and not quit to the HOME menu by any other route. The jump happens as the
+// process exits; anything that keeps the process alive keeps the player on the old
+// build. See net/updater.h's updaterRelaunch.
 TitleChoice titleChoice(void);
+
+// THE UPDATE PANEL OWNS THE PAD WHILE IT IS OPEN.
+//
+// The panel is a mode of this scene rather than a scene of its own, because everything
+// it needs — the atlas, the font sheet, the VBO, the star field — is already up here,
+// and a fifth scene would have to build all four again to draw six lines of text.
+//
+// True while it is open, which main.c uses for one thing: START must not quit APSIS out
+// from under a download. See titleUpdate.
+bool titleUpdatePanelOpen(void);

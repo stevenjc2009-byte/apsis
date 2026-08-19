@@ -4,6 +4,52 @@ All notable changes to APSIS. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.2] — 2026-08-19
+
+### Added
+
+- **A self-updater, on the title screen.** A fourth menu entry, UPDATE, asks
+  GitHub for the newest release, compares it against the version compiled into
+  the running build, and — if GitHub is ahead — downloads the new `.cia` and
+  installs it on the console, then relaunches into it. The download is streamed
+  straight into the AM install handle, so nothing is written to the SD card and
+  a failure part-way through leaves no file to clean up.
+
+  Three details are load-bearing, and were carried over from the model-kit
+  project where they were first proven:
+
+  - The console's own root certificate store predates every CA in use today, so
+    HTTPS to github.com cannot verify on its own. The Mozilla bundle ships as
+    `romfs:/cacert.pem` and is handed to libcurl explicitly. That one file is
+    the only reason APSIS has a RomFs at all.
+  - The version check reads the `302` that `github.com/.../releases/latest`
+    answers with, rather than asking `api.github.com`. The API allows sixty
+    unauthenticated requests an hour **per IP address**, shared, so a check made
+    through it fails at random for reasons that have nothing to do with the
+    console. The API is kept only as a fallback.
+  - The work runs on its own thread. 3DS Wi-Fi is slow enough that a synchronous
+    fetch would freeze the front end for most of a minute, which reads as a
+    crash.
+
+  Every failure path calls `AM_CancelCIAInstall`; a handle left open would be a
+  half-written title the player has to delete by hand in Data Management.
+
+  On a `.3dsx` the entry greys out and the panel explains why — installing a
+  title needs services a Homebrew Launcher process does not have. That is a
+  runtime check (`amInit` failing), not a compile-time one, so both builds come
+  off the same source.
+
+  Verified in Azahar against the live repository: the panel opens, the check
+  completes over the real network, and it reports UP TO DATE with NEWEST 1.0.1
+  against an installed 1.0.1. The **download and install path is not verified** —
+  it needs a release genuinely newer than the running build, and a console with
+  custom firmware, and Azahar will not boot a `.cia` at all.
+
+  Version comparison lives in `source/sim/version.c` because `sim/` is the only
+  directory the host test harness compiles. 65 new assertions cover it,
+  including the trap that matters most — `1.0.10` must read as newer than
+  `1.0.9`, not older. Host suite: 2,281 passed, 0 failed.
+
 ## [1.0.1] — 2026-08-19
 
 The first release ran on real hardware, and two things came back. Both are fixed

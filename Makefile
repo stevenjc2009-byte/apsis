@@ -26,11 +26,23 @@ include $(DEVKITARM)/3ds_rules
 #---------------------------------------------------------------------------------
 TARGET		:=	apsis
 BUILD		:=	build
-SOURCES		:=	source source/gfx source/debug source/scene source/shaders source/sim source/phys source/audio
+SOURCES		:=	source source/gfx source/debug source/scene source/shaders source/sim source/phys source/audio source/net
 DATA		:=	data
 INCLUDES	:=	source
 GRAPHICS	:=	gfx
 GFXBUILD	:=	$(BUILD)
+
+# The RomFs exists for exactly one file: romfs/cacert.pem, the Mozilla CA bundle the
+# updater hands to libcurl. The console's own root store predates every CA in use
+# today, so without it every HTTPS request to github.com fails the handshake and no
+# amount of retrying helps. Nothing else in APSIS reads from it — the game's assets
+# (data/parts.txt, the atlas, the font, the six sound banks) are still linked into the
+# executable by the DATA rule below, which is how they were measured.
+#
+# GFXBUILD is pinned to $(BUILD) above, so this does NOT move generated .t3x output
+# into the RomFs; only cacert.pem ends up there. cia/apsis.rsf carries a matching
+# RomFs block so the CIA and the .3dsx read the identical romfs:/cacert.pem path.
+ROMFS		:=	romfs
 
 APP_TITLE	:=	APSIS
 APP_DESCRIPTION	:=	Build rockets. Reach orbit. Land on other worlds.
@@ -69,13 +81,20 @@ LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 #   make -C external/box2d -f Makefile.3ds
 # It is NOT rebuilt by this Makefile — it is a vendored third-party library that
 # changes only when we deliberately update it.
-LIBS	:= -lbox2d -lcitro3d -lctru -lm
+#
+# curl and its mbedtls backend come after box2d and before citro3d, and in THIS order
+# among themselves. The linker resolves left to right, so putting them after -lctru
+# leaves the TLS symbols undefined; -lz last of the four because curl is built with
+# zlib support and pulls inflate out of it. These four are the only reason $(PORTLIBS)
+# is on LIBDIRS below, and they exist only for source/net/updater.c. Copied verbatim
+# from the model-kit project's Makefile, which is where this arrangement was proven.
+LIBS	:= -lbox2d -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lcitro3d -lctru -lm
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing
 # include and lib
 #---------------------------------------------------------------------------------
-LIBDIRS	:= $(CTRULIB) $(CURDIR)/external/box2d
+LIBDIRS	:= $(CTRULIB) $(PORTLIBS) $(CURDIR)/external/box2d
 
 
 #---------------------------------------------------------------------------------

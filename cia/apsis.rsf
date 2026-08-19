@@ -16,13 +16,21 @@
 #
 #   * Title / ProductCode / UniqueId - this game, not that one. See the
 #     "Title ID" note above TitleInfo for why 0xA5915 is the value.
-#   * RomFs section - REMOVED. APSIS has no romfs/ directory and the Makefile
-#     sets no ROMFS variable: every asset the game reads (data/parts.txt,
-#     data/parts_atlas.bin, data/font.bin, the six snd_*.bin sound banks) is
-#     linked into the executable by the DATA rule, and everything it writes -
-#     scene.txt, craft.txt, world.sav, flown.txt, frames.csv - goes to
-#     sdmc:/apsis/ at runtime. A RomFs block pointing at a directory that does
-#     not exist is a makerom error, not a harmless no-op.
+#   * RomFs section - RESTORED, and it is the same block the sibling has. It was
+#     removed when this file was written, for the reason still worth keeping in
+#     view: every asset APSIS READS (data/parts.txt, data/parts_atlas.bin,
+#     data/font.bin, the six snd_*.bin sound banks) is linked into the executable
+#     by the Makefile's DATA rule, and everything it WRITES - scene.txt,
+#     craft.txt, world.sav, flown.txt, frames.csv - goes to sdmc:/apsis/ at
+#     runtime, so there was nothing for a RomFs to hold and a block pointing at a
+#     directory that does not exist is a makerom error rather than a no-op.
+#
+#     The self-updater changed that. It needs romfs:/cacert.pem, the Mozilla CA
+#     bundle, because the console's own root store predates every CA in use today
+#     and github.com will not verify without it. That one file is the entire
+#     contents of romfs/ and the only reason this block is back. The Makefile now
+#     sets ROMFS := romfs so the .3dsx gets the identical directory through
+#     --romfs, which is what makes romfs:/cacert.pem resolve in both builds.
 #   * SaveDataSize - stays 0KB, and here that is a decision rather than a
 #     leftover. APSIS DOES persist (8.6's world save and 7.4's craft file), but
 #     it writes them to the SD card through DirectSdmcWrite, not into the
@@ -261,6 +269,13 @@ AccessControlInfo:
    - pxi:dev
    - soc:U
    - ssl:C
+
+# The RomFs holds one file, romfs/cacert.pem, so that the updater's version check
+# can verify github.com. The .3dsx build gets the same directory through the
+# Makefile's --romfs flag, so both builds read the identical path,
+# romfs:/cacert.pem.
+RomFs:
+  RootPath: romfs
 
 SystemControlInfo:
   SaveDataSize: 0KB # APSIS writes to sdmc:/apsis/, not to savedata - see the header.

@@ -1061,3 +1061,39 @@ each item says what would make it a lie.
   which would mean the RSF's `DirectSdmcWrite` did not take effect and every save in the
   game is dead on hardware. **Check for a UniqueId collision BEFORE installing:** FBI
   lists installed titles by ID, and 0xA5915 was hand-picked, not centrally assigned.
+
+- **H51 — 13, does the updater actually update.** The check half is proven: in Azahar,
+  against the live repository, the panel drew `UP TO DATE` / `INSTALLED 1.0.1` /
+  `NEWEST 1.0.1`, which exercises the TLS handshake against `romfs:/cacert.pem`, the
+  `302` from `github.com/stevenjc2009-byte/apsis/releases/latest`, the tag parse and the
+  comparison, end to end. **The download and install half has never run.** It needs a
+  release genuinely newer than the build under test, and Azahar will not boot a `.cia` at
+  all, so nothing on this machine can reach `AM_StartCiaInstall`.
+
+  PASS, on a console with custom firmware, with a newer release published: title screen →
+  UPDATE → the panel reports `UPDATE AVAILABLE` with the newer tag on the NEWEST row →
+  A → the bar fills from 0% to 100% without the front end freezing (the worker thread is
+  the whole reason it should not) → `INSTALLED` → `DONE` → A relaunches, and the title
+  screen that comes back shows the **new** version on the INSTALLED row. Afterwards,
+  check `sdmc:/` for a stray `.cia`: there must not be one, because the download is
+  streamed straight into the install handle and never written to a file.
+
+  FAIL, and what each one means:
+  - **Panel says the updater is unavailable on a CIA install.** `amInit` failed, so the
+    RSF's `am:net` service access did not take effect. The `.3dsx` saying this is
+    correct, not a failure.
+  - **A TLS or certificate error.** `romfs:/cacert.pem` is not being found — check the
+    RomFs actually shipped in the `.cia`, since that block was removed once already.
+  - **The front end freezes while the bar is up.** The worker thread is not running and
+    the fetch is happening on the main loop.
+  - **The install fails and APSIS is then broken or missing from HOME.** This is the one
+    that matters most: every failure path is supposed to call `AM_CancelCIAInstall`, and
+    a half-written title has to be deleted by hand through System Settings → Data
+    Management. If this happens, say so — it is a bug in the error handling, not in the
+    network.
+  - **It relaunches into the OLD version.** `aptSetChainloaderToSelf` did not take, or
+    the process did not actually exit. Tapping the APSIS icon on HOME should still start
+    the new build; if it does, the install worked and only the relaunch did not.
+
+  **Test it in this order:** run H50 first. If `apsis.cia` does not install by hand
+  through FBI, nothing about H51 is interpretable.

@@ -56,6 +56,7 @@ void test_stagelist(void);
 void test_craftfile(void);
 void test_bodies(void);
 void test_tutorial(void);
+void test_version(void);
 
 int main(void)
 {
@@ -144,6 +145,7 @@ int main(void)
 	test_craftfile();
 	test_bodies();
 	test_tutorial();
+	test_version();
 
 	printf("\ntests: %d passed, %d failed\n", g_tests_passed, g_tests_failed);
 	exit(g_tests_failed ? 1 : 0);

@@ -1,9 +1,12 @@
-# APSIS 1.0.1 — release notes
+# APSIS 1.0.2 — release notes
 
 **Downloads:** `apsis.cia` (install with FBI) or `apsis.3dsx` (Homebrew Launcher).
 Both are the same game.
 
-<https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.0.1>
+<https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.0.2>
+
+**This is the last release you have to install by hand.** From here on, UPDATE on
+the title screen fetches and installs the next one on the console itself.
 
 ![QR code for the apsis.cia download](gfx/qr.png)
 
@@ -15,10 +18,33 @@ readable off a phone screen held in front of a 3DS camera.
 
 ---
 
-## What changed since 1.0.0
+## What changed since 1.0.1
+
+**APSIS can now update itself.** A fourth entry on the title screen, **UPDATE**,
+asks GitHub what the newest release is and compares it against the build you are
+running. If GitHub is ahead, A downloads the new `.cia` and installs it on the
+console, then relaunches into it. Nothing is written to the SD card — the download
+is streamed straight into the installer — and a failure part-way through cancels the
+install, so a bad update cannot leave you with a broken APSIS.
+
+It needs Wi-Fi, the CIA build, and the custom firmware you already have. Launched as
+a `.3dsx` from the Homebrew Launcher it greys the entry out and says why: installing
+a title takes rights a Homebrew Launcher process does not have. Update a `.3dsx` by
+downloading the new one yourself, as before.
+
+Nothing else changed. No gameplay, no balance, no new parts.
+
+**What is proven and what is not.** The version check is proven end to end against
+the live repository: the panel opens, talks to github.com, and reports correctly. The
+**download and install half has never run** — it needs a release newer than the one
+being tested and a real console, and the emulator will not boot a `.cia` at all. It
+is written so that every failure path cancels cleanly, but written is not the same as
+tested. `HARDWARE-TESTS.md` H51 says exactly what to watch for.
+
+## What changed in 1.0.1
 
 1.0.0 was the first build ever to run on a real console, and two things came back
-from it. Both are fixed here; nothing else changed.
+from it. Both were fixed in 1.0.1; nothing else changed.
 
 **APSIS could hard-crash an Old 3DS** — the console, not the app — on returning to
 the title screen after a flight. One player's New 2DS XL ran it happily; another's
@@ -76,8 +102,8 @@ with a glow and a destruction threshold, a per-body mission log, and a world sav
 that survives a power cycle.
 
 **Around it.** A title screen, a five-step first-launch tutorial, six audio voices,
-a 6×8 bitmap font, generated part art, and a per-frame CSV instrument that has been
-on since the first week.
+a 6×8 bitmap font, generated part art, a self-updater, and a per-frame CSV
+instrument that has been on since the first week.
 
 ## Measured
 
@@ -91,8 +117,16 @@ Azahar, over a 30-minute soak of 108,581 frames:
 | Linear heap | 2.460 MB of 32 MB, flat |
 | VRAM | 0.732 MB of 6 MB, flat |
 | Overdraw | 2.09× screen mean |
-| Host test suite | **2,210 assertions, 0 failures** |
-| Binary | text 597,284 · data 7,720 · bss 254,752 |
+| Host test suite | **2,280 assertions, 0 failures** |
+| Binary | text 1,410,892 · data 8,768 · bss 265,136 |
+
+The soak numbers above are from 1.0.1 and were not re-run for 1.0.2. Two figures in
+that table are known to have moved and are stated here rather than left to imply
+otherwise: **text more than doubled** — 597,284 → 1,410,892 bytes — which is libcurl
+and mbedtls being linked in for the updater, and the **linear heap is about 1 MB
+higher** than the 2.460 MB shown, because the updater holds a 1 MB socket buffer for
+the life of the process. Against 32 MB that is affordable; it is not free, and it is
+not what the row says.
 
 ## What has not been verified
 
@@ -103,18 +137,21 @@ measured framerate on hardware.
 1.0.0 has now been run on two consoles, and what they said does not agree with the
 table. A **New 2DS XL holds 52 FPS**, stable — roughly 19.2 ms of work per frame
 against the 13.0 ms budget, where Azahar's p50 says 0.957 ms. The emulator
-understates the real cost by more than an order of magnitude. This is left
-undiagnosed in 1.0.1 on purpose; `sdmc:/apsis/frames.csv` carries the per-frame
-CPU/GPU split for whoever picks it up.
+understates the real cost by more than an order of magnitude. This is still
+undiagnosed, on purpose; `sdmc:/apsis/frames.csv` carries the per-frame CPU/GPU
+split for whoever picks it up.
 
-An **Old 3DS crashed on 1.0.0**, which is what this release fixes. The fix cannot be
+An **Old 3DS crashed on 1.0.0**, which 1.0.1 fixes. The fix cannot be
 proven by test — the faulting read is of recycled heap, so it only faults when the
 allocator has left the wrong thing there. It is proven by construction, plus a soak
 that cycles every scene without regression. Real hardware is the only thing that can
 close it.
 
-`HARDWARE-TESTS.md` lists **fifty** checks that close that gap, each with what PASS
-and FAIL look like. The ones that matter most for a first release:
+`HARDWARE-TESTS.md` lists **fifty-one** checks that close that gap, each with what
+PASS and FAIL look like. The ones that matter most right now:
+
+- **H51 — does the updater actually update.** New in 1.0.2, and the half that
+  downloads and installs has never run anywhere. See above.
 
 - **H50 — does the CIA install and boot at all.** Its identity is verified byte by
   byte (title ID `000400000A591500`, matching ticket, matching NCCH program ID,
@@ -128,16 +165,18 @@ and FAIL look like. The ones that matter most for a first release:
 
 ## Known, and deliberate
 
-- **The camera does not follow the craft.** It pans and zooms on your input only.
 - **Phobos's sphere of influence is inside Phobos**, as in reality, so patched
   conics can never hand a craft to it.
-- **There is no manual save button in flight.** The world is saved when you leave
-  the flight scene; powering the console off mid-flight loses that session — and
-  replays the tutorial, since its marker is written at the same moment.
-- **The builder has one unnamed save slot** and overwrites without asking.
-- **The default rocket rolls slowly on its own** and is torn apart by drag at about
-  3.8 km if you hold full throttle all the way up. Throttle back, or build a better
-  one.
 - **Crossing an SOI boundary under heavy time warp is late** by up to one frame of
   warped time. Position and velocity stay exact; only the acceleration history is
   approximate.
+- **The updater's download and install path is untested.** It is listed here rather
+  than only in the section above because it is the one thing in this release that
+  touches the console's title database.
+
+Four entries that were in the 1.0.0 and 1.0.1 notes have been removed from this
+list because they were fixed in Phase 12 and the notes were never updated to match
+— an error in those two releases' notes, not a change in this one. For the record:
+the camera **does** follow the craft in flight; there **is** a manual save; the
+builder has **named** craft slots and asks before overwriting; and the default
+rocket no longer rolls on its own or tears itself apart at 3.8 km.

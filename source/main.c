@@ -54,6 +54,7 @@
 #include "debug/metrics.h"
 #include "audio/audio.h"
 #include "gfx/screen.h"
+#include "net/updater.h"
 #include "phys/weldbench.h"
 #include "scene/editor.h"
 #include "scene/spike.h"
@@ -203,6 +204,15 @@ int main(void)
 	// audio/audio.h's note about consoles with no dumped DSP firmware.
 	audioInit();
 
+	// So does the updater, for the same reason and one more: it brings up sockets, AM and
+	// the RomFs the certificate bundle lives in, and those are process-wide services that
+	// would be torn up and rebuilt on every bounce between the title and the game if this
+	// sat in titleInit. It returns false on a .3dsx — installing a title needs rights a
+	// homebrew-launcher process does not have — and that is not a failure to report here,
+	// because the title screen greys the UPDATE entry and explains it in the panel, which
+	// is a far better place to say so than a console line the player scrolls past.
+	updaterInit();
+
 	while (scene >= 0) {
 		const bool title   = (scene == SCENE_TITLE);
 		const bool editor  = (scene == SCENE_EDITOR);
@@ -301,7 +311,15 @@ int main(void)
 			// player sees QUIT highlighted rather than the screen vanishing under their thumb.
 			const bool flight = !title && !editor && !spike;
 			if (down & KEY_START) {
-				if (flight)
+				// ...and except while the update panel is open, where START must do
+				// nothing at all. Quitting out from under a running download would leave
+				// AM holding a half-written title that the player then has to find and
+				// delete by hand through Data Management. The panel's own B key already
+				// refuses to close while the worker is busy (scene/title.c's
+				// panelUpdate); this is the same refusal applied to the other exit.
+				if (title && titleUpdatePanelOpen()) {
+					/* swallowed */
+				} else if (flight)
 					worldPauseOpen();
 				else
 					break;
@@ -759,6 +777,12 @@ int main(void)
 		if (title) {
 			const TitleChoice pick = titleChoice();
 			fromTitle = true;
+			//
+			// TITLE_RELAUNCH lands in the -1 arm along with TITLE_QUIT, and that is the
+			// whole of what it needs: the updater has already pointed the chainloader at
+			// this title, and the jump fires when the process exits. So ending the loop
+			// IS the relaunch. Looping back to the title instead would keep the player on
+			// the old build with a new one sitting installed on the card.
 			scene = (pick == TITLE_FLY)   ? SCENE_WORLD
 			      : (pick == TITLE_BUILD) ? SCENE_EDITOR
 			                              : -1;
@@ -768,6 +792,11 @@ int main(void)
 	}
 
 	metricsLogClose();
+	// Before audio and the screen, because this is the one teardown with a thread behind
+	// it: updaterExit joins the worker before it drops sockets and AM. A relaunch is on
+	// the far side of this call — aptSetChainloaderToSelf has already been made and fires
+	// as the process ends — so nothing here can cancel it.
+	updaterExit();
 	audioExit();
 	screenExit();
 	return 0;

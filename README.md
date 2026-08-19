@@ -36,6 +36,29 @@ The game writes to `sdmc:/apsis/` and creates the folder on first run.
 
 ---
 
+## Updating
+
+Once APSIS is installed you do not have to come back here. **UPDATE** on the title
+screen asks GitHub what the newest release is, and if there is one, downloads and
+installs it on the console — then relaunches into it. Nothing is left on the SD
+card afterwards; the `.cia` is streamed straight into the install and never
+written to a file.
+
+It needs three things, and says so plainly when one is missing:
+
+- **Wi-Fi.** The failure reads as a connection error and A retries it.
+- **The CIA build.** A `.3dsx` launched from the Homebrew Launcher does not have
+  the rights to install a title, so UPDATE greys out and the panel explains why.
+  Update a `.3dsx` by downloading the new one yourself.
+- **Custom firmware that permits unsigned titles** — the same thing that let you
+  install APSIS in the first place.
+
+A failed update cannot leave a broken APSIS behind: the install is cancelled on
+every error path, and the version you are running is untouched until the new one
+is committed.
+
+---
+
 ## Controls
 
 ### Title screen
@@ -43,8 +66,12 @@ The game writes to `sdmc:/apsis/` and creates the folder on first run.
 | Input | Does |
 |---|---|
 | D-pad up/down, circle pad up/down | Move the selection (wraps) |
-| A | Choose FLY, BUILD or QUIT |
+| A | Choose FLY, BUILD, UPDATE or QUIT |
 | START | Quit APSIS |
+
+**UPDATE** opens the updater panel — see [Updating](#updating) below. Inside it,
+A asks GitHub again (or starts the download once one is offered) and B goes
+back. B and START both refuse while a download is running, on purpose.
 
 ### Flight
 
