@@ -372,6 +372,23 @@ int   craftBodyRcsBlocks(const CraftBody *cb);  // RCS parts in THIS group
 // the number the player is trying to null when they steer.
 float craftBodyAngularRate(const CraftBody *cb);
 
+// 12.2. Kill the spin and leave the linear velocity alone. For ONE caller: a craft that is
+// sitting on the ground with nothing commanded.
+//
+// WHY THIS EXISTS. A rocket resting on a terrain chain is a stack of contact constraints
+// re-solved sixty times a second, and each solve leaves a residual — sim/landing.h opens
+// with the linear half of exactly this problem. The angular half is worse, because nothing
+// damps it: the pad imparts a fraction of a degree per second before the player has touched
+// anything, and the moment the craft leaves the ground that spin is CONSERVED all the way
+// to orbit. Measured on the default rocket: -0.4 deg/s standing still, +1.0 deg/s seven
+// seconds after throttle-up, still +1.1 deg/s at 54 s, with no steer and no gimbal — about
+// 60 degrees of tilt over a minute's ascent that the player never asked for.
+//
+// This is NOT angular damping. It applies only while the craft is on the ground and the
+// player is commanding nothing, so it cannot touch a rotation anyone meant: once the
+// throttle is open or the wheels are off the ground, the solver is on its own again.
+void craftBodyZeroSpin(CraftBody *cb);
+
 // Newtons applied on the last step, and the normalised ambient density it was computed at.
 // Both are what HAPPENED, not what would happen — a craft with dry tanks reads zero thrust
 // at full throttle, which is the honest answer and the one worth putting on a screen.

@@ -2531,6 +2531,30 @@ static void stepOrRail(int b, float dt)
 	s_bodyOrigin[b] = craftBodyOrigin(cb);
 	s_bodyRot[b]    = craftBodyDrawRot(cb);
 
+	// 12.2. A craft on the ground with nothing commanded is held spin-free. See
+	// craftbody.h's craftBodyZeroSpin for why: the contact solver leaves an angular
+	// residual, nothing in the game damps it, and the instant the rocket lifts off that
+	// residual is conserved all the way up — a degree per second of roll the player never
+	// asked for, and about sixty degrees of tilt over a minute's ascent.
+	//
+	// GROUND CONTACT IS THE ONLY CONDITION, and the throttle deliberately is not one.
+	// The first version of this gated on `!craftBodyCommanded(cb)` as well, and the
+	// measurement is why it does not any more: with that gate the pad read a clean
+	// +0.0 deg/s and the craft still left the ground at -1.4 deg/s, then held -1.4
+	// unchanged from t=8 s to t=55 s while both engines burned. Constant spin under
+	// thrust means thrust imparts no torque; the whole of it is one impulse at the
+	// instant the hull breaks contact, which happens with the throttle already open and
+	// is therefore exactly the moment a throttle-zero rule cannot reach.
+	//
+	// `touch_clear` is the same band the touchdown test uses — it straddles zero
+	// clearance because a rocket held up by contact constraints rests a fraction of a
+	// centimetre proud of the chain. Above it the solver is on its own again, so nothing
+	// the player meant in flight can be touched. The one thing this does cost: a craft
+	// cannot begin to topple while it is still touching the ground. That is steve's
+	// call, taken 2026-08-19.
+	if (craftBodyGroundClearance(cb) <= s_landingPolicy.touch_clear)
+		craftBodyZeroSpin(cb);
+
 	// 8.3. The touchdown test, and it runs ONLY here — after a real step, on a body whose
 	// clearance, speed and spin were all produced by this frame's solver. That is the whole
 	// asymmetry sim/landing.h describes: the measurements are trustworthy exactly once, on

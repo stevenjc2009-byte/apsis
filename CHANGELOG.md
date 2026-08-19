@@ -89,13 +89,29 @@ checks (H1–H50) that a real console still has to answer.
 
 - **The editor asks before overwriting a saved craft.**
 
-### Known
+- **The pad no longer imparts roll.** A rocket resting on a terrain chain is a
+  stack of contact constraints being re-solved sixty times a second, and each
+  solve leaves an angular residual that nothing in the game damps — so the
+  moment the craft broke contact, that spin was conserved all the way to orbit.
+  Measured on the default rocket before the fix: −0.4 °/s standing still, then a
+  constant +1.0 °/s from seven seconds after throttle-up to the end of the
+  ascent, with no steer and no gimbal commanded — about 60° of tilt over a
+  minute, none of it asked for. A craft whose lowest hull point is within 0.5 m
+  of the terrain is now held spin-free, powered or not; above that the solver is
+  on its own, so nothing anyone meant in flight is touched. Re-measured after:
+  **0.0 °/s** on the pad and **0.0 °/s** at every sample through to 21,995 m and
+  1,011 m/s. The one thing it costs is that a craft cannot begin to topple while
+  it is still touching the ground.
 
-- The default rocket rolls slowly under power, and can tear itself apart during
-  a full-throttle ascent. The cause is not in the aerodynamic or structural
-  model — a host probe integrated the whole ascent through the game's own code
-  and found the worst joint load anywhere at 5.6 % of the 4 MN limit — so it is
-  being tracked as a rotational effect on the Box2D side.
+- **The reported break-up at 3.8 km did not survive measurement, and no code
+  changed for it.** A host probe integrated the whole ascent through the game's
+  own aerodynamic and structural models: worst joint load anywhere **98,069.8 N**
+  against the 4,000,000 N limit — a 41× margin — with a fully-broadside
+  hypothetical peaking at 5.6 % and q_max 81,767.9 Pa at 12,053 m. On the console
+  the break counter reads zero at full throttle to 21.9 km. It is recorded here
+  because the roll above is almost certainly what was seen.
+
+### Known
 
 - Phobos's sphere of influence lies inside Phobos. That is physically correct at
   this scale and is left as it is.

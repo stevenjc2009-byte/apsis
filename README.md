@@ -15,8 +15,15 @@ being orbited: the root of *apoapsis* and *periapsis*.
 
 ## Install
 
+Get the files from the [latest release](https://github.com/stevenjc2009-byte/apsis/releases/latest).
+
 **CIA (recommended).** Copy `apsis.cia` to your SD card and install it with FBI.
 It appears on the HOME menu as *APSIS*.
+
+Or skip the SD card entirely — scan this with FBI's *Remote Install → Scan QR Code*
+and it downloads `apsis.cia` straight to the console over Wi-Fi:
+
+![QR code for the apsis.cia download](gfx/qr.png)
 
 **3DSX.** Copy `apsis.3dsx` to `/3ds/apsis/apsis.3dsx` on your SD card and launch
 it from the Homebrew Launcher.

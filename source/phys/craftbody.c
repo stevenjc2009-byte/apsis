@@ -787,6 +787,18 @@ float craftBodyAngularRate(const CraftBody *cb)
 	return w;
 }
 
+// 12.2. Angular velocity ONLY. Linear velocity is read back and written unchanged rather
+// than zeroed with it: a rocket standing on the pad still has a real linear residual from
+// the contact solver, and killing that too would be a second, unasked-for change hiding
+// inside this one.
+void craftBodyZeroSpin(CraftBody *cb)
+{
+	float vx, vy, w;
+	b2cBodyGetVelocity(cb->body, &vx, &vy, &w);
+	if (w != 0.0f)
+		b2cBodySetVelocity(cb->body, vx, vy, 0.0f);
+}
+
 float craftBodyThrottle(const CraftBody *cb)     { return cb->throttle; }
 float craftBodyThrust(const CraftBody *cb)       { return cb->thrust; }
 float craftBodyDensity(const CraftBody *cb)      { return cb->density; }
