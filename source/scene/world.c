@@ -1,0 +1,5052 @@
+#include "scene/world.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include <3ds.h>
+#include <citro3d.h>
+
+#include "audio/audio.h"
+#include "debug/metrics.h"
+#include "gfx/atlas.h"
+#include "gfx/heatdraw.h"
+#include "gfx/mapdraw.h"
+#include "gfx/partdraw.h"
+#include "gfx/plumedraw.h"
+#include "gfx/trajdraw.h"
+#include "gfx/screen.h"
+#include "gfx/text.h"
+#include "gfx/vertex.h"
+#include "gen/font_uv.h"
+#include "parts_txt.h"
+#include "phys/craftbody.h"
+#include "scene/craftstore.h"
+#include "scene/worldstore.h"
+#include "sim/atmosphere.h"
+#include "sim/bodies.h"
+#include "sim/camera.h"
+#include "sim/craft.h"
+#include "sim/daynight.h"
+#include "sim/debris.h"
+#include "sim/gravity.h"
+#include "sim/heating.h"
+#include "sim/landing.h"
+#include "sim/mapview.h"
+#include "sim/mission.h"
+#include "sim/plume.h"
+#include "sim/rails.h"
+#include "sim/soi.h"
+#include "sim/stagelist.h"     // 7.4b: STAGE_MAX, the bound on one press's chain of cuts
+#include "sim/staging.h"
+#include "sim/starfield.h"
+#include "sim/terrain.h"
+#include "sim/trajectory.h"
+#include "sim/tutorial.h"
+#include "sim/terrain_chunk.h"
+#include "sim/terrain_view.h"
+#include "sim/node.h"
+#include "sim/viewport.h"
+#include "sim/warp.h"
+#include "sim/worldsave.h"
+#include "sprite_shbin.h"
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+#define TWO_PI 6.28318530717958647693
+
+// The same planet the host tests characterise — Earth at the 1:20 system scale, the
+// atmosphere from tests/test_atmosphere.c. Using different numbers here would mean the
+// thing on the screen is not the thing 244 assertions are about.
+//
+// 8.2 DEMOTED THESE FOUR TO EARTH'S NUMBERS. Until the craft could be handed to another
+// body they were the world's numbers and every altitude in this file was computed from
+// them. They are now what Earth's row in sim/bodies.h says, kept here because
+// tests/test_bodies.c asserts the table against a second independent copy of each and
+// because the 8.1 probe tables above quote them — but NOTHING at runtime reads them any
+// more. The live equivalents are PRIMARY_R, PRIMARY_ATMO_H and WORLD_MU below, all of
+// which follow the hand-off.
+#define PLANET_R    318550.0
+#define SEED        0x5f3759dfU
+#define BASE_CHUNKS 16384
+
+#define ATMO_H   50000.0
+#define SCALE_H  10000.0
+
+// 8.2. The CURRENT primary's reference radius and atmosphere depth, read straight off the
+// structures adoptPrimary fills in rather than kept as a third copy that could disagree
+// with them. A macro and not a function because these are in the altitude arithmetic of
+// half the file and every one of them wants to read like the constant it replaced.
+#define PRIMARY_R       (s_terrain.radius)
+#define PRIMARY_ATMO_H  (s_atmo.height)
+
+// 6.1. The hysteresis band either side of ATMO_H within which a craft keeps whatever state
+// it is already in. 500 m is about 0.3 s of a coast at orbital-insertion speed and about
+// 6 s of one at the top of a lofted ballistic arc, so a craft crossing the boundary spends
+// several frames inside the band and cannot chatter across it. It is also a tenth of the
+// scale height, i.e. small enough that the drag being switched off at the top of the band
+// rather than the bottom is a difference of e^-0.05 — 5% of an already negligible force.
+#define RAILS_MARGIN 500.0
+
+// The zoom range. 0.05 m/px puts a 20 m rocket across the whole screen, which is what
+// Phase 4 will need.
+//
+// 8.2d REPLACED THE FAR END WITH A DERIVED NUMBER. It was `MPP_FAR 12000.0`, the far
+// viewpoint tests/test_terrain_view.c measures, where Earth's whole disc is on screen with
+// room around it. That was the right ceiling while the planet was the only thing in the
+// sky, and it is the exact reason 8.1's probe found `map_v` to be 0 in all 1,201 frames:
+// 400 px at 12,000 m/px is 4.8 Mm across and the Moon is 19.2 Mm away, so every other body
+// in the table was off the edge of the screen at EVERY zoom the camera allowed. A transfer
+// the player cannot see is a transfer the player cannot plan.
+//
+// The ceiling is now `cameraFitRadius` of whatever the current primary's reach is —
+// primaryOuterRadius below — so it follows the hand-off like everything else. At Earth that
+// is the SOI, 46.2 Mm, which lands the Moon about 45 px from the centre of a 240 px screen;
+// at the Sun it is Mars's apoapsis. The 0.1 margin is a tenth of the diameter of clear space
+// round the edge, so the outermost thing is inside the screen rather than exactly on it.
+#define MPP_NEAR       0.05
+#define MPP_FIT_MARGIN 0.10
+#define MPP_START      0.25    // the "landed" viewpoint from the 3.3 table
+
+#define START_ALT 40.0
+
+// Where the sun is, in the planet frame. The camera starts at angle 0, so 0 puts the
+// launch site at local noon — fully lit, which is the only sensible state to open in.
+//
+// The sun does NOT move. PLAN.md 3.7 asks for the terminator, not a day/night cycle, and
+// a day length is a number that belongs with time warp in Phase 6: picking one here would
+// be inventing a constant that Phase 6 then has to argue with. `dayNightSetSunAngle` is
+// already the whole of what turning it on takes.
+#define SUN_ANGLE 0.0
+
+// 512 rungs is 1024 vertices — well past the 600 the LOD has ever produced, so
+// `truncated` staying zero means something rather than being arranged.
+#define MAX_RUNGS 512
+
+// Six vertices per part. Two parts is what Phase 4 is ("one part that flies" — a tank and
+// an engine); the headroom is here so 4.3's real craft does not have to touch the buffer
+// size, and so a truncation would mean something if it ever happened.
+#define MAX_PARTS      16
+#define PART_MAX_VERTS (6 * MAX_PARTS)
+
+// 4.6. One quad per ENGINE, and in the worst case every part is one — a cluster is a
+// legitimate craft and sizing this to "the engines we have today" would make Phase 5's
+// first eight-engine stage silently drop flames instead of failing loudly.
+#define PLUME_MAX_VERTS (6 * MAX_PARTS)
+
+// 6.2. The trajectory line. 128 points is 127 segments and 762 vertices — by a wide
+// margin the largest single consumer in this buffer, and the reason C9 exists at all:
+// the PICA200 has no line primitive, so every segment is a quad. The count is a
+// compromise measured against the two failure modes at either end. Too few and a closed
+// orbit is a visible polygon at map zoom; too many and the vertex cost dwarfs the rest
+// of the scene for a line that is one pixel wide.
+#define TRAJ_POINTS    128
+#define TRAJ_MAX_VERTS (TRAJ_VERTS_PER_SEG * (TRAJ_POINTS - 1))
+
+// 6.3. The map layer. Bounded by what CAN be drawn rather than by what currently is:
+// SYSTEM_MAX_BODIES bodies, each contributing at most one proxy quad and one SOI ring of
+// at most MAP_RING_MAX_SEG segments. 6240 vertices, about 125 KB of the linear heap the
+// vertex buffer already lives in — sized for the solar system Phase 8.1 brings, so the
+// budget does not have to be reopened when the bodies arrive.
+#define MAP_MAX_VERTS (MAP_VERTS_PER_QUAD * SYSTEM_MAX_BODIES * (1 + MAP_RING_MAX_SEG))
+
+// 6.5. The predicted orbit after a planned burn is a second conic of exactly the same
+// shape as the first, sampled by the same code, so it costs the same again. Counted
+// separately rather than doubling TRAJ_MAX_VERTS because the two are drawn by two calls
+// with two styles, and a reader tracing the budget should be able to see both.
+#define NODE_MAX_VERTS TRAJ_MAX_VERTS
+
+// 10.7. The tutorial's one line, in the 10.5 font: at most TUT_TEXT_MAX glyphs, six
+// vertices each. A separate term rather than folded into the +6 because it is drawn from a
+// DIFFERENT texture (gfx/text.h) and therefore in its own span — a reader working out why
+// worldDraw ends with a second draw call should find the reason in the budget too.
+#define TUT_TEXT_MAX      28
+// TWICE, because the line is drawn twice — a shadow pass and then the text. See TUT_SHADOW_*
+// below for why, and worldDraw for the two textDraw calls that spend this.
+#define TUT_MAX_VERTS     (TUT_TEXT_MAX * 6 * 2)
+
+// Top-left of the top screen, at 1x. LEFT because that is the half the rocket is not in
+// at launch — it lifts off from the middle of the screen and the camera keeps it there —
+// and TOP because the bottom of the top screen is where the terrain is. Scale 1 puts 24
+// glyphs into 144 px, comfortably inside 400.
+#define TUT_TEXT_X        8.0f
+#define TUT_TEXT_Y        10.0f
+#define TUT_TEXT_SCALE    1
+
+// A ONE-PIXEL DARK SHADOW, down and right, drawn under the line.
+//
+// MEASURED, and this is why it exists: the first pass drew STAR (#E8F0FF) straight onto the
+// daytime sky and the screenshot showed it barely legible — the sky at ground level is a
+// mid blue and a near-white 5x7 glyph on it has almost no edge (scratchpad/shots10,
+// crop_t018_none.png). There is no depth buffer here, so the shadow is simply submitted
+// first and the text over it; both live in the same span and the same bind, so it costs one
+// extra glyph's worth of vertices and no extra draw call.
+//
+// Offset ONE pixel, not two: the glyph cell is 6x8 and a two-pixel shadow closes the gaps
+// inside E, R and 8 at this size, which turns a legibility fix into a legibility problem.
+#define TUT_SHADOW_DX     1.0f
+#define TUT_SHADOW_DY     1.0f
+
+// 12.3. THE PAUSE MENU — the fix for "there is no way to save without leaving".
+//
+// It is on START, and START used to quit outright (main.c). That is not a control being
+// taken away: every other button in the flight scene is bound — A stages, B steps warp
+// down, X is the translate modifier, Y toggles RCS, L and R zoom, L+R switches craft,
+// SELECT steps warp up, the D-pad is throttle and steering, and the touch panel is the
+// node's. There was nothing left to bind a save to, which is exactly what worldExit's
+// comment said. A menu on the key that already means "I am done here" costs no gameplay
+// binding at all, and QUIT still does what START did.
+//
+// Five lines at most — the title, three rows and the hint — each drawn twice, shadow then
+// text, for the same reason the tutorial line is (see TUT_SHADOW_DX). The tutorial line is
+// suppressed while the menu is up, so in practice these two budgets are never both spent;
+// the term is here anyway because a vertex budget that relies on two features never
+// coinciding is one refactor away from being wrong.
+#define PAUSE_TEXT_MAX    28
+#define PAUSE_LINES       5
+#define PAUSE_MAX_VERTS   (PAUSE_TEXT_MAX * 6 * 2 * PAUSE_LINES)
+
+#define PAUSE_COUNT       3
+#define PAUSE_TITLE_Y     52.0f
+#define PAUSE_TITLE_SCALE 2
+#define PAUSE_TOP_Y       104.0f
+#define PAUSE_STEP_Y      26.0f
+#define PAUSE_SCALE       2
+#define PAUSE_HINT_Y      198.0f
+#define PAUSE_HINT_SCALE  1
+
+// How long the SAVE confirmation stays on screen. 90 frames is 1.5 s at 59.83 Hz — long
+// enough to read after the ~50 ms write has already hitched the frame, short enough that
+// it is gone before the player has finished resuming.
+#define PAUSE_SAVED_FRAMES 90
+
+#define MAX_VERTS (2 * MAX_RUNGS + STAR_MAX_VERTS + PART_MAX_VERTS + PLUME_MAX_VERTS \
+                   + TRAJ_MAX_VERTS + NODE_MAX_VERTS + MAP_MAX_VERTS \
+                   + TUT_MAX_VERTS + PAUSE_MAX_VERTS + 6)
+
+#define CIRCLE_FULL 150.0   // circle pad reading at full deflection, approximately
+
+// How far above the ground the eye is held when the stick is pushed down. 5 m at the
+// closest zoom (0.05 m/px, a 12 m tall screen) puts the surface 100 px below the screen
+// centre — low in frame, still in frame. A smaller clearance buries the horizon; a much
+// larger one makes "down" stop working long before the ground looks close.
+#define CAM_GROUND_CLEARANCE 5.0
+
+// The camera's terrain-following floor (sim/camera.h CameraFloorFn). This is the whole
+// of the fix for "panning down puts the eye inside a mountain": the old limit was a flat
+// PLANET_R + 5, and terrain peaks stand kilometres above the reference radius.
+static double groundRadiusAt(const void *ctx, double angle)
+{
+	return terrainRadiusAt((const Terrain *)ctx, angle);
+}
+
+static DVLB_s         *s_dvlb;
+static shaderProgram_s s_program;
+static int             s_locProjection;
+
+static Vertex *s_vbo;
+static unsigned s_used;
+
+static Terrain       s_terrain;
+static TerrainCache *s_cache;
+static Atmosphere    s_atmo;
+static Camera        s_cam;
+
+static TerrainStripPoint *s_strip;
+static TerrainStripInfo   s_info;
+
+static DayNight s_day;
+
+// The light level at each rung of the strip, filled in the same pass that finds the
+// lowest ground radius (which is where the sqrt the terminator needs is already paid
+// for) and read back two layers later when the ground is pushed. 512 floats is 2 KB —
+// small enough for .bss, unlike the cache and the strip next to it.
+static float s_light[MAX_RUNGS];
+
+// The star field's scroll is driven by how far the camera has TRAVELLED, and the
+// camera's angle comes back from atan2 already wrapped to +/-PI. Feeding that straight
+// in would snap the sky by 250 px every time the camera crossed longitude 180. Tracked
+// unwrapped instead, exactly as tests/test_camera.c had to do to measure the pan.
+static double s_arc;        // metres travelled along the planet, unwrapped
+static double s_prevAngle;
+
+// 12.1. THE CAMERA FOLLOWS THE FLOWN CRAFT. sim/camera.h's `cameraFollow` rides the
+// craft's per-frame motion, so all this side has to keep is where the craft was LAST
+// frame — and a way to know when that memory is worthless.
+//
+// It is worthless whenever the craft's position jumped for a reason that is not motion:
+// an SOI hand-off rebases every coordinate in the scene at once, a staging split moves
+// the centre of mass because mass left the body, and switching craft or loading a world
+// changes which object is being followed at all. Riding a delta across any of those would
+// fling the eye by the size of the discontinuity. `s_followSeeded = false` means "take
+// this frame's position as both ends of the delta", which costs exactly one frame of not
+// following and is invisible.
+static wvec2 s_followPrev;
+static bool  s_followSeeded;
+static int   s_followIdx = -1;   // which body s_followPrev belongs to
+
+// 12.3. The pause menu's whole state. `s_wantExit` is a request rather than an exit: the
+// scene cannot tear itself down from inside worldUpdate — main.c owns the loop and the
+// C3D frame around it — so QUIT raises this and main.c breaks on it at the top of the
+// next frame, which is the same path START took before.
+static bool s_paused;
+static int  s_pauseSel;
+static bool s_wantExit;
+static int  s_savedFlash;   // frames of the save confirmation left to draw
+static bool s_savedOk;      // what that confirmation says — the write's real return value
+
+// ---------------------------------------------------------------------------
+// The craft (4.3).
+//
+// A real rocket now: data/parts.txt is parsed HERE, on the device, from the copy bin2s
+// embedded in .rodata — the same bytes the host suite parses off disk with the same
+// parser, so a malformed part is a red test rather than a crash on a handheld. The stack
+// is assembled by NODE (sim/craft.h), turned into ONE Box2D body (phys/craftbody.h), and
+// drawn as ONE batch (gfx/partdraw.h).
+//
+// The 4.2 stand-in that used to live here had no body, no mass and did not move. Its job
+// was to prove the atlas and the UV convention on a screen, and it did. Everything below
+// the PartSprite array is unchanged from it, exactly as 4.2 predicted: only the SOURCE of
+// the array changed.
+//
+// The rocket starts CRAFT_DROP metres in the air rather than resting on the pad. A craft
+// that starts at rest looks identical whether the terrain contacts work or not; a craft
+// that falls and then STOPS has demonstrated them. That is C17's on-screen proof.
+// ---------------------------------------------------------------------------
+#define PAD_ANGLE  0.0
+#define CRAFT_DROP 0.5f
+
+// 4.4. Throttle change per second while the D-pad is held — a full 0-to-100 sweep in one
+// second.
+#define THROTTLE_RATE 1.0f
+
+// 5.2/5.4. THE DEBRIS BUDGET (C16). How many welded bodies can exist at once: the stage being
+// flown plus everything that has been dropped, broken off, and is still falling. Eight rather
+// than 5.2's four because 5.3 made bodies appear without the player asking — a rocket that
+// hits the ground hard sheds a join per frame, and a cap of four was reached by the second
+// impact.
+//
+// EIGHT AND NOT MORE. Every body is stepped in full every frame: 5.2 measured the permanent
+// cost of one extra body at about 0.06 ms of work and 5.3 measured 0.07, so eight bodies is
+// roughly half a millisecond of a 13.00 ms budget spent on wreckage. Sixteen would be a
+// millisecond spent on things the player has stopped caring about.
+//
+// 5.4 IS WHAT MAKES A CAP HONEST. Until now the cap was a REFUSAL — a full array meant a
+// decoupler silently did nothing and a join that failed under load silently held. That reads
+// as a bug in the physics rather than a budget, because nothing on screen says why. Now the
+// cap evicts: the OLDEST loose body makes room (`debrisOldest`), and separately, anything that
+// has left both the screen and the atmosphere is deleted on its own (`debrisExpired`). The
+// policy is sim/debris.h and is host-tested; this file only supplies the answers and does the
+// freeing.
+//
+// The ACTIVE body is never evicted and never expires, at any altitude. Flying out of the
+// atmosphere is the point of the game.
+#define WORLD_BODY_MAX 8
+
+// 8.6. The save format's cap and this one are the same number in two places, because sim/
+// cannot include scene/ (Makefile.host globs source/sim/*.c and nothing else, deliberately).
+// This is the check that stops them drifting: a world save that silently could not hold the
+// bodies the scene can create would only ever fail on the run where the player blew their
+// rocket into the most pieces, which is the run they most want back.
+_Static_assert(WORLD_BODY_MAX <= WORLDSAVE_BODY_MAX,
+               "the debris budget outgrew the save format - raise WORLDSAVE_BODY_MAX");
+
+// 8.6. Whether this build reads and writes sdmc:/apsis/world.sav at all.
+//
+// OFF in every probe build. A probe injects a specific state and measures it; a world.sav
+// left on the SD card by an earlier run would silently replace that state, and the number
+// that came back would be a measurement of something else entirely. Writing one on the way
+// out would be worse still - it would poison every run after it.
+#if defined(APSIS_WARP_PROBE) || defined(APSIS_SOI_PROBE) || \
+    defined(APSIS_MISSION_PROBE) || defined(APSIS_HEAT_PROBE) || \
+    defined(APSIS_RAILS_PROBE) || defined(APSIS_NODE_PROBE) || \
+    defined(APSIS_MAP_PROBE) || defined(APSIS_SAVE_PROBE) || \
+    defined(APSIS_C14_PROBE) || defined(APSIS_OVERDRAW_PROBE)
+#define WORLD_PERSIST 0
+#else
+#define WORLD_PERSIST 1
+#endif
+
+static PartTable  s_parts;
+static Craft      s_ship;
+
+// 7.4b. True when the rocket on the pad came off the SD card rather than out of worldInit's
+// fallback. The HUD prints it because "did my craft actually load" is otherwise unanswerable
+// from the pad — a saved stack that happens to resemble the default one looks identical.
+static bool       s_shipFromSave;
+
+// 7.4b. How many stage presses this craft takes AS BUILT — the same number the editor's panel
+// showed before launch, carried across the save file.
+//
+// It is a constant, computed once at launch, and the first version of this was wrong about
+// that. It was written as "presses remaining" and recomputed after every firing, which read
+// `pr2` before the first press and `pr2` after it on the device (scratchpad/shots74e). The
+// reason is that STAGING DOES NOT REMOVE PARTS FROM THE CRAFT — sim/staging.h reassigns their
+// welded `group` and leaves the graph alone — so stageListBuild, which reads the graph, keeps
+// seeing every decoupler for ever.
+//
+// The countdown was not reinstated by filtering the list to the flown group. That would mean
+// re-deriving the fire order in this file from `group` and `stage_link`, which is precisely the
+// second source of truth sim/stagelist.h exists to avoid: the panel, the flight button and the
+// readout would each have their own copy of the rule and any two of them could disagree.
+//
+// As a constant it still carries the whole of what 7.4 has to show — that `stage_link` survived
+// the round trip to the SD card and reached the flight model. `parts` says which rocket this is
+// and `pr` says how many presses its staging was configured to take; linking a pair in the
+// editor lowers this by one with `parts` unchanged. What the press ITSELF did is already on the
+// row below, in `bodies`.
+static int        s_stagePresses;
+
+// ---------------------------------------------------------------------------
+// 10.7 — THE FIRST-FLIGHT TUTORIAL, and 10.6's engine voice.
+//
+// The state machine itself is sim/tutorial.c, host-tested; this file only feeds it what
+// is happening and draws the line it asks for. See sim/tutorial.h for why the ordering
+// rule and the dwell live over there rather than as ifs in here.
+//
+// WHY A FILE DECIDES WHETHER TO SHOW IT. sim/ opens nothing, so "is this the player's
+// first flight" is answered here: the presence of sdmc:/apsis/flown.txt. It is written
+// ONCE, on the frame the tutorial finishes, and never read for anything else — so a
+// player who deletes it gets the tutorial back, and a player who never finishes it gets
+// it again next time, which is the right answer for a five-step sequence somebody
+// abandoned halfway.
+//
+// It deliberately does NOT live in the world save (scene/worldstore.c). That file is a
+// snapshot of a flight and can be replaced, deleted or refused; whether this player has
+// ever seen the tutorial is a property of the INSTALL, not of a saved game.
+#define FLOWN_PATH "sdmc:/apsis/flown.txt"
+
+static Tutorial s_tut;
+static bool     s_tutMarked;   // flown.txt written this session — write it once, not 60/s
+
+// 10.6. The engine voice is edge-driven for ignition and level-driven for the rumble, so
+// the previous frame has to be remembered: "the engine just lit" is not a state the sim
+// has, it is a transition.
+//
+// THRUST and not throttle, deliberately. A throttle pushed up on empty tanks lights
+// nothing, and an ignition cue there would be a bang with no rocket behind it.
+static float s_prevThrust;
+
+// 5.2. One CraftBody per welded group. `s_active` is the one the player flies — the group
+// that KEPT its id through the separation, which is the half the craft's root part is in
+// (sim/staging.h). Everything else in the array is falling.
+static CraftBody  s_body[WORLD_BODY_MAX];
+static int        s_bodyCount;
+static int        s_active;
+static wvec2      s_bodyOrigin[WORLD_BODY_MAX];
+static float      s_bodyRot[WORLD_BODY_MAX];
+
+// 6.1. Rails, one state per body. See sim/rails.h for what they are and what "no
+// discontinuity" is being promised.
+//
+// THE SIMULATION CLOCK LIVES HERE, and 6.1 is the first thing that has needed one: every
+// phase up to now advanced the world by a dt and never asked what time it was. A conic is
+// evaluated AT a time, so rails cannot work without one. It is a double because Phase 6.4
+// warps to 100,000x — a float runs out of fractional seconds after about a day of warped
+// flight, and an orbit evaluated at a time that has stopped advancing smoothly is a craft
+// that stutters round its own trajectory.
+//
+// It advances by the same `dt` the physics gets, and by nothing else, so it is exactly the
+// integral of the frames that have been simulated. It is NOT wall time: a dropped frame
+// must not move the craft, for the same reason craftBodyStep is fixed-step.
+static RailsState s_rails[WORLD_BODY_MAX];
+static double     s_simTime;
+static int        s_captures;   // rails entered, ever — on the HUD, see below
+static int        s_releases;   // and left
+
+// The policy is one object for the whole scene: every craft in the same atmosphere goes on
+// rails at the same height, and a per-craft policy would be a per-craft physics.
+//
+// 8.2 MADE IT WRITABLE. `atmo_top` was ATMO_H, a constant, because there was one
+// atmosphere; it is now the current primary's, rewritten by adoptPrimary. It has to
+// follow: the Moon has no air at all, so rails there begin at altitude zero and a craft
+// that used Earth's 50 km would coast down to 50 km ABOVE THE LUNAR SURFACE still in
+// Box2D, burning solver time on a body with nothing to be dragged by. The hysteresis band
+// is unchanged and stays a property of the policy rather than of any planet.
+//
+// One object for the whole scene, still, and that is now a real constraint rather than a
+// free choice: every craft in the scene shares the current primary. See adoptPrimary.
+static RailsPolicy s_railsPolicy = { ATMO_H, RAILS_MARGIN };
+
+// 8.3. Landing, one state and one fix per body. See sim/landing.h for what "landed" means
+// and why the release test is asymmetric.
+static LandingState s_landed[WORLD_BODY_MAX];
+static SurfaceFix   s_fix[WORLD_BODY_MAX];
+static int          s_touchdowns;   // craft parked, ever — on the HUD, see below
+static int          s_liftoffs;     // and unparked
+
+// One policy for the whole scene, like the rails one above and for the same reason: a
+// per-craft landing rule would be a per-craft physics.
+//
+// THE NUMBERS, AND WHERE THEY COME FROM. Every one of them is set by something already in
+// the game rather than picked to look reasonable:
+//
+//   touch_clear 0.50 m — phys/craftbody.h's craftBodyGroundClearance is the LOWEST HULL
+//     POINT above the terrain under it, and a rocket held up by contact constraints sits
+//     within a few millimetres either side of zero. Half a metre is two orders of magnitude
+//     more than the residual and still far smaller than the 4.4 m the default craft's landing
+//     end is tall, so it cannot be satisfied by anything but actually touching.
+//
+//   land_speed 0.50 m/s — one thirtieth of a pixel per frame at MPP_NEAR = 0.05 m/px. A
+//     craft moving slower than this is, at the tightest zoom the camera has, not moving.
+//
+//   land_spin 0.10 rad/s = 5.7 deg/s — deliberately looser than the 0.063 rad/s (3.6 deg/s)
+//     uncommanded roll the default craft carries off the pad, which is a real measured
+//     number and is on the end-of-phases list as its own item. A threshold below it would
+//     make the stock rocket unlandable for a reason that has nothing to do with landing.
+//
+//   dwell 0.50 s = 30 frames — half a second is roughly two bounces of a rocket dropped from
+//     a metre at 9.81 m/s^2, so it outlasts the settling rather than sampling the middle of
+//     it. tests/test_landing.c asserts exactly that with a twenty-bounce sequence.
+//
+// tests/test_landing.c repeats these literals, because it grades the policy and world.c is
+// device-only. If either copy is changed the other has to be.
+static const LandingPolicy s_landingPolicy = {
+	.touch_clear = 0.50f,
+	.land_speed  = 0.50f,
+	.land_spin   = 0.10f,
+	.dwell       = 0.50f,
+};
+
+// 8.4. Reentry heating, one state per body. Same shape as the rails and landing arrays above
+// and for the same reason: heat is a property of a BODY, not of the craft design, and a
+// booster shed at Mach 6 keeps the heat it had when it left.
+//
+// `s_heatBreak` is the one-frame handshake between the heat model and 5.3's break machinery.
+// sim/heating.h refuses to own a second destruction path, so a burn-up sets this flag and
+// breakJoints — the function that already knows how to take a rocket apart — acts on it.
+static HeatState s_heat[WORLD_BODY_MAX];
+static bool      s_heatBreak[WORLD_BODY_MAX];
+static int       s_burnups;    // heat destructions, ever — on the HUD
+static HeatPolicy s_heatPolicy;
+
+// The heat a piece takes with it when a body splits, whether the split was a decoupler, a
+// structural break or a burn-up. Temperature and peak CARRY OVER — a booster shed at Mach 6
+// is already that hot and did not just appear cold — but `failed` is CLEARED.
+//
+// Clearing it is the whole reason this is a function rather than a plain copy. A piece that
+// is still above fail_t raises its own HEAT_BURNUP on its next stepped frame and sheds a
+// joint of its own, so a craft that gets too hot comes apart COMPLETELY, one joint a frame,
+// instead of splitting once and then flying on in two halves. That cascade is what makes
+// burn-up read as destruction without sim/heating.h having to own a destruction path.
+static HeatState heatInherit(const HeatState *parent)
+{
+	HeatState hs = *parent;
+	hs.failed = false;
+	return hs;
+}
+
+// 6.4. Time warp. The level is an index into sim/warp.h's ladder, not a multiplier, so the
+// two buttons below can only ever land on a rate the policy has agreed to.
+//
+// WARP IS A PROPERTY OF THE WHOLE WORLD, not of the flown craft. The clock every body reads
+// is `s_simTime`, so running it fast while ANY body is still being integrated by Box2D
+// would advance that body's conic-less neighbours around it without advancing it — a
+// booster left behind in the atmosphere would appear to hang in the air while the planet
+// turned underneath it. Hence sim/warp.h's `all_on_rails` gate, evaluated over every live
+// body rather than over the active one.
+//
+// `s_warpMax` is stored rather than recomputed for the readout because it is the number
+// that explains a refused button press: the HUD shows level and ceiling together, so
+// "SELECT does nothing" is legible as "the ceiling is already here" instead of as a dead
+// button.
+static int s_warpLevel;
+static int s_warpMax;
+
+// 6.2. The flown craft's conic, resampled every frame, plus what the cull did with it.
+//
+// `s_trajOk` is the guard against the same degeneracy rails refuses a capture for: a
+// craft sitting still on the pad has zero angular momentum, so its "orbit" has a NaN
+// argument of periapsis and every sampled point comes back NaN. Drawing that produces
+// either nothing or a garbage triangle across the screen, and neither says why. The test
+// is finiteness of the elements themselves rather than a threshold on the state, because
+// that is exactly the quantity that goes wrong.
+static wvec2 s_traj[TRAJ_POINTS];
+static int   s_trajPts;      // points sampled this frame, 0 when there is no valid conic
+static int   s_trajEmit;     // segments that became vertices
+static int   s_trajCull;     // segments C9 rejected before they could
+static bool  s_trajOk;
+
+// density 0.7: the step next to the craft is (1+d)/(1-d) = 5.7x finer than the step
+// opposite it. open_frac 0.6 stops an escape trajectory before it runs off to infinity.
+static const TrajPolicy s_trajPolicy = { 0.7, 0.6 };
+
+// Cyan, fading from the craft towards the far end so the line shows which way round the
+// orbit the craft is travelling — a uniform ring cannot. 1.5 px half-width is the Phase 1
+// spike's line, which is what the frame budget was measured against.
+static const TrajStyle s_trajStyle = { 1.5f, 0.25f, 0.82f, 0.79f, 0.85f, 0.20f };
+
+// 6.5. The manoeuvre node, and the conic the craft would be on after burning it.
+//
+// The node itself is one small struct of pure numbers (see sim/node.h); everything below
+// is the machinery for showing it. `s_nodeTraj` is a SECOND point buffer rather than a
+// reuse of `s_traj`, because both conics are on screen at once — that is the entire point
+// of a manoeuvre node, comparing where you are going with where you would go.
+//
+// The style is amber against the current orbit's cyan. Two lines of the same colour with
+// a common point of tangency are genuinely hard to tell apart at map zoom, and the one
+// that matters is the one you have not flown yet, so the planned orbit is the warmer and
+// slightly brighter of the two.
+static ManoeuvreNode s_node;
+static Orbit s_curOrbit;     // the conic drawn this frame; the node is planned against it
+static bool  s_curOrbitOk;
+static wvec2 s_nodeTraj[TRAJ_POINTS];
+static int   s_nodePts;
+static int   s_nodeEmit;
+static int   s_nodeCull;
+static bool  s_nodeOk;
+static Orbit s_nodeOrbit;
+
+static const TrajStyle s_nodeStyle = { 1.5f, 0.98f, 0.62f, 0.16f, 0.90f, 0.30f };
+
+// Touch-drag scaling. A full-width drag of the 320 px touch screen is NODE_DV_FULL m/s of
+// prograde change: 200 m/s is about a fifth of what it takes to circularise from this
+// planet's low orbit, so a single drag is a coarse setting and a series of them is a fine
+// one, which is the behaviour a resistive panel can actually deliver. A full-HEIGHT drag
+// of the 240 px screen slides the node a whole revolution around the orbit.
+#define NODE_DV_FULL     200.0
+#define NODE_TIME_COL    80      // touch x below this slides the node in time, not in dv
+#define NODE_TAP_PX      4       // a press-and-release inside this is a tap, not a drag
+#define NODE_DV_MAX      5000.0  // clamp, so a stylus skip cannot ask for an escape burn
+#define NODE_TOUCH_W     320     // the 3DS touch panel, in its own coordinates
+#define NODE_TOUCH_H     240
+#define NODE_LEAD_S      60.0    // where a node goes when the orbit has no apoapsis
+#define NODE_OPEN_SLIDE  600.0   // seconds a full-height drag covers on an open conic
+
+// Drag state. Latched at touch-DOWN and read for the whole gesture, so the node follows
+// the stylus absolutely rather than accumulating per-frame deltas: a resistive panel drops
+// samples, and an accumulating drag turns every dropped sample into permanent drift.
+static u16    s_touchX0, s_touchY0;
+static bool   s_touchMoved;
+static bool   s_dragTime;    // the gesture started in the time column
+static double s_dragPro, s_dragNorm, s_dragT;
+
+// 6.3. The body tree the map layer iterates. 8.1 FILLED IT IN: it held one body — the
+// planet that had been here since Phase 3, re-expressed as a System root so the map had
+// something to walk — and now holds all eight of `sim/bodies.h`, built by `bodiesBuild`.
+//
+// The home planet did not change when the other seven arrived. Earth's row in that table
+// reproduces PLANET_R, 9.81, SEED and the 3.4 atmosphere exactly, and tests/test_bodies.c
+// asserts each of them against a second, independent copy of the literal. So the rocket is
+// standing on the same ground it was standing on before Phase 8.
+//
+// 8.2 CHANGED THE FLIGHT FRAME FROM A CONSTANT INTO A VARIABLE. Until 8.2 `s_primary` was
+// written once, at init, and read at three places; the camera was in Earth's planet-frame,
+// the terrain and the atmosphere were Earth's, and every craft was integrated against a mu
+// that was a compile-time expression. All four now follow the craft. `adoptPrimary` below
+// swaps the whole flight frame over to a different body, and `handOffSOI` decides when.
+//
+// What the Sun being the root still means: it changes what the MAP can walk, and now also
+// which body's sphere a craft can be handed OUT to. A craft that leaves Earth is promoted
+// to the Sun and orbits it, which is what an interplanetary transfer is.
+//
+// WHAT DREW NOTHING AT 8.1, AND WHY 8.2d FIXED IT: the map layer. Every one of the seven
+// new bodies was off the top screen at every zoom the camera allowed — the Moon is
+// 19,220 km away and the far zoom limit was a flat `MPP_FAR` of 12,000 m/px, which puts it
+// 1,600 px beyond a 400 px screen; Mars was three orders of magnitude worse again. `map_v`
+// was 0 in all 1,201 frames of the 8.1 probe sweep, exactly as it had been with one body.
+// The far limit is now derived from the primary's own reach (see MPP_FIT_MARGIN and
+// primaryOuterRadius), which is what puts the Moon on the screen; 8.2f re-runs this sweep.
+//
+// The LOD classification DOES move, and that was worth measuring rather than predicting —
+// the first draft of this comment asserted the dot tier would never fire, and the probe
+// said otherwise. Over the 8.1 MPP_NEAR -> 12,000 ramp, `sdmc:/apsis/mapprobe.csv` read:
+//
+//        0.25 ..    51.5 m/px    full 8  quad 0  dot 0    map_v 0
+//       52.0 ..    93.7          full 7  quad 1  dot 0    map_v 0
+//       94.7 ..   205.4          full 6  quad 2  dot 0    map_v 0
+//      207.6 ..   373.9          full 6  quad 1  dot 1    map_v 0
+//      377.8 .. 11876.8          full 6  quad 0  dot 2    map_v 0
+//
+// C13's dot tier fires on Phobos and Deimos, whose 563 m and 310 m radii go sub-pixel long
+// before anything else does, and the off-screen test then throws the dot away — `pinned`
+// exempts a body from C3's SIZE reject, not from being off the edge of the screen. The
+// useful part is the four columns summing to 8 in every frame: that is the observable proof
+// that the tree really holds eight bodies and the map really walks all of them, which is
+// what 8.1 had to demonstrate on device. With one body it read 1.
+//
+// The zoom range that would actually reach the Moon was 8.2d's job, where a transfer is
+// something the player has to be able to SEE before they can plan it. Stated here so the
+// zeros are a known state rather than a suspected bug.
+static System s_system;
+static int    s_primary;
+
+// 8.2. The current primary's gravitational parameter, and the only piece of it that needs a
+// variable of its own. The radius and the atmosphere depth live in `s_terrain` and `s_atmo`
+// and are read back out through PRIMARY_R / PRIMARY_ATMO_H, so there is exactly one copy of
+// each; neither struct carries mu, so this is the third. Written by adoptPrimary and by
+// nothing else.
+static double s_primaryMu;
+
+// 8.2. How many spheres of influence have been entered and left this session. Not state —
+// nothing reads them back — but a hand-off is a single frame in the middle of a ten-minute
+// coast, and a counter is the only way to see one happened after the fact. The HUD shows
+// both (8.2e) and the device measurement in 8.2f is read off them.
+static int s_soiEnters;
+static int s_soiExits;
+
+// 8.5. The mission log. ONE per world and not one per body, unlike s_rails/s_landed/
+// s_heat above: those are properties of a piece of hardware and are thrown away when it
+// is, whereas this is what the PLAYER has done and has to outlive every craft in the
+// scene — including the one that just burned up.
+//
+// Every earn below is driven unconditionally from the flight loop, with no "have I told
+// them yet" test at the call site, because missionEarn already is that test (see
+// sim/mission.h). A second one here is exactly how the log and the table start to
+// disagree.
+static MissionLog s_mission;
+
+// 8.6. The world on its way to and from the SD card.
+//
+// ONE of them, at file scope, and never on the stack: WORLDSAVE_MAX_BYTES is about 46 KB and
+// the struct itself is about 7 KB, against a 32 KB main thread stack on the 3DS. The buffer
+// the text goes through is scene/worldstore.c's, for the same reason.
+static WorldSave s_save;
+
+// 6.3. C2's ladder. 12 px is roughly where a six-part rocket stops having distinguishable
+// parts; 3 px is where a sized quad stops being worth more than a fixed dot; 1 px is C3's
+// own threshold, stated in the constraint itself.
+static const MapLodPolicy s_mapPolicy = { 12.0, 3.0, 1.0 };
+
+// Pale blue-white for a body or craft proxy, dim cyan for an SOI boundary. `ring_tol_px`
+// 0.5 is half a pixel of chord sag — invisible, and what keeps a small ring down at
+// MAP_RING_MIN_SEG segments instead of tessellating a circle nobody can resolve.
+static const MapStyle s_mapStyle = {
+	0.85f, 0.90f, 1.00f, 0.95f,
+	0.30f, 0.70f, 0.75f, 0.35f,
+	1.0f,
+	0.5
+};
+
+static MapDrawStats s_mapStats;
+
+// 6.3. Per-body LOD, decided ONCE per frame and read by three separate loops — the plumes,
+// the parts and the proxies. Deciding it three times would be three chances for them to
+// disagree, and that failure shows up on screen as a flame with no rocket attached to it.
+static MapLod s_bodyLod[WORLD_BODY_MAX];
+static int    s_lodCount[4];
+
+// 6.3 PROBE. Compiled in with `make APSIS_MAP_PROBE=1`, and out of the shipping build.
+//
+// The claim 6.3 has to prove is a curve, not a state: as the player zooms out, the craft's
+// contribution to the vertex buffer must fall from N part sprites, to one quad, to one
+// two-pixel dot. Sampling that with the screenshot harness cannot work — its finest step is
+// a two-second key hold, and two seconds of CAM_ZOOM_RATE is a 148x change in zoom, which
+// steps clean over the entire MAP_LOD_QUAD band in a single sample. The tier would be FULL
+// in one shot and DOT in the next, and the band in between would be unmeasured.
+//
+// So the probe drives the zoom itself, one geometric step per FRAME, and writes a row per
+// frame. Every tier boundary is then crossed with dozens of samples either side of it, and
+// the evidence is a table rather than an inference.
+//
+// It changes nothing but the zoom input: same craft, same physics, same draw path.
+#ifdef APSIS_MAP_PROBE
+#define MAP_PROBE_FRAMES 1200
+static FILE *s_mapProbeLog;
+static int   s_mapProbeFrame = -1;   // -1 until worldDraw has run once
+static int   s_mapProbeRamp;         // how many times the ramp has actually stepped
+static bool  s_mapProbeDone;         // the sweep has finished — do NOT reopen and truncate
+#endif
+
+// 6.4 PROBE. Compiled in with `make APSIS_WARP_PROBE=1`, and out of the shipping build.
+//
+// PLAN.md's verify for 6.4 is "frame time at max warp vs 1x — expect no meaningful
+// difference". Two things stop that being measurable in the shipping build.
+//
+// The first is that THE DEFAULT CRAFT CANNOT REACH SPACE. It carries an uncommanded roll and
+// is torn apart by drag at about 3,765 m, so it never gets on rails, and a craft that is not
+// on rails may not warp at all — the measurement would be 1x against 1x. So the probe places
+// body 0 directly into a circular orbit at WARP_PROBE_ALT and marks it captured. That is the
+// same RailsState a real capture would have produced; nothing about the warp path is faked.
+//
+// The second is that the ladder is nine steps and the key harness cannot press SELECT nine
+// times with any accuracy. So the probe drives the level from the frame counter, holding each
+// rung for WARP_PROBE_HOLD frames, and writes a row per frame. The comparison is then between
+// two long stretches of the same run rather than between two runs.
+//
+// It changes nothing else: same craft, same draw path, same physics for anything off rails.
+#ifdef APSIS_WARP_PROBE
+#ifndef WARP_PROBE_HOLD
+// Frames per rung of the frame-driven ladder. 3 s at 60 Hz, long enough for a p50 that is not
+// just the emulator settling after the level changed. SET IT TO 0 to hand the ladder back to
+// SELECT and B: that is the only way to prove the buttons work at all, because the shipping
+// craft cannot reach space and so is never on rails to warp from.
+#define WARP_PROBE_HOLD 180
+#endif
+#define WARP_PROBE_ALT  100000.0         // circular, and twice ATMO_H so it never re-enters
+#ifndef WARP_PROBE_VFRAC
+// Fraction of circular speed to inject at. 1.0 is the measurement run: a circular orbit
+// whose periapsis IS its own radius, clear of the air, so warpMaxLevel reaches the top rung
+// and the run measures the warp. Below about 0.9 the periapsis drops into the atmosphere and
+// the run measures the CLAMP instead — which is the whole point of being able to override it.
+#define WARP_PROBE_VFRAC 1.0
+#endif
+#ifndef WARP_PROBE_MPP
+// The zoom the probe starts at, in metres per pixel. See worldInit for why it is not
+// MPP_START. Override it with MPP_START to reproduce the first, terrain-only run.
+#define WARP_PROBE_MPP 7000.0
+#endif
+// 6.5 PROBE. Built with `-DAPSIS_NODE_PROBE=1`, and it REQUIRES the 6.4 warp probe's
+// orbital injection to be built in too, because the shipping craft cannot reach space and a
+// manoeuvre node on a craft standing on the pad has nothing to plan against. The full line is
+//
+//     make EXTRA_CFLAGS='-DAPSIS_WARP_PROBE=1 -DWARP_PROBE_HOLD=0 -DAPSIS_NODE_PROBE=1'
+//
+// with WARP_PROBE_HOLD=0 so the warp ladder stays at 1x and this probe measures the node
+// rather than the two together. Reusing 6.4's injection rather than writing a second one is
+// deliberate: two probes that put the craft in "the same" orbit by two routes would
+// eventually stop agreeing, and the difference would be attributed to whatever was being
+// measured at the time.
+//
+// The probe walks the node's prograde delta-v up a ladder of rungs, holding each for
+// NODE_PROBE_HOLD frames, and logs both what the code predicted and what the closed-form
+// answer is. For a PROGRADE burn from a CIRCULAR orbit the burn point becomes the new
+// periapsis and the new apoapsis follows from vis-viva alone, so the check is arithmetic
+// the renderer cannot influence.
+#ifdef APSIS_NODE_PROBE
+#ifndef NODE_PROBE_HOLD
+#define NODE_PROBE_HOLD 120
+#endif
+#define NODE_PROBE_RUNGS 8
+static const double s_nodeProbeDv[NODE_PROBE_RUNGS] = {
+	0.0, 25.0, 50.0, 100.0, 200.0, 400.0, 800.0, 1600.0
+};
+static FILE *s_nodeProbeLog;
+static int   s_nodeProbeFrame = -1;
+static bool  s_nodeProbeDone;
+#endif
+
+static FILE *s_warpProbeLog;
+static int   s_warpProbeFrame = -1;      // -1 until worldDraw has run once
+static bool  s_warpProbeDone;            // see the 6.3 probe: do NOT reopen and truncate
+#endif
+
+// 6.1 PROBE. Compiled in with `make APSIS_RAILS_PROBE=1` to take the measurement PLAN.md
+// asks for, and out of the shipping build.
+//
+// Sampling the HUD either side of the crossing cannot prove continuity: the harness can
+// only screenshot every two seconds, and two seconds at orbital speed is two kilometres.
+// So the seam is measured AT the seam — the state is read from the outgoing simulation and
+// from the incoming one on the same frame, and the difference between them is the
+// discontinuity, in metres and metres per second, with nothing in between to hide it.
+//
+// APSIS_RAILS_TOP overrides the boundary the policy uses so the crossing is reachable in a
+// short run. It changes NOTHING else: the atmosphere gradient and the drag model keep the
+// shipping ATMO_H, so the flight up to the boundary is the same flight.
+#ifdef APSIS_RAILS_PROBE
+#ifndef APSIS_RAILS_TOP
+#define APSIS_RAILS_TOP ATMO_H
+#endif
+static const RailsPolicy s_probePolicy = { (double)APSIS_RAILS_TOP, RAILS_MARGIN };
+#define RAILS_POLICY (&s_probePolicy)
+
+static float s_probeDPos;    // metres the craft moved across the last transition
+static float s_probeDVel;    // metres per second it changed by
+static float s_probeAlt;     // altitude the last transition happened at
+static int   s_probeDir;     // +1 the last one was a capture, -1 a release, 0 none yet
+static int   s_probeRefused; // captures railsCapture declined — the radial degeneracy
+#else
+#define RAILS_POLICY (&s_railsPolicy)
+#endif
+
+// 8.2 PROBE. Compiled in with `make EXTRA_CFLAGS=-DAPSIS_SOI_PROBE`, and out of the
+// shipping build.
+//
+// WHY THIS CANNOT BE A HOST TEST, which is the whole reason it exists. tests/test_soi.c
+// already flies a lunar flyby twice — once through craftUpdateSOI and once through
+// soiTransition + craftReparent — and asserts the two agree on absolute position to 1 m.
+// That is the CONIC half of the hand-off, and it is proven. The half it cannot reach is
+// everything under source/phys/: Makefile.host globs `sim/*.c` only, so craftBodySetPrimary,
+// the physics-frame replant inside it, and the railsCapture that re-derives the conic
+// against the new mu have no host coverage at all and never can have. They run here or they
+// are unproven.
+//
+// FLYING THERE IS NOT AN OPTION EITHER. A real Earth -> Moon transfer needs a phased
+// injection burn the key harness cannot perform — `tools/run_azahar_keys.ps1` presses
+// buttons on a schedule and cannot close a loop — and 6.4's warp is refused outright while
+// an engine is lit, so the coast would take real hours. So the craft is INJECTED, exactly
+// as 6.4's probe injects a circular orbit: placed on rails just outside the Moon's sphere,
+// heading in, with the clock wound to SOI_PROBE_WARP.
+//
+// The geometry is chosen to avoid the one state the hand-off cannot survive. A craft aimed
+// at the Moon's CENTRE has zero angular momentum about it, which is the radial degeneracy
+// sim/rails.h documents — railsCapture would refuse the re-capture and the probe would
+// measure the refusal rather than the transition. SOI_PROBE_VTAN is the impact parameter
+// that avoids it: 30 m/s of cross-track at the boundary puts periapsis about 380 km from
+// the Moon's centre, well clear of its 86.85 km surface, so the craft flies past and leaves
+// again and the run yields an EXIT as well as an ENTER.
+//
+// SOI_PROBE_VIN is 100 m/s inbound and is bounded from above by Earth, not by the Moon: the
+// injection state is 20.2 Mm out, where escape is 314 m/s, and a faster approach would push
+// the craft's Earth conic hyperbolic and hand it to the Sun before it ever reached the Moon.
+#ifdef APSIS_SOI_PROBE
+#ifndef SOI_PROBE_WARP
+#define SOI_PROBE_WARP 7          // sim/warp.h's ladder: index 7 is 10,000x
+#endif
+#define SOI_PROBE_MARGIN 1.05     // start this many SOI radii out from the Moon
+#define SOI_PROBE_VIN    100.0    // m/s toward the Moon, relative to it
+#define SOI_PROBE_VTAN    30.0    // m/s across the approach — the impact parameter
+
+static FILE  *s_soiProbeLog;
+static int    s_soiProbeFrame;
+
+// The measurement itself: how far the craft moved, IN THE ROOT FRAME, across the last
+// hand-off. Root frame and not the primary's, because the primary is the thing that
+// changed — a difference taken in either body's own frame would be the size of the offset
+// between them and would say nothing. Both must read 0 for soi.h's "exact in position and
+// velocity" to be a measurement rather than a claim.
+static double s_soiProbeDPos;
+static double s_soiProbeDVel;
+static int    s_soiProbeLast;   // +1 the last event was an entry, -1 an exit, 0 none yet
+static double s_soiProbeT;      // sim time it happened at
+static int    s_soiProbeRefused; // re-captures railsCapture declined at the hand-off
+#endif
+
+// 8.4 PROBE. Compiled in with `make EXTRA_CFLAGS=-DAPSIS_HEAT_PROBE`, and out of the
+// shipping build.
+//
+// PLAN.md's verify for 8.4 is a reentry that gets hot, glows, and can be destroyed by the
+// heat. Three things stop that being reachable in the shipping build.
+//
+// The first is the one 6.4 hit: THE DEFAULT CRAFT CANNOT REACH SPACE, so it can never come
+// back down through the air at orbital speed. So the probe places body 0 directly on an
+// entry state — inside the atmosphere, at orbital speed, aimed down — and leaves it OFF
+// RAILS, which is the one difference from 6.4's injection. Rails would freeze the craft on
+// a conic and sim/heating.h only runs on a body Box2D is actually stepping.
+//
+// The second is that THE CAMERA DOES NOT FOLLOW THE CRAFT. It is panned by hand and nothing
+// in the shipping build ever moves it on its own, while an entry happens 45 km up and
+// hundreds of kilometres downrange of the pad. Without a pin, a screenshot of the glow would
+// be a screenshot of empty sky, and §12 says a visual claim has to be looked at. So the
+// probe pins the camera to the flown body's centre of mass every frame. That pin is the
+// only thing in this file that moves the camera by itself, which is exactly why it is
+// probe-only and not a quiet change to the shipping camera.
+//
+// The third is that the HUD carries the temperature to four digits in one corner and the
+// whole entry is over in under a minute. So the probe writes a row per frame — the same
+// shape 6.4 and 8.2 write — and the temperature curve is read out of the CSV rather than
+// off twenty PNGs.
+//
+// It changes nothing else: same craft, same draw path, same heating, same break machinery.
+#ifdef APSIS_HEAT_PROBE
+#ifndef HEAT_PROBE_ALT
+// Entry interface altitude, metres. Below ATMO_H (50 km) so the craft is in air from the
+// first frame, and below the rails floor (ATMO_H + RAILS_MARGIN) so railsWanted cannot
+// capture it out from under the measurement on frame one.
+#define HEAT_PROBE_ALT 45000.0
+#endif
+#ifndef HEAT_PROBE_VFRAC
+// Fraction of circular speed at the interface. 1.0 is a decaying orbit rather than a
+// contrived one: the craft arrives carrying exactly the energy an orbiting craft has, which
+// is the case the heating model exists for.
+#define HEAT_PROBE_VFRAC 1.0
+#endif
+#ifndef HEAT_PROBE_FPA
+// Flight path angle BELOW the local horizon, in degrees. 15 is steep for a real entry and
+// deliberately so: it is the shortest path from the interface into the glow, and the run has
+// to fit inside one key-harness capture. A shallower entry heats by the same arithmetic,
+// only more slowly — override it to check that.
+#define HEAT_PROBE_FPA 15.0
+#endif
+#ifndef HEAT_PROBE_MPP
+// The zoom to watch it from, metres per pixel. MPP_START's 0.25 is a 100 m window: the craft
+// is about 12 m long, so the glow — 2.2 craft radii at its widest — fills a good part of the
+// 400x240 top screen and can actually be judged in a PNG rather than guessed at.
+#define HEAT_PROBE_MPP 0.25
+#endif
+
+static FILE *s_heatProbeLog;
+static int   s_heatProbeFrame;
+#endif
+
+// 8.5 PROBE. Compiled in with `make EXTRA_CFLAGS=-DAPSIS_MISSION_PROBE`, and out of the
+// shipping build.
+//
+// WHAT IT HAS TO GET PAST. MISSION_ORBIT is earned inside the success branch of
+// `railsCapture` in stepOrRail, and neither existing probe can reach that branch: 6.4's
+// warp probe and 8.2's SOI probe both write `s_rails[0].on = true` at init, so the craft is
+// ALREADY on rails and the capture never runs. Flying there is not an option either, for the
+// reason 6.4's block sets out at length — the default craft is torn apart by drag at about
+// 3,765 m and never reaches space at all.
+//
+// So this probe injects a coasting state and leaves rails OFF, the same way 8.4's does. On
+// the first frame `railsWanted` sees an altitude above the rails floor and no thrust, and the
+// SHIPPING `railsCapture` runs — the same call, in the same place, that a real ascent would
+// reach. Nothing about the earn path is faked; only the way the craft got up there is.
+//
+// MISSION_PROBE_VFRAC is the whole instrument. At 1.0 the injection is circular and the earn
+// must happen; the two overrides below are the red checks, and both are states a real player
+// reaches:
+//
+//     1.45  faster than escape (sqrt(2) = 1.414), so the conic is a HYPERBOLA. railsCapture
+//           still succeeds — rails carry any coasting body, bound or not — so this isolates
+//           `orbitIsClosed` and nothing else. A craft leaving on an escape trajectory must
+//           not be credited with an orbit.
+//     0.70  bound, but the ellipse's periapsis lands at about 0.32 of the injection radius,
+//           which is deep inside the planet. This isolates the periapsis test: a suborbital
+//           arc is not an orbit however high its apoapsis is.
+#ifdef APSIS_WORLDSAVE_PROBE
+// 8.6. The world-save round trip, measured on the device, once, at a fixed frame.
+//
+// FRAME 300 - five seconds in - and not frame 0, because a snapshot taken on the boot frame
+// is a snapshot of .bss: the clock is still zero, the tanks are still full, the craft has not
+// moved and every tally is zero. A round trip that only ever carries zeros is a round trip
+// that would pass with the writer commented out.
+#define WSP_FRAME 300
+static bool     s_wsProbeDone;
+static unsigned s_wsProbeFrame;
+#endif
+
+#ifdef APSIS_C14_PROBE
+// 9.1. What culling ledger item C14 would actually be worth.
+//
+// C14 as written says "only the active craft is integrated; every other craft is six numbers
+// advanced analytically". What the game does instead is decide per body, on altitude and
+// thrust, through the same rails hysteresis — so a spent booster tumbling at 8 km is still in
+// the solver while an identical one above the atmosphere is not.
+//
+// Before that difference is either implemented or written off it has to be PRICED, and the
+// price is one number: how many milliseconds a frame go into craftBodyStep for bodies that
+// are not the one the player is flying. Everything else — the landed park, the rails branch —
+// returns before the step and costs nothing, so this is the whole of the saving C14 could
+// ever produce.
+//
+// Ticks and not milliseconds in the hot path: the conversion is a division, and it happens
+// once, at exit, on numbers that have already been summed.
+static u64 s_c14ActiveTicks;   // craftBodyStep for b == s_active
+static u64 s_c14OtherTicks;    // craftBodyStep for every other body
+static u64 s_c14StepFrames;    // frames in which at least one body was stepped
+static u64 s_c14OtherSteps;    // how many inactive-body steps ran in total
+static u64 s_c14WorstOther;    // the worst single frame's inactive total, in ticks
+static u64 s_c14FrameOther;    // this frame's inactive total, folded into the worst each frame
+static int s_c14MaxBodies;     // most bodies alive at once during the run
+#endif
+
+#ifdef APSIS_MISSION_PROBE
+#ifndef MISSION_PROBE_ALT
+#define MISSION_PROBE_ALT 100000.0    // twice ATMO_H, so the rails floor is cleared outright
+#endif
+#ifndef MISSION_PROBE_VFRAC
+#define MISSION_PROBE_VFRAC 1.0       // fraction of circular speed — see above
+#endif
+#ifndef MISSION_PROBE_MPP
+#define MISSION_PROBE_MPP 2000.0      // enough to hold the whole orbit on the top screen
+#endif
+
+static FILE *s_missionProbeLog;
+static int   s_missionProbeFrame;
+#endif
+
+// The CURRENT primary's gravitational parameter.
+//
+// 8.2 TURNED THIS FROM A CONSTANT EXPRESSION INTO A VARIABLE. It was
+// `gravityMu(9.81, PLANET_R)` — a compile-time constant folded into every use site, derived
+// exactly as phys/craftbody.c derived its own, and correct for as long as there was one
+// planet. It is now `s_primaryMu`, written by adoptPrimary from `bodyMu(bodiesGet(body))`,
+// which is `g * r^2` on the body's own two numbers. At Earth it evaluates to the same
+// 9.81 * 318550^2 it always did, which is why nothing about flight at Earth changes.
+//
+// The macro is kept rather than the sites being rewritten to `s_primaryMu` because it names
+// what the number IS at ten call sites — the mu the rails, the node preview and the warp
+// probe are all working against — and because the diff for 8.2 is then only the definition.
+#define WORLD_MU (s_primaryMu)
+
+// 5.4. Spawn order, and how many bodies have been deleted since the scene loaded.
+//
+// `s_bodyAge` is a SEQUENCE NUMBER per slot, not a time — sim/debris.h says why. Slots are
+// reused by the swap-remove in `dropBody`, so the array index is not an age and cannot be used
+// as one; that is exactly the mistake this array exists to prevent.
+static unsigned   s_bodyAge[WORLD_BODY_MAX];
+static unsigned   s_bodySeq;
+static int        s_despawns;
+
+// 6.6. How many times the flown body has been changed. The HUD's `N/M` already shows which
+// one is flown, so this is not for the player — it is what the device measurement counts, a
+// cumulative number surviving in a CSV column where `N/M` only says where the run ended up.
+static int        s_switches;
+
+// 5.3's break counter, for the bodies that no longer exist. See worldBreakTotal.
+static int        s_breaksGone;
+
+// 5.2. Resolved ONCE per craft slot at load: the atlas sprite, and the engine's plume
+// attachment if the part has one. The per-body sprite lists below are rebuilt from these
+// when the groups change, so a staging event never re-runs atlasSpriteIndex's strcmp.
+static int   s_slotSprite[CRAFT_PART_MAX];
+static vec2  s_slotPlumeAt[CRAFT_PART_MAX];
+static float s_slotNozzle[CRAFT_PART_MAX];   // 0 for a part with no engine node
+
+// The draw lists, GROUPED BY BODY: body b's parts are s_craft[s_craftFirst[b] ..
+// +s_craftLen[b]). Grouped rather than interleaved because each body has its own transform
+// and partDrawBuild takes one transform for a run — and because keeping the runs adjacent is
+// what lets every body's parts still go out in ONE C3D_DrawArrays, which is C19.
+static PartSprite s_craft[CRAFT_PART_MAX];
+static int        s_craftFirst[WORLD_BODY_MAX];
+static int        s_craftLen[WORLD_BODY_MAX];
+static int        s_craftCount;
+
+// 4.6. One entry per engine. `s_plumeVerts` is what the readout reports: it is the CULL made
+// visible, because six vertices per engine when the throttle is up and zero when it is down
+// is the only cheap proof C12's two culls are running rather than merely written.
+static PlumeSource s_plume[CRAFT_PART_MAX];
+static int         s_plumeFirst[WORLD_BODY_MAX];
+static int         s_plumeLen[WORLD_BODY_MAX];
+static int         s_plumeCount;
+static int         s_plumeVerts;
+
+// 8.4. The same proof for the glow layer: six vertices per glowing body and zero for every
+// body that is merely warm or off screen. A reentry that reports 0 here has been culled, and
+// an ascent that reports 6 has not. `s_heatPx` is the layer's own overdraw charge, summed by
+// the same loop so that a body the viewport rejected is charged nothing.
+static int         s_heatVerts;
+static unsigned    s_heatPx;
+
+// The body the player is flying, or NULL if the craft failed to build. Every accessor at the
+// bottom of this file goes through it, so "there is no craft" is expressed once.
+static CraftBody *activeBody(void)
+{
+	return (s_bodyCount > 0 && s_active >= 0 && s_active < s_bodyCount)
+	       ? &s_body[s_active] : NULL;
+}
+
+// 5.2. Rebuild the per-body draw lists from the craft's CURRENT group ids. Called at load and
+// once per staging event — never per frame. O(bodies x parts), which is 4 x 96 integer
+// compares at the worst size this scene can reach.
+// 7.4b + 8.6. Everything about the scene that is a FUNCTION OF THE CRAFT, recomputed from
+// `s_ship`. It was inline in worldInit while there was one way to get a craft; 8.6 gives it a
+// second - a world save carries its own design - and two copies of this loop is exactly how a
+// rocket restored from a world save would end up drawn with the sprites of the one it replaced.
+//
+// Returns false only if the atlas manifest is missing a sprite the craft asks for, which is a
+// stale build rather than a bad save: re-run tools/gen_atlas.py.
+static bool resolveCraftDerived(void)
+{
+	{
+		StageList sl;
+		stageListBuild(&s_ship, &sl);
+		s_stagePresses = stageListActivationCount(&sl);
+	}
+
+	// Sprite indices are resolved ONCE, here. atlasSpriteIndex is a strcmp over the
+	// manifest; doing it per frame would put a string compare in the hot path to look
+	// up something that cannot change. Nothing here restates a size or a position —
+	// the offsets come from the node-derived assembly, the sizes from the atlas.
+	for (int i = 0; i < s_ship.count; i++) {
+		const Part *p = &s_parts.part[s_ship.part[i].part];
+		s_slotSprite[i] = atlasSpriteIndex(p->sprite);
+		if (s_slotSprite[i] < 0)
+			return false;   // the manifest is stale — re-run tools/gen_atlas.py
+
+		// 4.6. An engine hangs its flame off the node data/parts.txt already named
+		// with `engine bottom` — the SAME node phys/craftbody.c pushes thrust
+		// through. Reading it from `engine_node` rather than assuming "the bottom of
+		// the sprite" is what stops the flame and the force ever pointing different
+		// ways once Phase 5 has an engine mounted sideways.
+		s_slotNozzle[i] = 0.0f;
+		if (p->engine_node >= 0) {
+			s_slotPlumeAt[i] = v2Add(s_ship.part[i].offset,
+			                         v2Rot(p->node[p->engine_node].pos,
+			                               s_ship.part[i].rot));
+			s_slotNozzle[i]  = p->width;
+		}
+	}
+
+	return true;
+}
+
+static void rebuildDrawLists(void)
+{
+	s_craftCount = 0;
+	s_plumeCount = 0;
+
+	for (int b = 0; b < s_bodyCount; b++) {
+		s_craftFirst[b] = s_craftCount;
+		s_plumeFirst[b] = s_plumeCount;
+
+		for (int i = 0; i < s_ship.count; i++) {
+			if (s_ship.part[i].group != s_body[b].group)
+				continue;
+
+			s_craft[s_craftCount++] = (PartSprite){
+				s_slotSprite[i], s_ship.part[i].offset, s_ship.part[i].rot, 1, 1, 1, 1
+			};
+
+			if (s_slotNozzle[i] > 0.0f)
+				s_plume[s_plumeCount++] = (PlumeSource){
+					s_slotPlumeAt[i], s_ship.part[i].rot, s_slotNozzle[i]
+				};
+		}
+
+		s_craftLen[b] = s_craftCount - s_craftFirst[b];
+		s_plumeLen[b] = s_plumeCount - s_plumeFirst[b];
+	}
+}
+
+// 5.4. Delete body `b`: free its solver and close the gap in every parallel array.
+//
+// SWAP-REMOVE — the last body is moved down into the hole — rather than a shift, because every
+// loop in this file runs 0..s_bodyCount and none of them cares what order the bodies are in.
+// A shift would move up to seven CraftBody structs to preserve an order nothing reads.
+//
+// MOVING A CraftBody BY STRUCT ASSIGNMENT IS SAFE, and that is load-bearing enough to state:
+// every pointer it holds points OUTWARD (`world`, `body` and `ground` into Box2D's heap;
+// `terrain`, `craft` and `atmo` at objects this file owns), nothing holds a pointer back at
+// it, and `b2cAddStaticChain` copies the terrain window's vertices into Box2D rather than
+// keeping the `win.xy` array. If a later phase gives Box2D a user-data pointer to a CraftBody,
+// this function is where that breaks.
+//
+// The ACTIVE body is refused outright. Everything above this call already declines to pick it,
+// so reaching here with `b == s_active` is a bug, and returning is how it stays one bug instead
+// of a scene with no rocket in it.
+// 6.1. Put body `b` back into Box2D at the state its conic says it has reached, if it is on
+// rails; do nothing if it is not.
+//
+// Anything that is about to READ or REBUILD a body's Box2D state has to call this first. A
+// craft on rails has a frozen Box2D body sitting wherever it was when the conic took over,
+// and that may be half an orbit away from where the craft actually is — so a split, a hull
+// rebuild or an impulse applied to it would all be applied in the wrong place.
+static void railsRelease(int b)
+{
+	RailsState *rs = &s_rails[b];
+	if (!rs->on)
+		return;
+
+	wvec2 r, v;
+	float rot;
+	railsEval(rs, s_simTime, &r, &v, &rot);
+	craftBodySetState(&s_body[b], r, v, rot, rs->spin);
+	rs->on = false;
+	s_releases++;
+
+#ifdef APSIS_RAILS_PROBE
+	// The other half of the seam measurement: what Box2D reports the instant after it has
+	// been handed the state, against the state it was handed. This one catches an error the
+	// capture side cannot — the physics frame is replanted in craftBodySetState, and a
+	// mistake in that transform lands here and nowhere else.
+	{
+		wvec2 r2, v2;
+		craftBodyComState(&s_body[b], &r2, &v2);
+		s_probeDPos = (float)wvDist(r2, r);
+		s_probeDVel = (float)wvDist(v2, v);
+		s_probeAlt  = (float)(wvLen(r) - PRIMARY_R);
+		s_probeDir  = -1;
+	}
+#endif
+
+	s_bodyOrigin[b] = craftBodyOrigin(&s_body[b]);
+	s_bodyRot[b]    = craftBodyDrawRot(&s_body[b]);
+}
+
+// 8.3. Unpark body `b`, if it is parked. The landing counterpart of railsRelease, and it is
+// called in the same places for the same reason: anything about to REBUILD a body has to
+// undo the analytic mode first.
+//
+// It hands the fix back into Box2D exactly as railsRelease hands a conic back, and for the
+// identical reason: stepOrRail treats the fix as the authority for where a parked craft is
+// (see the parked branch there), so the flag must never be cleared without first making the
+// solver's transform agree with it. Today the two are the same number — nothing moves a
+// parked body — and writing it this way is what keeps that from becoming a silent assumption.
+//
+// A REBUILT CRAFT IS A DIFFERENT SHAPE, so it has to earn its landing again: its hull, its
+// mass and its contact points have all changed, and the fix that described the old one no
+// longer describes it. It settles again within the dwell if it is still standing.
+static void unpark(int b)
+{
+	if (b < 0 || b >= s_bodyCount || !s_landed[b].landed)
+		return;
+
+	wvec2 com, vel;
+	float rot;
+	surfaceFixEval(&s_fix[b], &com, &vel, &rot);
+	craftBodySetState(&s_body[b], com, vel, rot, 0.0f);
+
+	s_landed[b] = (LandingState){ 0 };
+	s_liftoffs++;
+}
+
+static void dropBody(int b)
+{
+	if (b < 0 || b >= s_bodyCount || b == s_active)
+		return;
+
+	// Keep 5.3's break tally before the body carrying it stops existing — see worldBreakTotal.
+	s_breaksGone += craftBodyBreakTotal(&s_body[b]);
+
+	craftBodyExit(&s_body[b]);
+
+	const int last = s_bodyCount - 1;
+	if (b != last) {
+		s_body[b]       = s_body[last];
+		s_bodyOrigin[b] = s_bodyOrigin[last];
+		s_bodyRot[b]    = s_bodyRot[last];
+		s_bodyAge[b]    = s_bodyAge[last];
+		s_rails[b]      = s_rails[last];   // 6.1. The rails follow the body, not the slot.
+		s_landed[b]     = s_landed[last];  // 8.3. And so does the landing, for the same reason.
+		s_fix[b]        = s_fix[last];
+		s_heat[b]       = s_heat[last];       // 8.4. And so does the heat.
+		s_heatBreak[b]  = s_heatBreak[last];
+		if (s_active == last)
+			s_active = b;
+	}
+
+	s_bodyCount--;
+	s_despawns++;
+
+	// The deleted body's parts keep their group id in s_ship. Nothing draws them — every draw
+	// and physics loop is filtered by a LIVE body's group — and no id is ever reused, because
+	// sim/staging.c allocates the next one up. Deleting them from the craft would mean
+	// renumbering every part above them, which is a change to the craft graph that the editor
+	// (Phase 7) has to own rather than a despawn.
+	rebuildDrawLists();
+}
+
+// 5.4. One DebrisInfo per body, in slot order, for sim/debris.h.
+//
+// The screen test is `viewportAccepts` on the body's bounding circle — the same predicate the
+// parts and the plumes use (sim/viewport.h), so a body is "off screen" here exactly when every
+// one of its parts would have been rejected by partDrawBuild. Using a second, looser test
+// would despawn something that is still being drawn.
+static int buildDebris(DebrisInfo *out)
+{
+	const float mpp = (float)s_cam.mpp;
+
+	for (int b = 0; b < s_bodyCount; b++) {
+		const wvec2 d     = wvSub(s_bodyOrigin[b], s_cam.pos);
+		const vec2  local = v2((float)d.x, (float)d.y);
+		const vec2  c     = cameraProject(&s_cam, local);
+
+		// Metres to pixels by hand rather than through cameraProject, because a RADIUS has no
+		// direction to project: the camera's rotation would turn it into a point offset.
+		const float r_px = craftGroupRadius(&s_ship, s_body[b].group) / mpp;
+
+		out[b].age       = s_bodyAge[b];
+		out[b].on_screen = viewportAccepts(c, r_px, APSIS_TOP_W, APSIS_TOP_H);
+		out[b].active    = (b == s_active);
+		out[b].altitude  = craftBodyAltitude(&s_body[b]);
+	}
+
+	return s_bodyCount;
+}
+
+// 5.4. Delete everything that has left both the screen and the atmosphere (C16).
+//
+// ONE AT A TIME, re-sweeping after each. `dropBody` swap-removes, so any index list built
+// before a deletion is stale the moment one happens — and a stale index here would free the
+// wrong body. Re-running the sweep costs eight projections on a frame where something was
+// already being deleted, and it is obviously correct, which the alternative (patching the
+// remaining indices around the swap) is not.
+//
+// Returns how many went. Zero on almost every frame.
+static int expireDebris(void)
+{
+	if (s_bodyCount <= 1)
+		return 0;   // only the flown body exists, and it is exempt — nothing to sweep
+
+	int gone = 0;
+
+	for (int guard = 0; guard < WORLD_BODY_MAX; guard++) {
+		DebrisInfo info[WORLD_BODY_MAX];
+		const int  n = buildDebris(info);
+
+		int slot;
+		if (debrisExpired(info, n, (float)s_atmo.height, &slot, 1) < 1)
+			break;
+
+		dropBody(slot);
+		gone++;
+	}
+
+	return gone;
+}
+
+// 5.4. Make one slot free for a body that is about to be created, by evicting the oldest loose
+// one. Returns false only if there is nothing to evict — i.e. the array is full of the active
+// body, which cannot happen with WORLD_BODY_MAX above 1.
+//
+// The caller must re-read anything it holds by index or by pointer afterwards: an eviction
+// swap-removes and can move any body, including the one the caller was looking at.
+static bool makeRoom(void)
+{
+	if (s_bodyCount < WORLD_BODY_MAX)
+		return true;
+
+	DebrisInfo info[WORLD_BODY_MAX];
+	const int  n = buildDebris(info);
+
+	const int oldest = debrisOldest(info, n);
+	if (oldest < 0)
+		return false;
+
+	dropBody(oldest);
+	return true;
+}
+
+// 5.2. Fire the next decoupler on the body the player is flying.
+//
+// ORDER IS LOAD-BEARING and every step of it is commented in phys/craftbody.h:
+//   1. work out which decoupler, BEFORE anything moves;
+//   2. move the parts (sim/staging.c);
+//   3. split off the new body — it reads its velocity from the OLD, un-rebuilt body, which
+//      is the last moment the two halves were one rigid object;
+//   4. rebuild the body being flown, now that it is smaller;
+//   5. push the two apart.
+//
+// Returns false and puts the group ids back if any of it is refused, so a failed staging
+// leaves a flyable rocket rather than a craft whose parts belong to a body that does not
+// exist.
+static bool fireOneStage(void)
+{
+	// 5.4. Evict BEFORE anything is read by index or by pointer: makeRoom can move any body,
+	// so `activeBody()` below has to be fetched after it, not before. Until 5.4 a full array
+	// meant the decoupler silently did nothing.
+	if (!makeRoom())
+		return false;
+
+	CraftBody *src = activeBody();
+	if (!src)
+		return false;
+
+	// 6.1. A craft on rails is not where its Box2D body thinks it is — the body has been
+	// frozen wherever it was when the conic took over, possibly half an orbit ago. Every
+	// step below reads that body: the split copies its velocity, the rebuild recomputes its
+	// hull around its transform, the separation impulse is applied to it. So the craft comes
+	// OFF rails first and both halves are integrated from this frame on. Each of them asks
+	// for rails again next frame, on its own state, which is the correct answer anyway —
+	// they are two orbits now, not one.
+	railsRelease(s_active);
+	unpark(s_active);   // 8.3. Same reason, one mode down: a rebuilt craft is a new shape.
+
+	const int slot = stagingNext(&s_ship, src->group);
+	if (slot < 0)
+		return false;
+
+	const int from = src->group;
+	const int g    = stagingFire(&s_ship, slot);
+	if (g < 0)
+		return false;
+
+	CraftBody *dst = &s_body[s_bodyCount];
+	if (!craftBodySplit(dst, src, g) || !craftBodyRebuild(src)) {
+		craftGroupAssignSubtreeFrom(&s_ship, slot, g, from);
+		return false;
+	}
+	s_bodyAge[s_bodyCount]  = s_bodySeq++;
+	s_rails[s_bodyCount].on = false;   // 6.1. It asks for rails on its own next frame.
+	s_landed[s_bodyCount]   = (LandingState){ 0 };   // 8.3. And it is airborne until it settles.
+	s_heat[s_bodyCount]     = heatInherit(&s_heat[s_active]);   // 8.4. It leaves as hot as it was.
+	s_heatBreak[s_bodyCount] = false;
+	s_bodyCount++;
+
+	// The impulse is the decoupler's own `separate` figure from data/parts.txt, and the axis
+	// is that part's rotation within the craft — so how hard stages part is a data decision.
+	const Part *d = &s_parts.part[s_ship.part[slot].part];
+	craftBodySeparate(src, dst, d->sep_impulse, s_ship.part[slot].rot);
+
+	rebuildDrawLists();
+	return true;
+}
+
+// 7.4b — ONE PRESS, AND THE FIRST PLACE `stage_link` IS ACTED ON.
+//
+// 7.3 added a flag to each decoupler meaning "fire me on the same press as the stage before
+// me" and 7.4a taught the save file to carry it. Nothing had ever read it: PLAN.md's phases
+// build the configuration before the thing configured, so until a craft could be saved and
+// flown there was no press to merge. This is that press.
+//
+// It does NOT build a StageList. sim/stagelist.h derives the order by sorting decouplers by
+// depth, and stagingNext picks the deepest one — the same rule, so asking stagingNext again
+// after each cut walks the same sequence the panel drew, without a 500-byte StageList on the
+// stack of a frame that is already splitting a rigid body. The panel and the button cannot
+// disagree because they are reading the same field off the same part.
+//
+// The cap is STAGE_MAX and not "until it stops": every iteration is a decoupler that has left
+// the craft, so the loop is already finite, but a craft is a file the player can hand-edit and
+// a bound that does not depend on the data being sane is worth four bytes.
+//
+// Returns how many stages went, 0 if the press did nothing.
+static int fireStage(void)
+{
+	if (!fireOneStage())
+		return 0;
+
+	int fired = 1;
+	while (fired < STAGE_MAX) {
+		const CraftBody *src = activeBody();
+		if (!src)
+			break;
+
+		// The NEXT decoupler's own flag decides whether it goes now or on the following press.
+		const int nxt = stagingNext(&s_ship, src->group);
+		if (nxt < 0 || !s_ship.part[nxt].stage_link)
+			break;
+
+		if (!fireOneStage())
+			break;   // out of body slots, or a split that refused — the rest waits for a press
+		fired++;
+	}
+	return fired;
+}
+
+// 5.3. Act on a join that failed under load, on any body — not just the one being flown.
+//
+// It is the SAME five steps fireStage takes, in the same order and for the same reasons, with
+// two differences and no others:
+//
+//   * `stagingSplitAt` instead of `stagingFire`, because the part whose join gave way is
+//     almost never a decoupler and `stagingFire` would refuse it. Both end in the same cut —
+//     see sim/staging.h on why that function exists.
+//   * NO SEPARATION IMPULSE. A decoupler pushes because it is a spring; a weld that snaps
+//     does not. The two halves leave at the velocity they already had, and whatever pulled
+//     them apart hard enough to break the join keeps doing it.
+//
+// One join per body per frame, which is what phys/craftbody.h caps the report at. Runs after
+// every body has stepped, never inside the loop, so a body added here is not stepped twice on
+// the frame it appears.
+//
+// Returns how many cuts were actually made — 0 on every frame of a flight that does not end
+// badly.
+// 8.4. Which join a burn-up takes out. The HIGHEST-numbered non-root slot in the group —
+// which, by sim/craft.h's invariant that a part's parent is always a LOWER index, is a leaf:
+// the piece furthest out along the attachment tree. A craft coming apart in the air therefore
+// sheds its extremities first and works inward, which is both what a real vehicle does and
+// the only order that does not need a subtree size computed for every candidate.
+//
+// Returns -1 for a group with nothing but its root left. That is not a failure — it is a
+// single part, there is no join to break, and the body simply stays hot.
+static int heatBreakSlot(int group)
+{
+	const int root = craftGroupRoot(&s_ship, group);
+	for (int slot = s_ship.count - 1; slot >= 0; slot--) {
+		if (s_ship.part[slot].group == group && slot != root)
+			return slot;
+	}
+	return -1;
+}
+
+static int breakJoints(void)
+{
+	int made = 0;
+
+	// s_bodyCount grows inside this loop; the bound is read fresh each turn on purpose, so a
+	// body created by a break can itself break on a LATER frame but not on this one (it has
+	// not stepped, so its `breaks` is zero and it would be skipped anyway).
+	for (int b = 0; b < s_bodyCount; b++) {
+		// 6.1. A body on rails has no solver, no contacts and no measured acceleration, so it
+		// has no loads and nothing to break. Skipping it explicitly rather than relying on its
+		// `breaks` still holding the zero from its last real step: that zero is true today and
+		// would stop being true the moment anything else wrote to the field.
+		// 8.3. A parked body has no solver either, for exactly the same reason and with
+		// exactly the same consequence: no contacts, no measured acceleration, no loads.
+		if (s_rails[b].on || s_landed[b].landed)
+			continue;
+
+		// 5.3's overloaded join first. It outranks a burn-up because it is the more specific
+		// answer to "which join gave way": the solver measured a force on that exact one.
+		int slot = craftBodyBrokenJoint(&s_body[b], 0);
+		if (slot < 0 && !s_heatBreak[b])
+			continue;
+
+		// 5.4. A full array used to mean the join silently held, which on screen is a rocket
+		// that hits the ground and bounces. Now the oldest piece of wreckage makes room.
+		//
+		// RESTART THE SWEEP after an eviction: makeRoom swap-removes, so `b` may now be a
+		// different body and any pointer into s_body is stale. Restarting is bounded — each
+		// one costs a body — and re-reading a break that has already been acted on is
+		// harmless, because stagingSplitAt refuses a slot that is already a group root.
+		//
+		// 8.4. This test is BEFORE the burn-up flag is consumed, so an eviction cannot swallow
+		// a burn-up: the flag survives the restart and is acted on next time round.
+		if (s_bodyCount >= WORLD_BODY_MAX) {
+			if (!makeRoom())
+				break;
+			b = -1;
+			continue;
+		}
+
+		// 8.4. No overloaded join, so this is a burn-up. The flag is consumed HERE, whether or
+		// not a slot is found and whether or not the cut goes through, so it is a one-frame
+		// handshake that can never latch into a body shedding a joint every frame forever.
+		const bool heat = (slot < 0);
+		if (heat) {
+			s_heatBreak[b] = false;
+			slot = heatBreakSlot(s_body[b].group);
+			if (slot < 0)
+				continue;   // a single part: no join to break, and it just stays hot
+		}
+
+		CraftBody *src = &s_body[b];
+
+		const int from = src->group;
+		const int g    = stagingSplitAt(&s_ship, slot);
+		if (g < 0)
+			continue;   // the group's own root: nothing below it to leave with
+
+		CraftBody *dst = &s_body[s_bodyCount];
+		if (!craftBodySplit(dst, src, g) || !craftBodyRebuild(src)) {
+			// Same rollback as fireStage: put the parts back where they were, so a refused
+			// break leaves a flyable rocket rather than parts owned by a body that does not
+			// exist. See sim/staging.h.
+			craftGroupAssignSubtreeFrom(&s_ship, slot, g, from);
+			continue;
+		}
+		s_bodyAge[s_bodyCount]   = s_bodySeq++;
+		s_rails[s_bodyCount].on  = false;   // 6.1. It asks for rails on its own next frame.
+		s_landed[s_bodyCount]    = (LandingState){ 0 };   // 8.3. Wreckage is airborne until it settles.
+		s_heat[s_bodyCount]      = heatInherit(&s_heat[b]);   // 8.4. And it leaves as hot as it was.
+		s_heatBreak[s_bodyCount] = false;
+		s_bodyCount++;
+		made++;
+
+		// 8.4. Consume the burn-up rather than latch it, and only once a cut has actually been
+		// made. A body still above fail_t raises its own HEAT_BURNUP again next frame and sheds
+		// another joint, so a craft that stays too hot comes apart COMPLETELY, one joint a
+		// frame, rather than splitting once. A body that has cooled below fail_t never raises
+		// it again. Either way the cascade is bounded by the number of joins the body has:
+		// heatBreakSlot returns -1 for a single part, and `s_burnups` therefore counts real
+		// destructions rather than running away on a lone glowing tank.
+		if (heat)
+			s_heat[b].failed = false;
+
+		// The pieces the break created need their draw transforms before the frame draws
+		// them; every other body already got these at the end of its own step.
+		s_bodyOrigin[b] = craftBodyOrigin(src);
+		s_bodyRot[b]    = craftBodyDrawRot(src);
+		s_bodyOrigin[s_bodyCount - 1] = craftBodyOrigin(dst);
+		s_bodyRot[s_bodyCount - 1]    = craftBodyDrawRot(dst);
+	}
+
+	if (made > 0)
+		rebuildDrawLists();
+	return made;
+}
+
+static void push(float x, float y, float u, float v, float r, float g, float b, float a)
+{
+	if (s_used >= MAX_VERTS)
+		return;
+	Vertex *o = &s_vbo[s_used++];
+	o->x = x;  o->y = y;
+	o->u = u;  o->v = v;
+	o->colour = vertexPackRGBA(r, g, b, a);
+}
+
+// Camera pixels (origin at the screen centre, +y up) to the renderer's screen pixels
+// (origin bottom-left), which is what Mtx_OrthoTilt(0..W, 0..H) expects.
+static inline float toScreenX(float px) { return px + (float)APSIS_TOP_W * 0.5f; }
+static inline float toScreenY(float py) { return py + (float)APSIS_TOP_H * 0.5f; }
+
+// -------------------------------------------------------------------------------
+// 8.2. Changing which body the flight frame is about.
+// -------------------------------------------------------------------------------
+//
+// Everything in this file that is not the map works in the PRIMARY'S PLANET FRAME: the
+// camera position is a radius vector from its centre, the terrain is its surface, the
+// atmosphere is its air, and every conic in `s_rails` is about its mu. Until 8.2 that body
+// was Earth and was chosen at init; a craft that flew to the Moon arrived at a place the
+// scene had no way to describe.
+//
+// This is the whole of the change. `s_terrain` and `s_atmo` are re-initialised IN PLACE, so
+// every pointer already handed out to them — `cb->terrain` and `cb->atmo` inside each of the
+// eight CraftBodies, `s_cam`'s floor context, the terrain cache's own back-pointer — stays
+// valid and starts describing the new body on the next line. That is why they are singletons
+// and not per-body allocations: the alternative is eight pointer fix-ups that must all be
+// remembered, and forgetting one leaves a rocket standing on a planet it has left.
+//
+// WHAT IS DELIBERATELY NOT RE-RUN: dayNightInit. `SUN_ANGLE` is 0.0 and 3.7 states the sun
+// does not move, so the terminator has no body dependence to update — the lit hemisphere at
+// the Moon is the same +x hemisphere it is at Earth. Making the sun's direction follow the
+// body's true position about the Sun would be a real improvement and would also change
+// Earth's lighting, which 8.1 was careful to leave bit-identical. It is not in 8.2's scope.
+static void adoptPrimary(int body)
+{
+	const BodyDef *def = bodiesGet(body);
+	if (!def)
+		return;
+
+	s_primary = body;
+
+	// 8.5. ARRIVED. Here rather than at the two call sites because this function IS the
+	// definition of "the craft is at this body now" — worldInit and handOffSOI both reach
+	// the scene through it, so an arrival cannot be recorded by one and missed by the other.
+	// Earth is earned on frame one, at t = 0, which is correct: the player IS at Earth.
+	missionEarn(&s_mission, body, MISSION_ARRIVED, s_simTime);
+
+	bodyInitTerrain(def, &s_terrain);
+	bodyInitAtmosphere(def, &s_atmo);
+
+	// mu is the one number neither struct carries. `bodyMu` is g * r^2 on the row's own
+	// two figures, which at Earth is 9.81 * 318550^2 — exactly the constant WORLD_MU used
+	// to fold to, so flight at Earth is unchanged.
+	s_primaryMu = bodyMu(def);
+
+	// The cache holds arcs of the OLD planet's surface and there is no way to tell them
+	// apart from the new one's; re-initialising is what throws them away. It is also the
+	// single most expensive thing a hand-off does, and 8.2f measures it.
+	terrainCacheInit(s_cache, &s_terrain, BASE_CHUNKS);
+
+	// 6.1's boundary follows the air — BUT IT MUST ALSO CLEAR THE GROUND, and 8.2 shipped
+	// with only the first half of that. It is fixed here because 8.3 is the phase that first
+	// tries to land somewhere other than Earth, and it is the reason a lunar landing could
+	// not work at all.
+	//
+	// `atmo_top` was `s_atmo.height` alone. An airless body's height is 0, so rails there
+	// began at altitude ZERO — and altitude is measured from the REFERENCE radius, not from
+	// the terrain. The Moon's relief runs to about +3,050 m, so a craft descending onto
+	// anything higher than the reference sphere stayed on rails, on a conic with no ground in
+	// it, and flew straight through the mountain. Only a craft aiming at a basin more than
+	// RAILS_MARGIN below the reference radius ever came off rails in time.
+	//
+	// The floor is now the higher of the air and the highest terrain the body has, so the
+	// release always happens above every peak. At Earth the air is 50,000 m and the terrain
+	// reaches 12,367 m, so the maximum is still 50,000 and EARTH IS UNCHANGED — 8.1's and
+	// 8.2's measurements stand. At the Moon it becomes 3,050 m: capture above 3,550, release
+	// below 2,550, both clear of the surface everywhere.
+	//
+	// terrainMaxHeight is the body's GLOBAL maximum rather than the relief under the craft,
+	// which is conservative on purpose: the alternative is a boundary that moves as the craft
+	// flies over hills, and a hysteresis whose threshold moves is not a hysteresis.
+	{
+		const double air  = s_atmo.height;
+		const double rock = (double)terrainMaxHeight(&s_terrain);
+		s_railsPolicy.atmo_top = (air > rock) ? air : rock;
+	}
+}
+
+// 8.2d. HOW FAR OUT THE VIEW HAS TO REACH at the current primary, in metres from its
+// centre. One number, used for both the camera's hard radius backstop and the far end of
+// its zoom range, so the two cannot disagree about what "as far out as it goes" means.
+//
+// It was 40,000,000 m, flat, and Earth-shaped: enough to hold the Moon's 19.2 Mm orbit and
+// nothing else, which was correct while Earth was the only body a craft could be at.
+//
+// THE SOI IS THE RIGHT BOUND for anything that has one. Past its own sphere the craft is
+// not here any more — handOffSOI has taken it somewhere else — so there is nothing beyond
+// that boundary for this frame to show, and stopping there is what keeps the Moon's view
+// (SOI 3.3 Mm) from being the same view as Earth's (46.2 Mm).
+//
+// THE ROOT HAS NO SPHERE. soi.h gives it HUGE_VAL precisely so that no arithmetic can
+// exceed it, which makes it useless as a distance. The system itself is the bound instead:
+// the apoapsis of the outermost thing orbiting it. At the Sun that is Mars at 12.5 Gm, and
+// the `radius * 4.0` floor is only there so a root with no children still returns something
+// finite rather than its own surface.
+static double primaryOuterRadius(void)
+{
+	const Body *prim = &s_system.bodies[s_primary];
+
+	if (prim->parent >= 0)
+		return prim->soi;
+
+	double outer = prim->radius * 4.0;
+	for (int i = 0; i < s_system.count; i++) {
+		if (s_system.bodies[i].parent != s_primary)
+			continue;
+
+		const Orbit *o = &s_system.bodies[i].orbit;
+		const double apo = o->a * (1.0 + o->e);
+		if (apo > outer)
+			outer = apo;
+	}
+
+	return outer * 1.2;
+}
+
+// The camera limits that depend on which body this is, and so have to follow it.
+//
+// Separate from adoptPrimary only because of an ordering knot at init: `cameraInit` needs
+// PRIMARY_R to place the camera, so the terrain has to exist first, and this needs the
+// camera to exist — cameraFitRadius reads the screen size off it. Both call sites call the
+// two in the same order, one line apart.
+//
+// `cameraSetFloor` is NOT here. Its context pointer is `&s_terrain`, which adoptPrimary
+// re-fills in place and never moves, so the floor already follows the body without being
+// told.
+static void primaryCameraRange(void)
+{
+	const double outer = primaryOuterRadius();
+
+	// r_min is a hard backstop at the deepest the terrain can ever reach, so a camera with
+	// no floor still cannot walk to the planet centre. The floor set at init is what
+	// actually stops the eye, and it follows the ground.
+	cameraSetRadiusRange(&s_cam,
+	                     PRIMARY_R + (double)terrainMinHeight(&s_terrain),
+	                     PRIMARY_R + outer);
+
+	cameraSetZoomRange(&s_cam, MPP_NEAR,
+	                   cameraFitRadius(&s_cam, PRIMARY_R + outer, MPP_FIT_MARGIN));
+}
+
+// 8.6. Build the world the game starts with: the player's saved rocket (or the fallback
+// stack), on the pad, at t = 0, with nothing on rails, nothing hot and no warp.
+//
+// It was inline in worldInit until 8.6, and it is a function now because there are two ways
+// for a boot to end up here - a fresh start, and a world save that parsed but could not be
+// BUILT. The second one needs a playable scene to fall back to, and the only honest fallback
+// is the one a fresh start would have given.
+//
+// It tears down whatever bodies exist first, so calling it twice is safe. That matters: the
+// recovery path calls it on a scene applyWorld has already half-populated.
+static bool buildFreshWorld(void)
+{
+	for (int b = 0; b < s_bodyCount; b++)
+		craftBodyExit(&s_body[b]);
+	s_bodyCount = 0;
+	s_active    = 0;
+
+	// 7.4b. THE PLAYER'S OWN ROCKET COMES FIRST. If the editor has written a craft to
+	// sdmc:/apsis/craft.txt, that is what launches; the stack below is what flies when it
+	// has not, which is every first run and every run after the file is deleted.
+	//
+	// The fallback is kept rather than replaced by an empty pad for two reasons. Every
+	// frame figure from 4.x to 6.x was measured on this exact craft, so deleting it would
+	// silently invalidate the baselines those phases are verified against — and a build
+	// that cannot fly until the player has built something is a build where a regression in
+	// flight cannot be reproduced without first driving the editor.
+	//
+	// An EMPTY saved craft counts as no save. craftFileParse accepts a header-only file,
+	// and launching nothing would look exactly like the load having failed.
+	craftInit(&s_ship, &s_parts);
+	s_shipFromSave = craftStoreLoad(&s_ship, &s_parts) && s_ship.count > 0;
+
+	if (!s_shipFromSave) {
+		craftInit(&s_ship, &s_parts);
+		if (craftSetRoot(&s_ship, "rcs_block") < 0)
+			return false;
+		if (craftAttach(&s_ship, "tank_small", 0, "bottom", "top") < 0)
+			return false;
+		if (craftAttach(&s_ship, "engine_small", 1, "bottom", "top") < 0)
+			return false;
+		if (craftAttach(&s_ship, "decoupler_small", 2, "bottom", "top") < 0)
+			return false;
+		if (craftAttach(&s_ship, "tank_small", 3, "bottom", "top") < 0)
+			return false;
+		if (craftAttach(&s_ship, "engine_small", 4, "bottom", "top") < 0)
+			return false;
+	}
+
+	if (!resolveCraftDerived())
+		return false;
+
+	// 5.1. One body per welded group. The pad craft has one group until the decoupler
+	// fires; 5.2's fireStage adds the second body and the array holds both.
+	if (!craftBodyInit(&s_body[0], &s_ship, &s_terrain, &s_atmo,
+	                   PAD_ANGLE, CRAFT_DROP, CRAFT_GROUP_ROOT))
+		return false;
+	s_bodyCount = 1;
+	s_active    = 0;
+
+	// 5.4. The flown body takes age 0 and the sequence starts at 1. It is never expired or
+	// evicted, so its age is only ever read as "not the oldest loose one" — but leaving it
+	// at whatever was in .bss would make that a coincidence rather than a fact.
+	s_bodyAge[0] = 0;
+	s_bodySeq    = 1;
+	s_despawns   = 0;
+	s_breaksGone = 0;
+	s_switches   = 0;   // 6.6
+
+	// 6.1. The clock starts at zero and nothing is on rails: the craft is on the pad,
+	// which is the one place in the scene where being on rails is definitely wrong.
+	s_simTime  = 0.0;
+	s_captures = 0;
+	s_releases = 0;
+	for (int i = 0; i < WORLD_BODY_MAX; i++)
+		s_rails[i].on = false;
+
+	// 8.4. Nothing is hot on the pad. Every slot is cleared and not just the live one,
+	// because a body spawned later inherits from a slot that must already be sane.
+	//
+	// The POLICY is not set here - worldInit sets it, before either path runs. It used to
+	// be set here, and 8.6's restore path does not come through this function: a restored
+	// world therefore flew with a zeroed HeatPolicy, whose destruction limit is 0 K, and
+	// the 0.000863 K the save had faithfully carried was already over it. The two-boot
+	// test read `bodies 5 ... b9` two seconds after a load - the rocket destroyed by its
+	// own heat model, five parts, nine burn-up events, with `brk 0` proving no joint had
+	// failed. A per-scene constant belongs where every path can see it.
+	s_burnups    = 0;
+	for (int i = 0; i < WORLD_BODY_MAX; i++) {
+		s_heat[i]      = (HeatState){ 0 };
+		s_heatBreak[i] = false;
+	}
+
+	// 6.4. Real time, and it stays there until the player asks otherwise. A scene that
+	// started warped would advance the clock before the first frame had been drawn.
+	s_warpLevel = 0;
+	s_warpMax   = 0;
+
+	return true;
+}
+
+// 8.6. The live scene into a snapshot. The inverse of applyWorld below, and the two are next
+// to each other on purpose: a field added to one and forgotten in the other is a field that
+// silently resets on every load, which is the failure mode this whole phase exists to avoid.
+static void captureWorld(WorldSave *w)
+{
+	worldSaveClear(w);
+
+	w->sim_time   = s_simTime;
+	w->primary    = s_primary;
+	w->active     = (s_bodyCount > 0) ? s_active : -1;
+	w->body_count = s_bodyCount;
+	w->body_seq   = s_bodySeq;
+	w->warp_level = s_warpLevel;
+
+	w->mission = s_mission;
+	w->node    = s_node;
+
+	w->captures    = s_captures;
+	w->releases    = s_releases;
+	w->touchdowns  = s_touchdowns;
+	w->liftoffs    = s_liftoffs;
+	w->burnups     = s_burnups;
+	w->soi_enters  = s_soiEnters;
+	w->soi_exits   = s_soiExits;
+	w->despawns    = s_despawns;
+	w->switches    = s_switches;
+	w->breaks_gone = s_breaksGone;
+
+	for (int b = 0; b < s_bodyCount; b++) {
+		WorldSaveBody *sb = &w->body[b];
+
+		sb->group = s_body[b].group;
+		sb->age   = s_bodyAge[b];
+
+		// From whichever simulation is actually running this body - the same split handOffSOI
+		// makes, and for the same reason: a body on rails has a frozen Box2D transform, and a
+		// body off them has no conic. Reading the wrong one saves a craft that has not moved
+		// since it was captured.
+		if (s_rails[b].on) {
+			railsEval(&s_rails[b], s_simTime, &sb->com, &sb->vel, &sb->rot);
+			sb->spin = s_rails[b].spin;
+		} else {
+			craftBodyComState(&s_body[b], &sb->com, &sb->vel);
+			sb->rot  = craftBodyDrawRot(&s_body[b]);
+			sb->spin = craftBodyAngularRate(&s_body[b]);
+		}
+
+		sb->throttle = craftBodyThrottle(&s_body[b]);
+		sb->rails    = s_rails[b];
+		sb->landed   = s_landed[b];
+		sb->fix      = s_fix[b];
+		sb->heat     = s_heat[b];
+
+		// Per slot, straight off the body's own CraftFuel - see sim/worldsave.h on why this is
+		// not one fraction.
+		sb->fuel_count = s_body[b].fuel.count;
+		for (int i = 0; i < sb->fuel_count; i++)
+			sb->fuel[i] = s_body[b].fuel.remaining[i];
+	}
+}
+
+// 8.6. A snapshot back into the live scene. `s_ship` must ALREADY hold the craft the snapshot
+// was taken with - worldStoreLoad parses both out of the same file, in that order, which is
+// the whole reason the design travels inside the save (sim/worldsave.h).
+//
+// Returns false if the world described cannot be built. On false the scene is left with
+// however many bodies it managed, which is why the only caller follows it with
+// buildFreshWorld: a half-applied world is not a world.
+static bool applyWorld(const WorldSave *w)
+{
+	// Whatever is on the pad goes first. This runs at boot, where buildFreshWorld has just
+	// built the default stack, and every body owns a Box2D world - leaving them would leak
+	// the lot on a save that has more bodies than slots freed.
+	for (int b = 0; b < s_bodyCount; b++)
+		craftBodyExit(&s_body[b]);
+	s_bodyCount = 0;
+	s_active    = 0;
+
+	// The rocket in the save is a DIFFERENT rocket, so the sprite table, the plume anchors and
+	// the as-built stage count all have to follow it before anything is drawn or staged.
+	if (!resolveCraftDerived())
+		return false;
+
+	// The clock BEFORE adoptPrimary, which timestamps with it.
+	s_simTime = w->sim_time;
+
+	// The whole of "which world is this" - terrain, atmosphere, mu, the chunk cache and 6.1's
+	// rails floor - through the one function that knows how, rather than restated here. A load
+	// and an SOI hand-off cannot then reach different conclusions about the same body.
+	adoptPrimary(w->primary);
+	primaryCameraRange();
+
+	// AFTER adoptPrimary, which earns an arrival into the log on its way past. The saved log
+	// already holds that arrival - it was earned the first time the player got here - so
+	// restoring it afterwards keeps the record the PLAYER made and discards the one this boot
+	// invented on their behalf.
+	s_mission = w->mission;
+	s_node    = w->node;
+
+	s_bodySeq   = w->body_seq;
+	s_warpLevel = w->warp_level;
+
+	// NOT saved: the warp CEILING is recomputed from the restored orbit on the first stepped
+	// frame, and a stale one would let the player warp somewhere 6.4's clamp had refused.
+	s_warpMax = 0;
+
+	s_captures    = w->captures;
+	s_releases    = w->releases;
+	s_touchdowns  = w->touchdowns;
+	s_liftoffs    = w->liftoffs;
+	s_burnups     = w->burnups;
+	s_soiEnters   = w->soi_enters;
+	s_soiExits    = w->soi_exits;
+	s_despawns    = w->despawns;
+	s_switches    = w->switches;
+	s_breaksGone  = w->breaks_gone;
+
+	for (int b = 0; b < w->body_count; b++) {
+		const WorldSaveBody *sb = &w->body[b];
+
+		// Built on the pad and then moved, because there is no other way in: craftBodyInit is
+		// the only function that compiles a group's collision hull, and it always places what
+		// it built at PAD_ANGLE. The placement is overwritten below before a single frame is
+		// stepped, so the craft is never actually at the pad.
+		if (!craftBodyInit(&s_body[b], &s_ship, &s_terrain, &s_atmo,
+		                   PAD_ANGLE, CRAFT_DROP, sb->group))
+			return false;
+
+		// Counted as soon as it exists, so a failure further down still leaves it for the
+		// caller's teardown to free rather than leaking a Box2D world.
+		s_bodyCount = b + 1;
+
+		// The tanks, and then a rebuild. Writing the levels alone would leave the fixture
+		// densities, the weld cache and the running mass totals all describing a FULL rocket:
+		// craftBodyRebuild is the function that recomputes those three from the fuel, and
+		// craftbody.h states that the tank levels are exactly what it keeps.
+		s_body[b].fuel.count = sb->fuel_count;
+		for (int i = 0; i < sb->fuel_count; i++)
+			s_body[b].fuel.remaining[i] = sb->fuel[i];
+		if (!craftBodyRebuild(&s_body[b]))
+			return false;
+
+		// Position, velocity, attitude AND mu, in the one call handOffSOI uses. craftBodySetState
+		// would do the first three and leave mu as craftBodyInit derived it - from a hard-coded
+		// 9.81 m/s^2, which craftbody.h says in terms is Earth's. A craft restored on the Moon
+		// would fall at Earth gravity, and it would look almost right.
+		craftBodySetPrimary(&s_body[b], &s_terrain, &s_atmo, s_primaryMu,
+		                    sb->com, sb->vel, sb->rot, sb->spin);
+		craftBodySetThrottle(&s_body[b], sb->throttle);
+
+		s_bodyAge[b] = sb->age;
+		s_rails[b]   = sb->rails;
+		s_landed[b]  = sb->landed;
+		s_fix[b]     = sb->fix;
+		s_heat[b]    = sb->heat;
+
+		// Deliberately not saved, and cleared rather than restored: s_heatBreak is the one-frame
+		// handshake between the heat model and breakJoints (see its declaration). It is never
+		// live across a frame boundary, so there is nothing in it for a save to carry.
+		s_heatBreak[b] = false;
+
+		// The draw transform comes from the frame craftBodySetPrimary has just replanted, so it
+		// is read here and not left to the first stepOrRail: this scene is about to be drawn.
+		s_bodyOrigin[b] = craftBodyOrigin(&s_body[b]);
+		s_bodyRot[b]    = craftBodyDrawRot(&s_body[b]);
+	}
+
+	// The slots ABOVE the restored ones, cleared for the reason buildFreshWorld clears all of
+	// them: a body spawned later - a stage dropped, a joint broken - inherits the slot it is
+	// given, and this function has only written the first w->body_count of them.
+	for (int b = w->body_count; b < WORLD_BODY_MAX; b++) {
+		s_heat[b]      = (HeatState){ 0 };
+		s_heatBreak[b] = false;
+	}
+
+	// Clamped rather than trusted. worldSaveParse already refuses an out-of-range index, but
+	// this is the value the whole scene indexes with and a wrong one is an out-of-bounds read
+	// on every frame after it.
+	s_active = (w->active >= 0 && w->active < s_bodyCount) ? w->active : 0;
+
+	// The camera, rebuilt on the craft rather than on the pad - the same call worldInit makes,
+	// with the same zoom, only centred on where the player actually is. Restoring a craft in
+	// orbit and leaving the eye at the launch site would look exactly like the load failing.
+	if (s_bodyCount > 0) {
+		wvec2 r, v;
+		craftBodyComState(&s_body[s_active], &r, &v);
+		cameraInit(&s_cam, r, s_cam.mpp, APSIS_TOP_W, APSIS_TOP_H);
+		primaryCameraRange();
+		cameraSetFloor(&s_cam, groundRadiusAt, &s_terrain, CAM_GROUND_CLEARANCE);
+	}
+
+	// 12.1. The loaded craft is somewhere else entirely — the previous session's follow
+	// position would be a delta the width of an orbit.
+	s_followSeeded = false;
+	s_followIdx    = -1;
+
+	return true;
+}
+
+bool worldInit(void)
+{
+	s_dvlb = DVLB_ParseFile((u32 *)sprite_shbin, sprite_shbin_size);
+	if (!s_dvlb)
+		return false;
+
+	shaderProgramInit(&s_program);
+	shaderProgramSetVsh(&s_program, &s_dvlb->DVLE[0]);
+	s_locProjection =
+		shaderInstanceGetUniformLocation(s_program.vertexShader, "projection");
+	if (s_locProjection < 0)
+		return false;
+
+	if (!atlasInit())
+		return false;
+
+	// 10.7. The font is a second texture and a second bind (gfx/text.h) — one extra draw
+	// call on the frames the tutorial is on screen, and none once it has finished.
+	if (!textInit())
+		return false;
+
+	s_vbo = linearAlloc(MAX_VERTS * sizeof(Vertex));
+	if (!s_vbo)
+		return false;
+
+	// 10.7. FIRST FLIGHT? The marker file is the whole test — see FLOWN_PATH above.
+	{
+		FILE *f = fopen(FLOWN_PATH, "r");
+		if (f) {
+			fclose(f);
+			tutorialSkip(&s_tut);
+			s_tutMarked = true;
+		} else {
+			tutorialReset(&s_tut);
+			s_tutMarked = false;
+		}
+	}
+	s_prevThrust = 0.0f;
+
+	// The cache is 40 KB of chunk slots and the strip is 4 KB of rungs. Both on the
+	// heap rather than in .bss: the 3DS gives a homebrew app a fixed stack and this
+	// would be most of it.
+	s_cache = malloc(sizeof(TerrainCache));
+	s_strip = malloc(sizeof(TerrainStripPoint) * MAX_RUNGS);
+	if (!s_cache || !s_strip)
+		return false;
+
+	// 8.1. The solar system, from the table. See s_system above for what this changed and
+	// what it deliberately did not.
+	if (bodiesBuild(&s_system, 0.0) != BODIES_COUNT)
+		return false;
+	// The home planet, read from its row rather than restated. 8.2 routes it through the
+	// same adoptPrimary the hand-off uses, so launching at Earth and arriving at the Moon
+	// set the scene up by exactly the same code — there is no init-only path that a
+	// hand-off could fail to reproduce. PLANET_R, SEED, ATMO_H and SCALE_H remain in this
+	// file as Earth's documented numbers, and tests/test_bodies.c holds an independent copy
+	// of each and asserts the table matches, so the two cannot drift apart without a red
+	// test.
+	// 8.5. BEFORE adoptPrimary, which earns the arrival at Earth — initialising after it
+	// would clear the very entry it just wrote.
+	missionInit(&s_mission);
+
+	adoptPrimary(BODY_EARTH);
+	dayNightInit(&s_day, SUN_ANGLE, DAYNIGHT_TWILIGHT, DAYNIGHT_AMBIENT);
+
+	const double r0 = PRIMARY_R + START_ALT;
+	cameraInit(&s_cam, wv(r0, 0.0), MPP_START, APSIS_TOP_W, APSIS_TOP_H);
+
+	// Both zoom and radius limits, from the body — see primaryCameraRange. It has to come
+	// after cameraInit, which is why it is not inside adoptPrimary.
+	primaryCameraRange();
+	cameraSetFloor(&s_cam, groundRadiusAt, &s_terrain, CAM_GROUND_CLEARANCE);
+
+	// 12.1. A fresh camera has no history to ride. The scene is re-entered every time the
+	// player leaves the title, and these are statics, so leaving the previous session's
+	// position in here would fling the eye on the first frame of the new one.
+	s_followSeeded = false;
+	s_followIdx    = -1;
+
+	// -- the craft (4.3) ----------------------------------------------------------
+	{
+		// bin2s does not null-terminate, which is exactly why partTableParse takes a
+		// length instead of a string. The device and the host read identical bytes.
+		PartParseError err;
+		if (!partTableParse(&s_parts, (const char *)parts_txt, parts_txt_size, &err))
+			return false;
+
+		// 5.2. A TWO-STAGE STACK, built from the top down. Phases 4.3 to 5.1 flew a single
+		// stage — engine as the root with a tank above it — and that craft cannot be staged
+		// at all, so PLAN.md 5.2's verify ("max frame time during staging") had nothing to
+		// measure. This is the smallest craft that has something to drop.
+		//
+		// THE ROOT IS THE PAYLOAD, AND THAT IS WHY THE BUILD ORDER FLIPPED. sim/staging.h
+		// fires the DEEPEST decoupler first and hands the discarded stage everything below
+		// the cut, both measured along the `parent` chain from the root. With the engine as
+		// the root, "below the cut" would have meant the payload — the rocket would have
+		// thrown away its upper stage and flown on as a booster. Making the root the top of
+		// the stack is what makes down mean down.
+		//
+		// The craft's ORIGIN moves with the root, so every craft-space figure the 4.3-5.1
+		// overlay showed (the 2.558 m centre of mass in particular) is measured from a
+		// different point now. The numbers are not comparable to the ones in the log before
+		// this date; the rocket they describe is a different rocket.
+		//
+		// 5.5 ADDS AN RCS BLOCK AT THE TOP, and it is here for the same reason 5.2 added the
+		// decoupler: the phase's verify cannot be run on a craft that does not have the part.
+		// A build with no RCS block would leave every line of sim/rcs.c and pushRcs
+		// unreachable in the shipping binary, which 5.4 already proved is how a feature ends
+		// up "tested" by a check that could not have failed.
+		//
+		// It goes ABOVE the payload tank rather than between the stages so it stays with the
+		// half the player is still flying after separation — an attitude control system that
+		// falls away with the booster is one that exists only when it is not needed. Slot 0
+		// is therefore the block and the whole stack moves down one index.
+		// 8.6. THE SAVED WORLD FIRST, and the default one only if there is not one or it cannot
+		// be built.
+		//
+		// The order is a bug fix and not a preference. worldStoreLoad guarantees that a FAILED
+		// load leaves the craft empty - which is right, and is what stops half a file being
+		// flown - but that makes the craft it is handed unsafe to be one the scene is already
+		// using. The first version built the fresh world and then offered `s_ship` to the load:
+		// with no world.sav on the card the load failed, emptied the craft the pad rocket had
+		// just been built from, and the device probe came back reading `parts,0` with every
+		// body refusing to rebuild. Loading first has nothing to lose.
+		//
+		// BEFORE THE FIRST FRAME IS DRAWN, and not on a button. 7.4c measured the SD card at
+		// about 50 ms for one craft file and 8.6 measured its own on the device: worldStoreLoad
+		// 50.469 ms, worldStoreSave 65.654 ms. Three to four frames of a 16.71 ms budget, and no
+		// amount of threading makes that fit inside one. Nothing has been presented at this
+		// point, so there is no frame here to hitch; worldExit writes it back after the last one
+		// for the same reason.
+		// 8.4/8.6. THE HEAT POLICY, BEFORE EITHER PATH. It is a constant of the physics and
+		// not of the pad, and both the restored world and the fresh one are about to be
+		// stepped by it. See the note where buildFreshWorld clears the per-body heat for the
+		// bug that put it here.
+		s_heatPolicy = heatingDefaultPolicy();
+
+		bool restored = false;
+#if WORLD_PERSIST
+		if (worldStoreLoad(&s_save, &s_ship, &s_parts) && applyWorld(&s_save)) {
+			restored       = true;
+			s_shipFromSave = true;
+		}
+#endif
+
+		// A save that is absent, corrupt, or describes a craft whose groups no longer build lands
+		// here, on a scene the player can fly. The alternative is a boot that refuses and a save
+		// file the player cannot delete without a PC. buildFreshWorld tears down whatever
+		// applyWorld managed to build before it gave up, which is why it is safe to call second.
+		if (!restored && !buildFreshWorld())
+			return false;
+
+#ifdef APSIS_WARP_PROBE
+		// The craft, already in orbit. Circular because a circular orbit has its periapsis
+		// at its own radius, which is what puts it clear of the atmosphere and lets
+		// warpMaxLevel reach the top of the ladder — an ellipse that grazes the air would
+		// measure the CLAMP instead of the warp, which is a different test.
+		{
+			const double r0 = PRIMARY_R + WARP_PROBE_ALT;
+			const wvec2  r  = wv(r0, 0.0);
+			const wvec2  v  = wv(0.0, WARP_PROBE_VFRAC * sqrt(WORLD_MU / r0));
+			s_rails[0].orbit = orbitFromState(r, v, WORLD_MU, 0.0);
+			s_rails[0].rot   = 0.0f;
+			s_rails[0].spin  = 0.0f;
+			s_rails[0].t_cap = 0.0;
+			s_rails[0].on    = true;
+		}
+
+		// And the zoom to watch it from. MPP_START (0.25 m/px) is a 100 m window on the
+		// launchpad, 100 km from the craft: the first 6.4 run measured a frame in which the
+		// craft, its map dot and all 127 trajectory segments were culled, i.e. terrain and
+		// sky only. That is a clean controlled comparison — the scene is identical on every
+		// rung, so any difference IS the warp — but it is the cheapest frame in the game, so
+		// it is worth also asking the question of a frame that is actually drawing the thing
+		// being warped. WARP_PROBE_MPP fits the whole 418 km orbit on the 400x240 top screen
+		// (worst case is the far side, 737 km from a camera pinned to the surface by
+		// cameraSetFloor, so 7000 m/px leaves margin in both axes). The conic is fixed, so
+		// the trajectory geometry is the same on every rung either way; only the craft's dot
+		// moves along it.
+		s_cam.mpp = WARP_PROBE_MPP;
+#endif
+
+#ifdef APSIS_SOI_PROBE
+		// 8.2. The craft, injected on an inbound lunar approach. See the probe's own block
+		// above for why it is injected rather than flown and why the approach is offset.
+		{
+			wvec2 rm, vm;
+			orbitStateAt(&s_system.bodies[BODY_MOON].orbit, 0.0, &rm, &vm);
+
+			const double soi = s_system.bodies[BODY_MOON].soi;
+			const double L   = wvLen(rm);
+
+			// Radially out from EARTH through the Moon, and the perpendicular to it. The
+			// craft starts on the far side of the Moon from Earth so that "inbound" is
+			// also "downward" in Earth's frame, which keeps the Earth conic bound.
+			const wvec2 u = wv(rm.x / L, rm.y / L);
+			const wvec2 t = wv(-u.y, u.x);
+
+			const double d = SOI_PROBE_MARGIN * soi;
+			const wvec2  r = wv(rm.x + u.x * d, rm.y + u.y * d);
+			const wvec2  v = wv(vm.x - u.x * SOI_PROBE_VIN + t.x * SOI_PROBE_VTAN,
+			                    vm.y - u.y * SOI_PROBE_VIN + t.y * SOI_PROBE_VTAN);
+
+			s_rails[0].orbit = orbitFromState(r, v, WORLD_MU, 0.0);
+			s_rails[0].rot   = 0.0f;
+			s_rails[0].spin  = 0.0f;
+			s_rails[0].t_cap = 0.0;
+			s_rails[0].on    = true;
+		}
+#endif
+
+#if defined(APSIS_MISSION_PROBE) && !defined(APSIS_SOI_PROBE)
+		// 8.5. The craft, dropped onto a coasting state. OFF RAILS on purpose: rails being
+		// off is the entire point, because the earn lives in the capture that turns them on.
+		//
+		// SKIPPED when 8.2's SOI probe is also compiled in. That probe injects its own
+		// lunar approach a few lines above, and it is the only thing in the tree that
+		// produces a hand-off — so it is the only way to see MISSION_LEFT earned at all.
+		// Building both together therefore means "8.2's flight, 8.5's log": the CSV below
+		// still writes, only the injection defers. Composing probes is not new; 6.5's node
+		// probe REQUIRES 6.4's warp probe for the same kind of reason.
+		{
+			const double r0 = PRIMARY_R + MISSION_PROBE_ALT;
+			const double sp = MISSION_PROBE_VFRAC * sqrt(WORLD_MU / r0);
+			craftBodySetState(&s_body[0], wv(r0, 0.0), wv(0.0, sp),
+			                  craftBodyDrawRot(&s_body[0]), 0.0f);
+			s_rails[0].on = false;
+		}
+		s_cam.mpp = MISSION_PROBE_MPP;
+#endif
+
+#ifdef APSIS_HEAT_PROBE
+		// 8.4. The craft, dropped onto an entry state. OFF RAILS on purpose — see the probe's
+		// own block above for why, and for why the camera has to be pinned as well.
+		{
+			const double r0  = PRIMARY_R + HEAT_PROBE_ALT;
+			const double sp  = HEAT_PROBE_VFRAC * sqrt(WORLD_MU / r0);
+			const double fpa = HEAT_PROBE_FPA * (M_PI / 180.0);
+
+			// +x is straight up at angle 0, which is where worldInit has already built the
+			// craft, so the local horizontal is +y and "down" is -x. The rotation is read back
+			// rather than assumed: it is whatever craftBodyInit gave the craft on the pad,
+			// which is upright at this same angle, i.e. nose-first into the flow. The spin is
+			// zeroed so the run measures the entry and not 8.4's interaction with the default
+			// craft's known uncommanded roll.
+			const wvec2 r = wv(r0, 0.0);
+			const wvec2 v = wv(-sp * sin(fpa), sp * cos(fpa));
+			craftBodySetState(&s_body[0], r, v, craftBodyDrawRot(&s_body[0]), 0.0f);
+			s_rails[0].on = false;
+		}
+		s_cam.mpp = HEAT_PROBE_MPP;
+#endif
+
+		rebuildDrawLists();
+		s_bodyOrigin[0] = craftBodyOrigin(&s_body[0]);
+		s_bodyRot[0]    = craftBodyDrawRot(&s_body[0]);
+	}
+
+	s_arc       = 0.0;
+	s_prevAngle = cameraAngle(&s_cam);
+	return true;
+}
+
+// 6.1. Advance one body — by Box2D, or by its conic. C14.
+//
+// The order is: decide, transition if the decision changed, then produce this frame's
+// origin and rotation. Deciding first means the transition happens on the frame the
+// threshold is crossed rather than the frame after it, so no frame is ever drawn from a
+// state that has already been superseded.
+//
+// A REFUSED CAPTURE IS NOT AN ERROR AND IS NOT RETRIED SPECIALLY. railsCapture declines
+// states with no usable conic — a perfectly vertical ballistic arc is the common one, see
+// sim/rails.h — and the body simply keeps being stepped. The next frame asks again, and
+// once the craft has any horizontal velocity at all the capture takes. That is why the
+// `wanted` test is re-evaluated every frame instead of latched.
+// 8.4. The seconds of PHYSICAL time a non-stepped frame represents — the same `warpAdvance`
+// s_simTime itself is advanced by, and exactly `dt` at level 0.
+//
+// Cooling is a real process the simulation clock owns, so a body on rails or parked cools at
+// whatever rate the clock is running at. This is deliberately NOT what the landing dwell in
+// stepOrRail uses: the dwell is about a rocket settling on its legs, which happens in real
+// seconds and would be stepped straight over by a warped frame, whereas cooling is the craft
+// losing heat to the universe and does not care how fast the player is watching. Warping an
+// hour away really should leave a craft cold; coming back to one still glowing would read as
+// a bug, and would be one.
+static float warpedDt(float dt)
+{
+	return (float)warpAdvance(s_warpLevel, (double)dt);
+}
+
+static void stepOrRail(int b, float dt)
+{
+	CraftBody  *cb = &s_body[b];
+	RailsState *rs = &s_rails[b];
+
+	// 8.3. PARKED IS TESTED FIRST, because it is the only one of the three modes that can
+	// be true while the other two look plausible: a landed craft is below the rails floor
+	// (so `railsWanted` says no) and sitting on the ground (so Box2D would happily step it
+	// and grind contacts sixty times a second for the rest of the game).
+	//
+	// THE FIX IS THE AUTHORITY, not the Box2D transform — exactly the relationship the rails
+	// branch below has with the conic. A parked body is never stepped, so in practice the two
+	// agree; drawing from the fix means they still agree if anything ever moves the body while
+	// it is parked, and it is what makes "surface persistence" a stored quantity that a test
+	// can be pointed at rather than a side effect of not calling the solver.
+	//
+	// The release test reads three ZEROES for clearance, speed and spin, and that is not a
+	// shortcut: those are the true values for a body that is not being simulated. It is also
+	// exactly the trap the rails branch documents below in reverse — the test must not depend
+	// on a reading only the solver would have refreshed — which is why landing.h makes
+	// `commanded` the only live input a parked craft has.
+	if (s_landed[b].landed) {
+		const LandingEvent ev = landingUpdate(&s_landingPolicy, &s_landed[b],
+		                                      0.0f, 0.0f, 0.0f,
+		                                      craftBodyCommanded(cb), dt);
+		if (ev != LANDING_LIFTOFF) {
+			// 8.4. A parked body has no drag force to read — there is no solver running to
+			// produce one — but a craft that has just come down from orbit arrives hot and
+			// must be seen to cool on the pad rather than freezing at whatever it landed at.
+			// That is exactly the case sim/heating.h's `heatingCool` exists for.
+			heatingCool(&s_heatPolicy, &s_heat[b], warpedDt(dt));
+
+			wvec2 com;
+			float rot;
+			surfaceFixEval(&s_fix[b], &com, NULL, &rot);
+			s_bodyRot[b]    = rot;
+			s_bodyOrigin[b] = craftBodyOriginFromCom(cb, com, rot);
+			return;
+		}
+
+		// Lifted off. Hand the fix back into Box2D before stepping, the same way railsRelease
+		// hands a conic back: position and attitude from the fix, velocity and spin exactly
+		// zero. Without this the craft would resume from whatever transform the solver last
+		// left — which is the same number today, and would silently stop being so the first
+		// time anything else touches a parked body.
+		{
+			wvec2 com, vel;
+			float rot;
+			surfaceFixEval(&s_fix[b], &com, &vel, &rot);
+			craftBodySetState(cb, com, vel, rot, 0.0f);
+		}
+
+		// Fall through and be stepped THIS frame rather than next: the player has the throttle
+		// open and a frame of nothing happening is the outcome 6.1 went to the same trouble to
+		// avoid.
+		s_liftoffs++;
+	}
+
+	// THE ALTITUDE MUST COME FROM WHICHEVER SIMULATION IS RUNNING. A body on rails has a
+	// frozen Box2D transform — craftBodyAltitude would keep reporting the height it left the
+	// atmosphere at, the release test would never become true, and the craft would stay on
+	// rails all the way into the ground. This is not hypothetical: it is what this function
+	// did when it was first written.
+	double alt;
+	if (rs->on) {
+		wvec2 r;
+		railsEval(rs, s_simTime, &r, NULL, NULL);
+		alt = wvLen(r) - PRIMARY_R;
+	} else {
+		alt = (double)craftBodyAltitude(cb);
+	}
+
+	const bool wanted = railsWanted(RAILS_POLICY, rs->on, alt, craftBodyCommanded(cb));
+
+	if (wanted && !rs->on) {
+		wvec2 r, v;
+		craftBodyComState(cb, &r, &v);
+		if (railsCapture(rs, r, v, WORLD_MU, s_simTime,
+		                 craftBodyDrawRot(cb), craftBodyAngularRate(cb))) {
+			s_captures++;
+
+			// 8.5. ORBIT — but only for the craft the player is flying, and only if this
+			// is really an orbit. Two conditions, and both are load-bearing:
+			//
+			// `orbitIsClosed` rejects the hyperbola a flyby is captured on. Rails capture
+			// any coasting body, so without this a craft falling past the Moon at escape
+			// speed would be credited with orbiting it, and MISSION_LEFT would then never
+			// be able to produce a flyby at all.
+			//
+			// The periapsis test is the SAME number the warp safety clamp uses
+			// (`s_railsPolicy.atmo_top`, the rails floor, which is whichever is higher of
+			// the air and the terrain) — so "in orbit" here means exactly what "safe to
+			// warp" means everywhere else in this file, rather than a second opinion that
+			// could disagree with it. A suborbital arc whose periapsis is underground is
+			// not an orbit no matter how high its apoapsis is.
+			if (b == s_active && orbitIsClosed(&rs->orbit) &&
+			    orbitPeriapsis(&rs->orbit) > PRIMARY_R + s_railsPolicy.atmo_top)
+				missionEarn(&s_mission, s_primary, MISSION_ORBIT, s_simTime);
+#ifdef APSIS_RAILS_PROBE
+			// What the conic says the craft is at, RIGHT NOW, against what Box2D said it
+			// was at one line ago. Both at t = s_simTime, so any difference is the
+			// transition's own error and nothing else's.
+			wvec2 r2, v2;
+			railsEval(rs, s_simTime, &r2, &v2, NULL);
+			s_probeDPos   = (float)wvDist(r2, r);
+			s_probeDVel   = (float)wvDist(v2, v);
+			s_probeAlt    = (float)alt;
+			s_probeDir    = 1;
+#endif
+		}
+#ifdef APSIS_RAILS_PROBE
+		else {
+			s_probeRefused++;
+		}
+#endif
+	} else if (!wanted && rs->on) {
+		// The same hand-back staging uses, from the SAME clock the frame is about to draw:
+		// position, velocity, attitude and spin all cross unchanged, which is the whole of
+		// what PLAN.md's "no discontinuity" asks for.
+		railsRelease(b);
+	}
+
+	if (rs->on) {
+		// 8.3. A body on rails is nowhere near the ground and is not accumulating any
+		// evidence that it is. Zeroing the dwell rather than leaving it is the same
+		// discipline landingUpdate itself applies to an interrupted settle: a partial
+		// dwell banked before a launch must not be waiting to be topped up on landing.
+		s_landed[b].dwell = 0.0f;
+
+		// 8.4. Same reason as the parked branch, one mode up: rails begin above the atmosphere,
+		// so a body on them has no drag and no heat input, but it can absolutely have arrived
+		// there hot — a craft that skips off the top of an entry is the obvious case.
+		heatingCool(&s_heatPolicy, &s_heat[b], warpedDt(dt));
+
+		wvec2 com;
+		float rot;
+		railsEval(rs, s_simTime, &com, NULL, &rot);
+		s_bodyRot[b]    = rot;
+		s_bodyOrigin[b] = craftBodyOriginFromCom(cb, com, rot);
+		return;
+	}
+
+#ifdef APSIS_C14_PROBE
+	// 9.1. The C14 price tag. Only this call is timed: everything that returned above —
+	// the parked body, the body on rails — never reaches the solver and is already the
+	// cull C14 is asking for.
+	{
+		const u64 t0 = svcGetSystemTick();
+		craftBodyStep(cb, dt);
+		const u64 d = svcGetSystemTick() - t0;
+
+		if (b == s_active) {
+			s_c14ActiveTicks += d;
+		} else {
+			s_c14OtherTicks += d;
+			s_c14FrameOther += d;
+			s_c14OtherSteps++;
+		}
+	}
+#else
+	craftBodyStep(cb, dt);
+#endif
+	s_bodyOrigin[b] = craftBodyOrigin(cb);
+	s_bodyRot[b]    = craftBodyDrawRot(cb);
+
+	// 8.3. The touchdown test, and it runs ONLY here — after a real step, on a body whose
+	// clearance, speed and spin were all produced by this frame's solver. That is the whole
+	// asymmetry sim/landing.h describes: the measurements are trustworthy exactly once, on
+	// the frame they were made.
+	//
+	// `dt` and not the warped step: the dwell is about a rocket settling on its legs, which
+	// happens in real seconds. At 1x they are the same number anyway, and a craft that is
+	// being warped is on rails or parked and never reaches this line.
+	{
+		wvec2 com, vel;
+		craftBodyComState(cb, &com, &vel);
+
+		const LandingEvent ev = landingUpdate(&s_landingPolicy, &s_landed[b],
+		                                      craftBodyGroundClearance(cb),
+		                                      (float)wvLen(vel),
+		                                      craftBodyAngularRate(cb),
+		                                      craftBodyCommanded(cb), dt);
+		if (ev == LANDING_TOUCHDOWN) {
+			// The fix is taken from the state that satisfied the test, not from a fresh
+			// read a few lines later — they are the same here, and writing it this way
+			// means they stay the same if anything is ever inserted between them.
+			surfaceFixCapture(&s_fix[b], com, craftBodyDrawRot(cb));
+			s_touchdowns++;
+
+			// 8.5. LANDED, for the flown craft only. A spent booster that happens to
+			// survive its own fall is not a landing the player made, and crediting it
+			// would mean a Moon landing could be earned by dropping litter on the way
+			// past. `s_touchdowns` above still counts every body, because that counter is
+			// an instrument and this is an achievement.
+			if (b == s_active)
+				missionEarn(&s_mission, s_primary, MISSION_LANDED, s_simTime);
+		}
+
+		// 8.4. The heat, from the SAME step's numbers and nowhere else. `craftBodyDrag` is
+		// 4.5's drag force magnitude in newtons and `wvLen(vel)` the speed it was computed
+		// against, so their product is exactly the power the craft is putting into the air —
+		// see sim/heating.h on why that, and not a stagnation-point flux, is the heat source.
+		//
+		// REAL `dt`, not the warped one the two cooling branches above use. A body being
+		// stepped is a body Box2D is integrating at a fixed 1/60 s, and warp cannot engage
+		// while any body is off rails (sim/warp.h's `all_on_rails`), so at this line the two
+		// are the same number anyway — writing the real one is what keeps that true if the
+		// warp gate is ever loosened.
+		const HeatEvent hev = heatingUpdate(&s_heatPolicy, &s_heat[b],
+		                                    craftBodyDrag(cb), (float)wvLen(vel),
+		                                    craftBodyMassNow(cb), dt);
+		if (hev == HEAT_BURNUP) {
+			// One flag, and 5.3's machinery does the destroying. sim/heating.h refuses to own
+			// a second failure path for the reason stated there: two systems deciding
+			// independently when a craft is destroyed is how the two answers eventually
+			// disagree. breakJoints picks it up at the end of this frame.
+			s_heatBreak[b] = true;
+			s_burnups++;
+		}
+	}
+}
+
+// 6.2. Build the flown craft's orbit and sample it, densest at the craft (C9).
+//
+// TWO SOURCES OF STATE, and it matters which one is used. A craft on rails already HAS
+// elements — reading its frozen Box2D transform instead would draw the orbit it was on
+// when it left the atmosphere, which is subtly wrong in a way that looks right. A craft
+// off rails has no elements, so they are derived from its centre-of-mass state, the same
+// pair 6.1's capture uses.
+//
+// WHAT THIS DELIBERATELY DOES NOT MODEL: drag. In atmosphere the conic drawn here is the
+// orbit the craft would follow if the air vanished, which is not where it is going. That
+// is what SFS shows too, and the alternative — integrating a predicted path forward
+// through the atmosphere every frame — is exactly the per-frame integration this project
+// is built to avoid.
+static void sampleTrajectory(void)
+{
+	// NOT s_trajEmit / s_trajCull. Those belong to the DRAW, and main.c prints the readout
+	// between worldUpdate and worldDraw — so zeroing them here made the HUD read `e 0 c 0`
+	// for ever, whatever the cull was really doing. Measured that way in run shots62a, and
+	// it is exactly the failure the counters exist to make visible, arriving in the counters
+	// themselves. They are cleared in worldDraw instead, on the frame that does not draw.
+	s_trajPts    = 0;
+	s_trajOk     = false;
+	s_curOrbitOk = false;
+
+	const CraftBody *cb = activeBody();
+	if (!cb)
+		return;
+
+	Orbit o;
+	if (s_rails[s_active].on) {
+		o = s_rails[s_active].orbit;
+	} else {
+		wvec2 r, v;
+		craftBodyComState(cb, &r, &v);
+		o = orbitFromState(r, v, WORLD_MU, s_simTime);
+	}
+
+	// The degeneracy guard. See s_trajOk.
+	if (!isfinite(o.a) || !isfinite(o.e) || !isfinite(o.argp) || !isfinite(o.t0))
+		return;
+
+	// ...and the case finiteness does NOT catch, which is the one that actually happens.
+	// A craft sitting on the pad has zero velocity, so its eccentricity vector is exactly
+	// -r/|r|: e is 1, argp is a perfectly ordinary number, nothing is NaN — and the
+	// semi-latus rectum p = a(1-e^2) is ZERO, so the conic equation r = p/(1 + e cos nu)
+	// returns 0 at every true anomaly and all 128 samples land on the planet's centre.
+	// That draws a bright spike out of the middle of the world, which is a much more
+	// alarming thing to see than nothing at all. Any real orbit has p of the order of the
+	// planet's radius, so 1 metre is nowhere near a legitimate value.
+	if (!(orbitSemiLatus(&o) > 1.0))
+		return;
+
+	const double nu = orbitTrueAnomalyAt(&o, s_simTime);
+	if (!isfinite(nu))
+		return;
+
+	s_trajPts = trajSample(&o, nu, &s_trajPolicy, s_traj, TRAJ_POINTS, TRAJ_POINTS);
+	s_trajOk  = (s_trajPts >= 2);
+
+	// 6.5 needs the same conic, and it needs it to have passed the same three guards. Kept
+	// here rather than rebuilt in sampleNodeTrajectory so the planned orbit is always
+	// derived from the orbit actually being drawn — two derivations could disagree by a
+	// frame, and a manoeuvre node that is planned against a slightly different orbit from
+	// the one under it is the kind of bug that reads as "the prediction is just wrong".
+	s_curOrbit   = o;
+	s_curOrbitOk = true;
+}
+
+// 6.5. The conic the craft would be on after burning the planned node.
+//
+// Sampled with the SAME trajSample and the SAME policy as the current orbit, deliberately:
+// two conics drawn by two different samplers would differ in point density and the eye
+// reads that as one of them being wrong. The only difference is the style.
+//
+// Anchored on the node's own time, not on the sim clock. `trajSample`'s first argument
+// after the orbit is the true anomaly to centre the density on, and for the planned orbit
+// the interesting place is where the burn happens, not where the craft is now — the craft
+// is not on this conic at all yet.
+static void sampleNodeTrajectory(void)
+{
+	s_nodePts = 0;
+	s_nodeOk  = false;
+
+	if (!s_node.active || !s_curOrbitOk)
+		return;
+
+	if (!nodeResultOrbit(&s_curOrbit, &s_node, &s_nodeOrbit))
+		return;
+
+	// The same p > 1 m guard as the current orbit. A big enough retrograde burn cancels the
+	// velocity outright, and a zero-velocity state has a zero semi-latus rectum, so without
+	// this the planned orbit collapses to a spike through the planet's centre — which is a
+	// legitimate thing for a player to ask for by accident and must not look like a crash.
+	if (!(orbitSemiLatus(&s_nodeOrbit) > 1.0))
+		return;
+
+	const double nu = orbitTrueAnomalyAt(&s_nodeOrbit, s_node.t);
+	if (!isfinite(nu))
+		return;
+
+	s_nodePts = trajSample(&s_nodeOrbit, nu, &s_trajPolicy,
+	                       s_nodeTraj, TRAJ_POINTS, TRAJ_POINTS);
+	s_nodeOk  = (s_nodePts >= 2);
+}
+
+// 6.4. What the world will currently allow the clock to be multiplied by.
+//
+// Rebuilt every frame from live state rather than latched, so the ceiling falls the instant
+// the craft touches the air again or the player touches the throttle, and the level is
+// pulled down with it. A latched ceiling would let a warp survive its own reason for being
+// permitted, which is exactly the frame where 100,000x carries a craft through its reentry.
+//
+// The conic comes from the RAILS state, not from orbitFromState. It is only read when every
+// body is already on rails, and a body on rails has real elements — deriving them again from
+// a frozen Box2D transform would answer with the orbit the craft was on when it left the
+// atmosphere. Same distinction sampleTrajectory makes, for the same reason.
+static WarpLimit warpLimitNow(float dt)
+{
+	WarpLimit l;
+
+	// 8.3 WIDENED THIS FROM "on rails" TO "on rails OR parked". sim/warp.h documents the
+	// field as "EVERY simulated body is analytic right now", and a parked craft is analytic
+	// in the strongest sense there is: it is a sim/landing.h SurfaceFix, two numbers that do
+	// not depend on time at all. A body sitting still on the ground was the one case that
+	// satisfied the field's stated meaning while failing its test, and it held the clock at
+	// 1x for a craft that had nothing left to integrate.
+	l.all_on_rails = (s_bodyCount > 0);
+	for (int b = 0; b < s_bodyCount; b++) {
+		if (!s_rails[b].on && !s_landed[b].landed) {
+			l.all_on_rails = false;
+			break;
+		}
+	}
+
+	const CraftBody *act = activeBody();
+	l.commanded = (act != NULL) && craftBodyCommanded(act);
+	l.parked    = (s_active >= 0 && s_active < s_bodyCount && s_landed[s_active].landed);
+
+	// Radius, not altitude: sim/warp.h works in distance from the primary's centre so it
+	// never has to know what a planet is. The rails floor is where rails begin, so it is
+	// also the height above which there is nothing to fall back into.
+	//
+	// 8.3 CHANGED THIS FROM `PRIMARY_ATMO_H` TO THE RAILS FLOOR, and on Earth the two are
+	// the same number (the air is 50,000 m and the terrain reaches 12,367, so the floor is
+	// the air) — every 6.4 and 8.2 measurement stands. On an AIRLESS body they are not: the
+	// atmosphere height is 0, so the old expression declared every lunar orbit with a
+	// periapsis above the reference radius "clear of the air" and handed it 100,000x. The
+	// Moon's peaks are 3,050 m above that radius, so a warped frame could carry a craft
+	// through a mountain at 1,667 s a frame. Same bug as the rails floor in adoptPrimary,
+	// same cause — altitude zero is not the ground — and it is fixed in the same place by
+	// reading the same number.
+	l.safe_r = PRIMARY_R + s_railsPolicy.atmo_top;
+
+	if (l.all_on_rails && s_active >= 0 && s_active < s_bodyCount && s_rails[s_active].on) {
+		const Orbit *o = &s_rails[s_active].orbit;
+		l.period      = orbitPeriod(o);
+		l.periapsis_r = orbitPeriapsis(o);
+	} else {
+		// Nothing usable, and nothing that needs to be: either all_on_rails is false here
+		// and warpMaxLevel returns 0 before it reads either of these, or (8.3) the flown
+		// craft is parked and `parked` short-circuits above them. Set anyway rather than
+		// left uninitialised, because "the guard happens to run first" is not a guarantee.
+		l.period      = 0.0;
+		l.periapsis_r = 0.0;
+	}
+
+	l.dt = (double)dt;
+	return l;
+}
+
+// 6.5. Where a freshly placed node goes.
+//
+// The next APOAPSIS, because that is where the overwhelming majority of real manoeuvres
+// start: it is the circularisation burn, the transfer injection and the plane-change all at
+// once, and a player who wants somewhere else can drag it. An open conic has no apoapsis, so
+// it falls back to a minute ahead — somewhere the craft will genuinely be, which is the only
+// property that matters for a default.
+static void placeNodeDefault(void)
+{
+	double t;
+	if (orbitIsClosed(&s_curOrbit) && nodeTimeAtTrue(&s_curOrbit, M_PI, s_simTime, &t))
+		nodePlace(&s_node, t);
+	else
+		nodePlace(&s_node, s_simTime + NODE_LEAD_S);
+}
+
+// 6.5. The stylus. The ONLY free input on the machine: every button is spoken for by
+// staging, throttle, steering, RCS, zoom and warp, and PLAN.md asks for "handles", which is
+// a drag by any other name. Phase 7 owns the bottom screen properly; until then this is a
+// blind trackpad, which is why the readout on row 30 has to say what the numbers are doing.
+//
+// Left NODE_TIME_COL pixels slide the node around the orbit; the rest of the panel sets the
+// burn. Splitting by REGION rather than by a modifier button is what keeps this to one
+// gesture and no chord, and the split is at touch-DOWN so a drag cannot change its mind
+// halfway across the screen.
+static void updateNode(void)
+{
+	const u32 down = hidKeysDown();
+	const u32 held = hidKeysHeld();
+	const u32 up   = hidKeysUp();
+
+	touchPosition tp;
+	hidTouchRead(&tp);
+
+	if (down & KEY_TOUCH) {
+		s_touchX0    = tp.px;
+		s_touchY0    = tp.py;
+		s_touchMoved = false;
+		s_dragTime   = (tp.px < NODE_TIME_COL);
+		s_dragPro    = s_node.dv_pro;
+		s_dragNorm   = s_node.dv_norm;
+		s_dragT      = s_node.t;
+	}
+
+	if (held & KEY_TOUCH) {
+		const int dx = (int)tp.px - (int)s_touchX0;
+		const int dy = (int)tp.py - (int)s_touchY0;
+
+		if (dx > NODE_TAP_PX || dx < -NODE_TAP_PX ||
+		    dy > NODE_TAP_PX || dy < -NODE_TAP_PX)
+			s_touchMoved = true;
+
+		if (s_touchMoved && s_node.active) {
+			if (s_dragTime) {
+				// A full-height drag is one revolution. Relative to where the node was
+				// when the gesture started, so lifting and re-placing the stylus refines
+				// rather than jumps.
+				const double per  = orbitPeriod(&s_curOrbit);
+				const double span = (per > 0.0) ? per : NODE_OPEN_SLIDE;
+				s_node.t = s_dragT + span * ((double)dy / (double)NODE_TOUCH_H);
+			} else {
+				// Screen y grows DOWNWARD and "up" should mean "outward", hence the
+				// negation on the normal axis. Rewound to the gesture's starting delta-v
+				// first, so this is an absolute set from the anchor and not an
+				// accumulation — see the note on s_touchX0.
+				s_node.dv_pro  = s_dragPro;
+				s_node.dv_norm = s_dragNorm;
+				nodeAdjust(&s_node,
+				           NODE_DV_FULL * ((double)dx / (double)NODE_TOUCH_W),
+				           NODE_DV_FULL * (-(double)dy / (double)NODE_TOUCH_H),
+				           NODE_DV_MAX);
+			}
+		}
+	}
+
+	// A tap, not a drag. In the time column it clears the node; anywhere else it places one.
+	// Deliberately asymmetric: placing is the common action and gets the big target, while
+	// clearing is destructive and gets the narrow one.
+	if ((up & KEY_TOUCH) && !s_touchMoved) {
+		if (s_dragTime) {
+			if (s_node.active)
+				nodeClear(&s_node);
+		} else if (!s_node.active && s_curOrbitOk) {
+			placeNodeDefault();
+		}
+	}
+}
+
+// -------------------------------------------------------------------------------
+// 8.2. The hand-off itself.
+// -------------------------------------------------------------------------------
+//
+// Tests the ACTIVE craft against the current primary's sphere and against the spheres of
+// that primary's children, and if it has crossed one, moves the entire scene into the new
+// body's frame. Returns true if a transition happened, so the caller can ask again.
+//
+// WHY THE ACTIVE CRAFT DECIDES FOR EVERYTHING. There is one `s_terrain`, one `s_atmo` and
+// one camera, so there is one flight frame, and every CraftBody in `s_body` is expressed in
+// it. A discarded booster cannot be at Earth while the payload is at the Moon — not because
+// that is wrong physics, but because this scene has nowhere to put it. So the craft the
+// player is flying chooses the frame and the debris is carried along in it. The debris is
+// still integrated correctly: it is at a real position about the new primary and it is
+// dragged and pulled by the new primary, which is what actually happens to it. What is lost
+// is that a booster left in low Earth orbit follows the payload to the Moon on paper. C16's
+// despawn (5.4) removes it within seconds of the transition anyway, since it is by then both
+// off-screen and outside the atmosphere.
+//
+// EVERY STATE IS READ BEFORE ANYTHING IS CHANGED. adoptPrimary re-fills `s_terrain` and
+// `s_atmo` in place, and craftBodySetPrimary replants each body's physics frame on the new
+// terrain; reading a body's state after either has happened would be reading it through a
+// world it is not in yet. The `st` array below is the whole reason this function is longer
+// than it looks like it should be.
+//
+// THE OVERSHOOT UNDER WARP IS REAL AND IS NOT FIXED HERE. At 100,000x one frame is about
+// 1,667 s of sim time, in which a craft near the Moon moves some 1,300 km — against a lunar
+// sphere 3,300 km in radius. The crossing is therefore detected up to a frame late and the
+// craft is handed over from slightly inside the sphere rather than exactly at it. The error
+// is in the ACCELERATION history, not in position or velocity, which cross exactly; it is
+// the same approximation KSP and Spaceflight Simulator make; and 6.4's warp ceiling already
+// drops the rate near a body. Solving it properly means root-finding the crossing time
+// inside the frame, which is a Phase 9 optimisation question and not a Phase 8 one.
+#define SOI_HANDOFF_MAX 4   // chained crossings resolvable in one frame; see the caller
+
+static bool handOffSOI(void)
+{
+	if (s_bodyCount <= 0 || s_active < 0 || s_active >= s_bodyCount)
+		return false;
+
+	// Where the flown craft is, in the CURRENT primary's frame, from whichever simulation
+	// is actually running it. A craft on rails has a frozen Box2D transform and a craft off
+	// rails has no conic, so there is no single place to read this from — this is the same
+	// split stepOrRail makes and for the same reason.
+	wvec2 r, v;
+	if (s_rails[s_active].on)
+		railsEval(&s_rails[s_active], s_simTime, &r, &v, NULL);
+	else
+		craftBodyComState(&s_body[s_active], &r, &v);
+
+	int next = s_primary;
+	const SoiEvent ev = soiTransition(&s_system, s_primary, r, s_simTime, &next);
+	if (ev == SOI_NONE)
+		return false;
+
+	// The offset between the two frames at this instant: where the OLD primary is, seen
+	// from the NEW one. Adding it to a state expressed about the old body re-expresses it
+	// about the new body and MOVES NOTHING — that identity is what soi.h means by the patch
+	// being exact in position and velocity, and it is what 8.2f measures on device.
+	wvec2 dr, dv;
+	systemRelativeState(&s_system, s_primary, next, s_simTime, &dr, &dv);
+
+#ifdef APSIS_SOI_PROBE
+	// The craft's state in the ROOT frame, before anything is touched. Differenced against
+	// the same quantity after the rebase, this is the discontinuity — see the probe block
+	// for why the root frame is the only one the difference means anything in.
+	wvec2 rp0, vp0;
+	systemBodyState(&s_system, s_primary, s_simTime, &rp0, &vp0);
+	const wvec2 abs0r = wvAdd(r, rp0);
+	const wvec2 abs0v = wvAdd(v, vp0);
+#endif
+
+	struct {
+		wvec2 r, v;
+		float rot, spin;
+		bool  on;
+	} st[WORLD_BODY_MAX];
+
+	for (int b = 0; b < s_bodyCount; b++) {
+		st[b].on = s_rails[b].on;
+		if (st[b].on) {
+			railsEval(&s_rails[b], s_simTime, &st[b].r, &st[b].v, &st[b].rot);
+			st[b].spin = s_rails[b].spin;
+		} else {
+			craftBodyComState(&s_body[b], &st[b].r, &st[b].v);
+			st[b].rot  = craftBodyDrawRot(&s_body[b]);
+			st[b].spin = craftBodyAngularRate(&s_body[b]);
+		}
+		st[b].r = wvAdd(st[b].r, dr);
+		st[b].v = wvAdd(st[b].v, dv);
+	}
+
+	// 8.5. LEFT — the OLD primary, and it has to be earned before adoptPrimary overwrites
+	// `s_primary` with the new one. Reaching this line IS leaving: handOffSOI has already
+	// decided the craft is outside this body's sphere of influence.
+	missionEarn(&s_mission, s_primary, MISSION_LEFT, s_simTime);
+
+	adoptPrimary(next);
+	primaryCameraRange();
+
+	for (int b = 0; b < s_bodyCount; b++) {
+		// The new world and the re-expressed state together. craftBodySetPrimary swaps the
+		// borrowed terrain and atmosphere BEFORE replanting the frame, which is the ordering
+		// craftbody.c's comment calls the whole correctness of the function.
+		craftBodySetPrimary(&s_body[b], &s_terrain, &s_atmo, s_primaryMu,
+		                    st[b].r, st[b].v, st[b].rot, st[b].spin);
+
+		// The draw transform is derived from the physics frame that was just replanted, so
+		// it has to be re-read here and not left to next frame's stepOrRail: this frame is
+		// about to be drawn.
+		s_bodyOrigin[b] = craftBodyOrigin(&s_body[b]);
+		s_bodyRot[b]    = craftBodyDrawRot(&s_body[b]);
+
+		// The old conic was about the old mu and is meaningless now. A body that was on
+		// rails asks for them again immediately, against the new primary; one that was not
+		// stays in Box2D, where craftBodySetPrimary has just put it correctly.
+		//
+		// A REFUSED RE-CAPTURE IS NOT AN ERROR. railsCapture declines a state with no usable
+		// conic (sim/rails.h), and the body then simply keeps being stepped and asks again
+		// next frame through stepOrRail — the same path 6.1 already relies on.
+		//
+		// 8.3. And the landing goes with it, for a sharper version of the same reason. A
+		// SurfaceFix is a radius and a bearing about the CURRENT primary's centre
+		// (sim/landing.h), so carrying one across a hand-off would re-plant the body at that
+		// radius about a DIFFERENT body — an Earth surface fix evaluated about the Moon puts
+		// the craft 318,550 m from the Moon's centre, out in empty space. Nothing can still be
+		// standing on a world that is no longer the primary.
+		//
+		// Cleared, not re-captured: a body genuinely resting on the NEW primary's surface will
+		// satisfy the policy again inside `dwell` seconds through stepOrRail, and one that is
+		// not resting on anything must not be frozen in place. It deliberately does NOT count
+		// as a lift-off — s_liftoffs counts the player leaving a surface, and inflating it
+		// here would make the HUD read a departure that never happened.
+		s_landed[b] = (LandingState){ 0 };
+
+		s_rails[b].on = false;
+		if (st[b].on) {
+			const bool got = railsCapture(&s_rails[b], st[b].r, st[b].v, s_primaryMu,
+			                              s_simTime, st[b].rot, st[b].spin);
+#ifdef APSIS_SOI_PROBE
+			if (!got)
+				s_soiProbeRefused++;
+#else
+			(void)got;
+#endif
+		}
+	}
+
+#ifdef APSIS_SOI_PROBE
+	// The other half of the seam. Read back through whichever simulation now owns the craft
+	// — which is the point: this path goes through craftBodySetPrimary's physics-frame
+	// replant and through railsCapture's re-derivation against the new mu, and neither of
+	// those exists on the host.
+	{
+		wvec2 r1, v1;
+		if (s_rails[s_active].on)
+			railsEval(&s_rails[s_active], s_simTime, &r1, &v1, NULL);
+		else
+			craftBodyComState(&s_body[s_active], &r1, &v1);
+
+		wvec2 rp1, vp1;
+		systemBodyState(&s_system, next, s_simTime, &rp1, &vp1);
+
+		s_soiProbeDPos = wvDist(wvAdd(r1, rp1), abs0r);
+		s_soiProbeDVel = wvDist(wvAdd(v1, vp1), abs0v);
+		s_soiProbeLast = (ev == SOI_ENTER) ? 1 : -1;
+		s_soiProbeT    = s_simTime;
+	}
+#endif
+
+	// The camera is a radius vector from the primary's centre, so it moves with everything
+	// else and the view does not jump. `s_prevAngle` is re-read from the moved camera so
+	// the star field's unwrapped arc (3.5) does not see a false several-radian sweep on the
+	// transition frame — it would smear the stars across the screen for one frame.
+	s_cam.pos   = wvAdd(s_cam.pos, dr);
+	s_prevAngle = cameraAngle(&s_cam);
+
+	// 12.1. Every coordinate in the scene just moved by `dr`, including the craft's. The
+	// follow's memory of where the craft was is in the OLD primary's frame, and riding that
+	// delta would move the camera by the whole rebase a second time.
+	s_followSeeded = false;
+
+	// 6.5's node was planned in the old primary's orbital frame against the old conic and
+	// means nothing in the new one. Cleared rather than transformed, which is exactly what
+	// 6.6's craft switch already does when the orbit under the node changes.
+	nodeClear(&s_node);
+
+	if (ev == SOI_ENTER)
+		s_soiEnters++;
+	else
+		s_soiExits++;
+
+	return true;
+}
+
+// 12.3. The three rows, in the order a paused player wants them: the one that costs
+// nothing first, the one that writes to the card second, and the one that ends the flight
+// last — so a mis-aimed press lands on RESUME and not on QUIT.
+static const char *const s_pauseRow[PAUSE_COUNT] = {
+	"RESUME",
+	"SAVE",
+	"QUIT TO TITLE",
+};
+
+// One drawn line of the menu. A table rather than five hand-written textDraw pairs so the
+// shadow pass and the text pass cannot drift apart — they read the same x, y and scale.
+typedef struct {
+	const char *s;
+	float       y;
+	float       scale;
+	float       r, g, b;
+} PauseLine;
+
+// One frame of the pause menu, in place of the whole simulation. Nothing is stepped, the
+// camera does not move and the warp clock does not advance: the point of a pause is that
+// the rocket is exactly where it was left when the player comes back to it.
+static void pauseUpdate(void)
+{
+	const u32 down = hidKeysDown();
+
+	// The same three input sources title.c's menu reads (scene/title.c), so the two menus
+	// in the game answer to the same thing. D-pad, C-stick and circle pad.
+	const int step = ((down & (KEY_DOWN | KEY_CSTICK_DOWN | KEY_CPAD_DOWN)) ? 1 : 0) -
+	                 ((down & (KEY_UP   | KEY_CSTICK_UP   | KEY_CPAD_UP))   ? 1 : 0);
+	if (step)
+		s_pauseSel = (s_pauseSel + step + PAUSE_COUNT) % PAUSE_COUNT;
+
+	// B resumes as well as RESUME does. A menu you can only leave by finding the right row
+	// is a menu a player opens by accident and then has to think about.
+	if (down & KEY_B) {
+		s_paused = false;
+		return;
+	}
+
+	if (!(down & KEY_A))
+		return;
+
+	switch (s_pauseSel) {
+	case 0:
+		s_paused = false;
+		break;
+
+	case 1:
+		// EXACTLY the pair worldExit performs, in the same order — captureWorld reads the
+		// live bodies, worldStoreSave writes them out. Not a second save path: a manual save
+		// that wrote a different snapshot from the automatic one would be a save file whose
+		// contents depend on how the player left, which is the bug this feature is meant to
+		// remove rather than introduce.
+		//
+		// It hitches. 7.4c measured the write at about 50 ms, three frames of a 16.71 ms
+		// budget — and this is the one moment in the game where that costs nothing, because
+		// the simulation is stopped and there is no frame for it to drop.
+		captureWorld(&s_save);
+		s_savedOk    = worldStoreSave(&s_save, &s_ship);
+		s_savedFlash = PAUSE_SAVED_FRAMES;
+		break;
+
+	default:
+		// A request, not an exit. See s_wantExit.
+		s_wantExit = true;
+		break;
+	}
+}
+
+void worldPauseOpen(void)
+{
+	s_paused    = true;
+	s_pauseSel  = 0;
+	s_savedFlash = 0;
+}
+
+bool worldPaused(void)    { return s_paused; }
+bool worldWantsExit(void) { return s_wantExit; }
+
+void worldUpdate(float dt)
+{
+	// 12.3. BEFORE ANY OF IT. Returning here is what freezes the scene: no physics step, no
+	// camera, no warp clock, no fuel burn.
+	if (s_paused) {
+		pauseUpdate();
+		if (s_savedFlash > 0)
+			s_savedFlash--;
+		return;
+	}
+
+	circlePosition cp;
+	hidCircleRead(&cp);
+
+	const double pad_x = cameraDeadzone((double)cp.dx / CIRCLE_FULL);
+	const double pad_y = cameraDeadzone((double)cp.dy / CIRCLE_FULL);
+
+	const u32 held = hidKeysHeld();
+	int zoom = 0;
+	if (held & KEY_R) zoom += 1;   // R zooms OUT — more metres per pixel
+	if (held & KEY_L) zoom -= 1;
+
+#ifdef APSIS_MAP_PROBE
+	// The ramp. MPP_NEAR -> the camera's far limit over MAP_PROBE_FRAMES frames,
+	// geometrically, then it holds at the far end. Frame-driven rather than dt-driven on
+	// purpose: Azahar does not run at 60 Hz, and a dt-driven ramp would put a different
+	// number of samples in each tier on every run, which is the one thing a table like this
+	// must not do.
+	//
+	// 8.2d. The top of the sweep is `s_cam.mpp_max`, read off the camera, and not the
+	// MPP_FAR constant it used to be — that constant no longer exists, because the far end
+	// now follows the primary. Reading it off the camera is also what makes the probe sweep
+	// the range the player actually has rather than a second copy of it.
+	(void)zoom;
+	if (s_mapProbeFrame >= 0 && s_mapProbeFrame < MAP_PROBE_FRAMES) {
+		const double top = s_cam.mpp_max;
+		const double k   = exp(log(top / MPP_NEAR) / (double)MAP_PROBE_FRAMES);
+		if (s_mapProbeRamp == 0)
+			s_cam.mpp = MPP_NEAR;   // start the sweep at the bottom of the range, not at MPP_START
+		s_cam.mpp *= k;
+		if (s_cam.mpp > top)
+			s_cam.mpp = top;
+		s_mapProbeRamp++;
+	}
+#else
+	cameraZoom(&s_cam, zoom, (double)dt);
+#endif
+
+	// 5.5. X is the TRANSLATE modifier: while it is held the circle pad is the RCS
+	// translation stick and the camera does not pan. A modifier rather than a second stick
+	// because the Old 3DS has one, and rather than a mode toggle because translation is
+	// something a player does for a second at a time while docking or nudging a landing —
+	// a mode you can forget you are in would leave the camera dead with no clue why.
+	const bool translating = (held & KEY_X) != 0;
+	if (!translating)
+		cameraPan(&s_cam, pad_x, pad_y, (double)dt);
+
+	// 6.6. SWITCH THE FLOWN CRAFT ON L+R, edge-triggered on whichever shoulder completes the
+	// chord.
+	//
+	// A CHORD BECAUSE NOTHING ELSE IS LEFT. Every button on the Old 3DS is bound — A stages,
+	// B steps warp down, X is the translate modifier, Y toggles RCS, L and R zoom, SELECT
+	// steps warp up, the D-pad is throttle and steering, START exits — and since 6.5 the
+	// touch panel is the node's. L+R is the one combination that already means nothing: the
+	// two contributions to `zoom` above are +1 and -1, so holding both nets to zero and the
+	// camera sits still. Every other chord would have to steal from a control that does
+	// something, and this one steals from a control that, held together, does not.
+	//
+	// BEFORE the physics loop below, so the body that steps, stages, throttles and steers
+	// this frame is the one the player just switched to — and, more importantly, before
+	// `expireDebris()`. A body that is off screen and above the atmosphere is one frame away
+	// from being swept, and switching to it after the sweep would hand the player a craft
+	// that had already been deleted.
+	//
+	// The node goes with it. `s_node` is planned against `s_curOrbit`, which belongs to
+	// whichever body is active; carrying it across would leave a burn plotted against another
+	// craft's orbit and read as the planner having gone wrong. Cleared rather than
+	// reinterpreted, for the same reason 6.4 refuses to warp rather than guess.
+	{
+		const u32 downNow = hidKeysDown();
+		if (s_bodyCount > 1 && (held & KEY_L) && (held & KEY_R) &&
+		    (downNow & (KEY_L | KEY_R))) {
+			s_active = (s_active + 1) % s_bodyCount;
+			nodeClear(&s_node);
+			s_switches++;
+		}
+	}
+
+	// 10.6/10.7. What HAPPENED this frame, for the sound cues and the tutorial. Collected
+	// out here rather than read back afterwards because both of the interesting events are
+	// edges inside the block below and neither leaves a lasting trace: fireStage returns the
+	// number of parts it dropped and then the rocket simply has fewer parts, and breakJoints
+	// is the same. A test taken after the fact — "did the part count fall?" — would also fire
+	// on expireDebris, which is not a bang.
+	int       tookStage  = 0;   // parts separated by the player pressing A
+	int       tookBreak  = 0;   // parts torn off by load or heat
+	const int burnupsWas = s_burnups;
+
+	// The craft, before the camera's arc is read below — so a frame draws the position the
+	// physics just produced rather than the one from the frame before it.
+	{
+		CraftBody *act = activeBody();
+
+		// 5.2. STAGE ON A. Edge-triggered, not held: a decoupler fires once, and a held
+		// button at 60 Hz would empty a whole rocket in a fifth of a second. KEY_A was free —
+		// L and R are zoom (3.6), the D-pad is throttle (4.4) and the circle pad pans.
+		if (act && (hidKeysDown() & KEY_A))
+			tookStage = fireStage();
+
+		// 4.4. Throttle on the D-pad: held up ramps in, held down ramps out. A ramp rather
+		// than a step because a digital pad has no in-between, and a rocket that can only be
+		// at 0 or 100 cannot be flown. THROTTLE_RATE is the full sweep in one second, which
+		// is fast enough not to feel like waiting and slow enough to stop at a half.
+		//
+		// 5.2. The ACTIVE body only. A dropped booster keeps whatever throttle it had when
+		// it left (phys/craftbody.c copies it across), which is what a real one does — the
+		// player is no longer flying it and cannot turn it down.
+		act = activeBody();   // fireStage may have rebuilt it
+		int th = 0;
+		if (held & KEY_DUP)   th += 1;
+		if (held & KEY_DDOWN) th -= 1;
+		if (act && th != 0)
+			craftBodySetThrottle(act,
+			                     craftBodyThrottle(act) + (float)th * THROTTLE_RATE * dt);
+
+		// 5.5. STEER ON THE D-PAD's OTHER AXIS, and RCS on Y.
+		//
+		// Left and right were the only free pair left: the circle pad pans the camera (3.6),
+		// L and R zoom it, up and down are the throttle, A stages and B is the pause the
+		// scene does not have yet. Putting steering on the pad instead would have cost the
+		// camera, which is the control the player uses to work out WHY the rocket is
+		// tipping over.
+		//
+		// It is a STEP, not a ramp like the throttle: a digital pad has no in-between, and
+		// unlike a throttle an attitude command is something you hold for a moment and let
+		// go of. Ramping it would make the first half-second of every correction weaker
+		// than the player asked for, which reads as lag.
+		//
+		// LEFT IS COUNTER-CLOCKWISE, which is +1 (craftbody.h's convention all the way
+		// down), and it turns the nose to the left of the screen when the craft is upright.
+		float st = 0.0f;
+		if (held & KEY_DLEFT)  st += 1.0f;
+		if (held & KEY_DRIGHT) st -= 1.0f;
+		if (act)
+			craftBodySetSteer(act, st);
+
+		// The translation demand, in the CRAFT's OWN AXES — pad up pushes along the nose,
+		// pad right out of its right side, whatever way the craft happens to be pointing.
+		// Craft-relative rather than screen-relative because the thrusters are bolted to
+		// the craft: a screen-relative demand would need the body's angle and would make
+		// the same stick position mean a different thing every second while tumbling.
+		if (act)
+			craftBodySetTranslate(act,
+			                      translating ? (float)pad_x : 0.0f,
+			                      translating ? (float)pad_y : 0.0f);
+
+		// Y toggles the whole system, edge-triggered — held at 60 Hz it would flicker on and
+		// off thirty times a second. Off by default (craftBodyInit memsets), so a craft with
+		// RCS blocks does not start burning them the first time the player nudges the pad.
+		if (act && (hidKeysDown() & KEY_Y))
+			craftBodySetRcs(act, !craftBodyRcsOn(act));
+
+		// 6.4. TIME WARP, decided before the clock moves.
+		//
+		// The ceiling first, then the buttons, then a final clamp. The last step is not
+		// redundant: the ceiling can fall on a frame the player pressed nothing at all — a
+		// craft whose periapsis has just dipped into the atmosphere, or an engine that has
+		// just been lit — and without it the level would keep whatever it was and the clock
+		// would run fast through exactly the event that lowered the ceiling.
+		//
+		// SELECT steps up and B steps down, both edge-triggered. Every other control is
+		// taken: the circle pad pans, X is the translate modifier, L and R zoom, the D-pad
+		// is throttle and steering, A stages, Y toggles RCS and START exits. B and SELECT
+		// were what was left. Edge-triggered because held at 60 Hz either one would run the
+		// whole nine-step ladder in under a sixth of a second.
+		const WarpLimit lim = warpLimitNow(dt);
+		s_warpMax = warpMaxLevel(&lim);
+
+		const u32 warpDown = hidKeysDown();
+		if (warpDown & KEY_SELECT)
+			s_warpLevel = warpStep(s_warpLevel, +1, &lim);
+		if (warpDown & KEY_B)
+			s_warpLevel = warpStep(s_warpLevel, -1, &lim);
+
+#ifdef APSIS_WARP_PROBE
+		// Frame-driven, for the same reason 6.3's zoom ramp is: the key harness cannot press
+		// SELECT nine times to a schedule, and a run whose rungs land in different places
+		// every time cannot be compared with itself. Holds at the top rather than wrapping,
+		// so a long run keeps sampling 100,000x instead of falling back to 1x.
+		//
+		// `#if` rather than `if`, because at WARP_PROBE_HOLD=0 — the setting that hands the
+		// ladder back to the buttons, which 6.5's probe builds with — the compiler folds the
+		// division and warns about it even though the runtime guard would never reach it.
+#if WARP_PROBE_HOLD > 0
+		if (s_warpProbeFrame >= 0) {
+			const int want = s_warpProbeFrame / WARP_PROBE_HOLD;
+			s_warpLevel = (want < WARP_LEVELS) ? want : WARP_LEVELS - 1;
+		}
+#endif
+#endif
+
+#ifdef APSIS_SOI_PROBE
+		// 8.2. Held at one rung for the whole run rather than ramped: the crossing must
+		// happen at a rate that is the SAME on the frame before it and the frame after it,
+		// or the frame-cost comparison in 8.2f would be measuring a change of warp level.
+		// The clamp below still gets the last word, so if the conic ever dipped into the
+		// air the level would fall and `level` in the CSV would say so.
+		s_warpLevel = SOI_PROBE_WARP;
+#endif
+
+		s_warpLevel = warpClamp(s_warpLevel, &lim);
+
+		// 6.1. The simulation clock, advanced before anything reads it, so that the state a
+		// frame draws is the state AT the time it reports — not one frame behind it.
+		//
+		// 6.4. And by the WARPED amount, which at level 0 is exactly `dt` — warpAdvance
+		// multiplies by a rate of exactly 1.0 there, so an unwarped frame is bit-for-bit
+		// what it was before time warp existed. That is the property the 6.4 measurement
+		// rests on: if 1x had changed, "no meaningful difference at 100,000x" would be
+		// comparing against a moved baseline.
+		s_simTime += warpAdvance(s_warpLevel, (double)dt);
+
+		// Every body steps, including the ones falling away. See WORLD_BODY_MAX on why none
+		// of them is ever removed.
+		//
+		// 6.1. Except the ones on rails, which are evaluated instead of integrated. The
+		// decision is taken per body and per frame, from the body's own altitude, so a
+		// discarded booster on a suborbital arc keeps its Box2D physics while the stage that
+		// made orbit does not.
+#ifdef APSIS_C14_PROBE
+		s_c14FrameOther = 0;
+		if (s_bodyCount > s_c14MaxBodies)
+			s_c14MaxBodies = s_bodyCount;
+		s_c14StepFrames++;
+#endif
+		for (int b = 0; b < s_bodyCount; b++)
+			stepOrRail(b, dt);
+#ifdef APSIS_C14_PROBE
+		// The WORST frame and not just the mean: C14 is a frame-time argument, and a mean
+		// that stays flat while one frame in a thousand doubles is exactly the shape of
+		// answer this project's 13.0 ms target exists to reject.
+		if (s_c14FrameOther > s_c14WorstOther)
+			s_c14WorstOther = s_c14FrameOther;
+#endif
+
+		// 5.3. Anything that let go under load, after every body has stepped.
+		tookBreak = breakJoints();
+
+		// 5.4. Then anything that has stopped being worth simulating (C16). AFTER the breaks,
+		// not before: a body created this frame gets a full frame of existence before it can be
+		// judged, and its `s_bodyOrigin` has just been set, which is what the screen test reads.
+		expireDebris();
+
+		// 8.2. LAST, once every body is at s_simTime and the list has stopped changing.
+		//
+		// After stepOrRail rather than before it, so the boundary test reads states that are
+		// all at the same instant — before it, a body on rails would be evaluated at the new
+		// time while a body in Box2D was still at the previous one, and the two halves of the
+		// scene would disagree about where the boundary is. After expireDebris because the
+		// loop inside walks `s_bodyCount`, and a hand-off that rebased a body the next line
+		// was about to delete would be work thrown away.
+		//
+		// IN A LOOP, because soi.h performs at most one transition per call and one frame of
+		// time warp really can cross two boundaries: 100,000x moves a craft further than the
+		// Moon's sphere is wide, so leaving it and entering the Sun's can be the same frame.
+		// The cap is a backstop against a boundary arrangement that could oscillate — the
+		// tests say none does — and not an expected limit; four is more chained crossings
+		// than the eight-body table can physically produce.
+		for (int i = 0; i < SOI_HANDOFF_MAX && handOffSOI(); i++)
+			;
+	}
+
+	// 10.6. SOUND, after the physics and before anything draws — so a bang and the frame
+	// that shows it are the same frame.
+	//
+	// Everything here reads the ACTIVE body only. A dropped booster still burning off screen
+	// makes no noise, which is wrong in physics and right in a game: the player is flying one
+	// rocket and the mix has to say which one.
+	{
+		const CraftBody *snd  = activeBody();
+		const float      thr  = snd ? craftBodyThrottle(snd) : 0.0f;
+		const float      thst = snd ? craftBodyThrust(snd)   : 0.0f;
+
+		// Normalised 0..1, which is what audioEngine documents it wants — NOT craftBodyRho,
+		// which is real kg/m^3 and would be 53x too loud at Venus's surface and 1/60th at
+		// Mars's. Taken from the same atmosphereDensity the plume and the engine already use,
+		// so the sound, the flame and the thrust curve can never disagree about the altitude.
+		const double alt = snd ? (double)craftBodyAltitude(snd) : 0.0;
+		const float  pr  = (float)atmosphereDensity(&s_atmo, alt);
+
+		// IGNITION on the leading edge of thrust, not of throttle: an engine commanded up
+		// with dry tanks produces no thrust and must not go bang. `thst` is the resultant the
+		// physics just applied, so this fires exactly when the rocket actually lights.
+		if (thst > 0.0f && s_prevThrust <= 0.0f)
+			audioPlay(AUDIO_SND_IGNITION);
+		s_prevThrust = thst;
+
+		audioEngine(thst > 0.0f, thr, pr);
+
+		if (tookStage > 0)
+			audioPlay(AUDIO_SND_STAGE);
+
+		// FAILURE covers both ways a rocket comes apart without being asked: a joint that let
+		// go under load, and a part that burned off. One cue for both, because from the
+		// player's seat they are the same event — something broke.
+		if (tookBreak > 0 || s_burnups != burnupsWas)
+			audioPlay(AUDIO_SND_FAIL);
+	}
+
+	// 10.7. THE TUTORIAL, driven from the state this frame ended in.
+	//
+	// `staged` is the return of fireStage and not "the A button", because the lesson is
+	// "drop the empty stage", and a press that fired nothing has not taught it. The other
+	// four are read straight off the controls or the craft — sim/tutorial.c owns the dwell
+	// and the ordering, so there is nothing to decide here beyond what happened.
+	if (!tutorialDone(&s_tut)) {
+		const CraftBody *tb = activeBody();
+		const u32        hk = hidKeysHeld();
+		TutorialInput    in;
+		in.throttle   = tb ? craftBodyThrottle(tb) : 0.0f;
+		in.altitude   = tb ? craftBodyAltitude(tb) : 0.0f;
+		in.steered    = (hk & (KEY_DLEFT | KEY_DRIGHT)) != 0;
+		in.staged     = (tookStage > 0);
+		in.zoomed_out = (hk & KEY_R) != 0;
+		tutorialUpdate(&s_tut, &in, dt);
+	}
+
+	// 12.1. FOLLOW THE FLOWN CRAFT.
+	//
+	// HERE, and not next to `cameraPan` above, for the reason the 8.4 probe's pin gives in
+	// its own comment: this has to read the position the frame ENDED at. A follow taken
+	// before the physics step trails the craft by one frame of travel, which at entry speed
+	// is 466 m — 1,864 px at 0.25 m/px, off a 400 px screen.
+	//
+	// AFTER the pan, so the two compose the way the player expects: the stick moves the eye
+	// relative to the rocket, and the rocket carries that offset along with it. Before the
+	// pan they would fight, because the clamp inside cameraFollow would undo part of the
+	// stick's travel on the same frame it was applied.
+	{
+		const CraftBody *tgt = activeBody();
+		if (tgt) {
+			wvec2 com, vel;
+			craftBodyComState(tgt, &com, &vel);
+
+			// A different body than last frame (6.6's L+R switch, or a load), or a stage
+			// that just fired and moved the centre of mass by shedding mass, means the
+			// remembered position is not this craft's previous position. See s_followPrev.
+			if (!s_followSeeded || s_followIdx != s_active || tookStage > 0)
+				s_followPrev = com;
+
+			cameraFollow(&s_cam, s_followPrev, com);
+
+			s_followPrev   = com;
+			s_followIdx    = s_active;
+			s_followSeeded = true;
+		} else {
+			// Nothing to follow — every craft destroyed. The camera stays where the player
+			// left it rather than snapping anywhere, and the next craft re-seeds.
+			s_followSeeded = false;
+		}
+	}
+
+#ifdef APSIS_HEAT_PROBE
+	// 8.4. Pin the camera to the flown craft. Here rather than next to cameraPan because it
+	// has to read the position this frame ENDED at — a pin taken before the step would trail
+	// the craft by 466 m at entry speed, which at 0.25 m/px is 1,864 pixels off a 400 px
+	// screen, i.e. exactly the empty sky the pin exists to avoid.
+	//
+	// `s_cam.pos` is written directly, the same way the SOI rebase writes it, so cameraSetFloor
+	// is bypassed. That is safe here and only here: the whole run happens above 30 km and the
+	// floor only ever matters within CAM_GROUND_CLEARANCE of the terrain.
+	{
+		const CraftBody *pin = activeBody();
+		if (pin) {
+			wvec2 pr, pv;
+			craftBodyComState(pin, &pr, &pv);
+			s_cam.pos   = pr;
+			s_prevAngle = cameraAngle(&s_cam);
+		}
+	}
+#endif
+
+	// 6.2. Resample the flown craft's conic. IN worldUpdate, not in worldDraw, and for the
+	// same reason spikeUpdate is outside the C3D frame: C3D_GetProcessingTime cannot see
+	// anything out here, so keeping the sampling on this side is what makes the "work" and
+	// "cmdlist" numbers on the readout mean two different things. Only the projection and
+	// the extrusion happen inside the frame.
+	sampleTrajectory();
+
+	// 6.5. The node is edited AFTER the current conic is rebuilt and BEFORE the planned one
+	// is sampled, because it is planned against the orbit that was just built and it must
+	// not lag a frame behind the stylus — a handle that answers late feels broken in a way
+	// that no amount of precision makes up for.
+	updateNode();
+
+#ifdef APSIS_NODE_PROBE
+	// AFTER the stylus has had its say and BEFORE the planned conic is sampled, so the
+	// numbers logged at the bottom of worldDraw belong to the delta-v this frame drew and
+	// not to the one before it. Nothing here touches the drag state, so a run with a real
+	// stylus attached would fight the ladder rather than corrupt it.
+	if (s_nodeProbeFrame >= 0 && !s_nodeProbeDone) {
+		int rung = s_nodeProbeFrame / NODE_PROBE_HOLD;
+		if (rung >= NODE_PROBE_RUNGS) rung = NODE_PROBE_RUNGS - 1;
+		if (!s_node.active && s_curOrbitOk)
+			placeNodeDefault();
+		if (s_node.active) {
+			s_node.dv_pro  = s_nodeProbeDv[rung];
+			s_node.dv_norm = 0.0;
+		}
+	}
+#endif
+
+	sampleNodeTrajectory();
+
+	// Unwrapped arc travelled, for the star field. See the note on s_arc.
+	const double a = cameraAngle(&s_cam);
+	double d = a - s_prevAngle;
+	while (d >  M_PI) d -= TWO_PI;
+	while (d < -M_PI) d += TWO_PI;
+	s_arc += d * PRIMARY_R;
+	s_prevAngle = a;
+}
+
+void worldDraw(void)
+{
+	C3D_BindProgram(&s_program);
+
+	C3D_AttrInfo *attr = C3D_GetAttrInfo();
+	vertexDeclareAttrs(attr);
+
+	C3D_BufInfo *buf = C3D_GetBufInfo();
+	BufInfo_Init(buf);
+	BufInfo_Add(buf, s_vbo, sizeof(Vertex), 3, 0x210);
+
+	atlasBind();
+
+	C3D_TexEnv *env = C3D_GetTexEnv(0);
+	C3D_TexEnvInit(env);
+	C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
+	C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+
+	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+	C3D_CullFace(GPU_CULL_NONE);
+	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+	               GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+	               GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+
+	C3D_Mtx proj;
+	Mtx_OrthoTilt(&proj, 0.0f, (float)APSIS_TOP_W, 0.0f, (float)APSIS_TOP_H,
+	              0.0f, 1.0f, true);
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_locProjection, &proj);
+
+	s_used = 0;
+
+	// -- layer 1: the star field ------------------------------------------------
+	// Drawn OPAQUE and first, so it replaces the screen clear rather than costing a
+	// blend on top of it — the reason 3.5 settled on one layer instead of two.
+	//
+	// The scroll is fed (arc travelled, radius) rather than the raw planet-frame
+	// position, because the camera is always upright: screen-right is along the ground
+	// and screen-up is altitude, so those are the two distances the sky should answer
+	// to. It is also exactly what tests/test_starfield.c measures the parallax against.
+	const unsigned starFirst = s_used;
+	{
+		StarVertex sv[STAR_MAX_VERTS];
+		const int n = starfieldBuild(wv(s_arc, cameraRadius(&s_cam)),
+		                             APSIS_TOP_W, APSIS_TOP_H, sv, STAR_MAX_VERTS, NULL);
+
+		float au0, av0, au1, av1;
+		atlasStarTileUV(&au0, &av0, &au1, &av1);
+
+		for (int i = 0; i < n; i++) {
+			// Tile-relative UV lerped into the atlas rectangle. A lerp rather than a
+			// scale-and-offset because atlasStarTileUV's v runs the other way: the
+			// tile's bottom row is v = 1 in the atlas. Getting that backwards flips the
+			// sky, which on a random star field is invisible — so it is written as the
+			// one form that cannot be wrong either way.
+			const float u = au0 + sv[i].u * (au1 - au0);
+			const float v = av0 + sv[i].v * (av1 - av0);
+			push(sv[i].x, sv[i].y, u, v, 1.0f, 1.0f, 1.0f, 1.0f);
+		}
+	}
+	const unsigned starCount = s_used - starFirst;
+
+	// -- the frame's terrain, built before the atmosphere needs its ground radius --
+	terrainCacheBeginFrame(s_cache);
+
+	TerrainView view;
+	terrainViewInit(&view, s_cam.pos, s_cam.mpp, APSIS_TOP_W, APSIS_TOP_H);
+	terrainBuildStrip(s_cache, &view, s_strip, MAX_RUNGS, &s_info);
+
+	// The LOWEST surface radius on screen, which is what atmosphere.h asks for and why
+	// C11 clips anything at all close to the ground. Falls back to the reference radius
+	// when the strip is empty.
+	//
+	// The terminator (3.7) rides along in this same pass. It needs the surface point's
+	// direction, which is the world position over its magnitude — and the magnitude is
+	// the sqrt this loop was already computing. Done here it costs one dot product and
+	// one divide per rung; done in the draw loop below it would cost a second sqrt.
+	double ground_r = PRIMARY_R;
+	for (int i = 0; i < s_info.points; i++) {
+		const double wx = s_cam.pos.x + (double)s_strip[i].surface.x;
+		const double wy = s_cam.pos.y + (double)s_strip[i].surface.y;
+		const double gr = sqrt(wx * wx + wy * wy);
+
+		if (i == 0 || gr < ground_r)
+			ground_r = gr;
+
+		// gr is only zero if a surface point IS the planet centre, which terrain.h's
+		// height bounds rule out. The branch is a compare against a NaN colour.
+		s_light[i] = (gr > 0.0)
+			? dayNightLightFromCos(&s_day,
+			                       (wx * s_day.sun_x + wy * s_day.sun_y) / gr)
+			: s_day.ambient;
+	}
+
+	// -- layer 2: the atmosphere band -------------------------------------------
+	const unsigned atmoFirst = s_used;
+	double band_px = 0.0;
+	{
+		AtmoVertex band[4];
+		AtmoBandInfo binfo;
+		const int nb = atmosphereBuildBand(&s_atmo, cameraRadius(&s_cam), ground_r,
+		                                   s_cam.mpp, APSIS_TOP_W, APSIS_TOP_H,
+		                                   band, &binfo);
+		if (nb == 4) {
+			band_px = binfo.band_px;
+
+			float cu0, cv0, cu1, cv1;
+			atlasCellUV(ATLAS_ATMO, &cu0, &cv0, &cu1, &cv1);
+
+			const float r = (float)s_atmo.colour[0] / 255.0f;
+			const float g = (float)s_atmo.colour[1] / 255.0f;
+			const float b = (float)s_atmo.colour[2] / 255.0f;
+
+			// The band's own vertices are SCREEN-ALIGNED metres, so they go through
+			// cameraProjectAligned and are not rotated. Putting them through
+			// cameraProject instead would tilt the haze off the horizon the moment the
+			// camera moved off its start angle — and would look correct at the start.
+			// Each corner gets the light of the LONGITUDE it sits over. The sky has to
+			// go dark with the ground under it — a lit blue haze over a night-side
+			// landscape reads as a bug, not as evening.
+			//
+			// Longitude, not position. The first version of this took the corner's
+			// actual planet-frame point, through the camera's basis, and it is wrong at
+			// wide zoom in a way the first emulator run showed plainly: at 12,000 m/px
+			// the band is clipped to the screen, so its bottom corners sit 1,440 km
+			// BELOW the camera — a million metres past the planet centre and out the
+			// far side, where the sun direction is reversed. The band stayed bright
+			// blue under a night-side planet.
+			//
+			// Only the horizontal offset carries any meaning here, and it is converted
+			// the same way cameraPan converts a pan: arc / radius, negated because
+			// screen-right is DECREASING theta (see camera.h). Clamped to a quarter
+			// turn, which bounds the sample to the hemisphere in front of the camera
+			// however far the band has been stretched.
+			const double cam_th = cameraAngle(&s_cam);
+			const double cam_r  = cameraRadius(&s_cam);
+
+			float px[4], py[4], pu[4], pv[4], pl[4];
+			for (int i = 0; i < 4; i++) {
+				const vec2 s = cameraProjectAligned(&s_cam, band[i].pos);
+				px[i] = toScreenX(s.x);
+				py[i] = toScreenY(s.y);
+				pu[i] = cu0 + band[i].u * (cu1 - cu0);
+				pv[i] = cv0 + band[i].v * (cv1 - cv0);
+
+				double dth = -(double)band[i].pos.x / cam_r;
+				if (dth >  M_PI * 0.5) dth =  M_PI * 0.5;
+				if (dth < -M_PI * 0.5) dth = -M_PI * 0.5;
+
+				pl[i] = dayNightLightAtAngle(&s_day, cam_th + dth);
+			}
+
+			// Strip order out of atmosphereBuildBand is BL, BR, TL, TR — emitted here
+			// as two explicit triangles so every layer in this scene is GPU_TRIANGLES
+			// and the draw calls cannot be told apart by primitive type.
+			const int tri[6] = { 0, 1, 3, 0, 3, 2 };
+			for (int i = 0; i < 6; i++) {
+				const int k = tri[i];
+				push(px[k], py[k], pu[k], pv[k],
+				     r * pl[k], g * pl[k], b * pl[k], 1.0f);
+			}
+		}
+	}
+	const unsigned atmoCount = s_used - atmoFirst;
+
+	// -- layer 3: the ground ------------------------------------------------------
+	// Two vertices per rung as one triangle strip: the surface point and the skirt
+	// point below it. The skirt is what fills the ground rather than outlining it, and
+	// zoomed out it collapses to a fan from the planet's centre — see terrain_view.h.
+	const unsigned terrFirst = s_used;
+	{
+		float u0, v0, u1, v1;
+		atlasCellUV(ATLAS_WHITE, &u0, &v0, &u1, &v1);
+
+		for (int i = 0; i < s_info.points; i++) {
+			const vec2 su = cameraProject(&s_cam, s_strip[i].surface);
+			const vec2 in = cameraProject(&s_cam, s_strip[i].inner);
+
+			// One light per RUNG, from the surface point, applied to both its vertices.
+			// The skirt point is not lit on its own account: zoomed out the skirt is a
+			// fan converging on the planet's CENTRE, which has no longitude, so a
+			// per-vertex evaluation would shade the fill by a direction that means
+			// nothing. See the note at the bottom of sim/daynight.h.
+			const float k = s_light[i];
+
+			push(toScreenX(su.x), toScreenY(su.y), u0, v1,
+			     0.42f * k, 0.38f * k, 0.34f * k, 1.0f);
+			push(toScreenX(in.x), toScreenY(in.y), u0, v0,
+			     0.14f * k, 0.12f * k, 0.11f * k, 1.0f);
+		}
+	}
+	const unsigned terrCount = s_used - terrFirst;
+
+	// -- layer 4: the map (6.3, C13 + the SOI rings) ---------------------------------
+	// Above the terrain and below the trajectory. A body drawn here is one this layer has
+	// decided is too small for the terrain system to be worth waking up: the arc chunker,
+	// the angular LOD and the horizon cull are all skipped, and skipping them IS C13.
+	const unsigned mapFirst = s_used;
+	{
+		const int n = mapDrawBuild(&s_system, s_simTime, s_primary,
+		                           &s_cam, APSIS_TOP_W, APSIS_TOP_H,
+		                           &s_mapPolicy, &s_mapStyle,
+		                           &s_vbo[s_used], (int)(MAX_VERTS - s_used), &s_mapStats);
+		s_used += (unsigned)n;
+	}
+	const unsigned mapCount = s_used - mapFirst;
+
+	// -- layer 5: the trajectory (6.2, C9) ------------------------------------------
+	// ABOVE the ground and BELOW the craft. There is no depth buffer, so this ordering is
+	// the whole of the layering decision: over the terrain because a line hidden behind the
+	// planet is useless, under the parts because a 3 px cyan line painted across the rocket
+	// looks like a rendering fault.
+	const unsigned trajFirst = s_used;
+	if (!s_trajOk) {
+		s_trajEmit = 0;
+		s_trajCull = 0;
+	} else {
+		const int n = trajDrawBuild(s_traj, s_trajPts, &s_cam,
+		                            APSIS_TOP_W, APSIS_TOP_H, &s_trajStyle,
+		                            &s_vbo[s_used], (int)(MAX_VERTS - s_used),
+		                            &s_trajEmit, &s_trajCull);
+		s_used += (unsigned)n;
+	}
+
+	// 6.5. The planned orbit, in the SAME contiguous run as the current one so the two
+	// conics cost one draw call between them rather than two — the same argument C19 makes
+	// for the parts. Emitted AFTER, so where they overlap the planned line is the one on
+	// top: it is the thing the player is currently editing, and the one they are looking at.
+	if (!s_nodeOk) {
+		s_nodeEmit = 0;
+		s_nodeCull = 0;
+	} else {
+		const int n = trajDrawBuild(s_nodeTraj, s_nodePts, &s_cam,
+		                            APSIS_TOP_W, APSIS_TOP_H, &s_nodeStyle,
+		                            &s_vbo[s_used], (int)(MAX_VERTS - s_used),
+		                            &s_nodeEmit, &s_nodeCull);
+		s_used += (unsigned)n;
+	}
+	const unsigned trajCount = s_used - trajFirst;
+
+	// -- layer 6: the craft (C19, and 6.3's C2/C3 collapse) --------------------------
+	// Every part of the craft in ONE contiguous run of the buffer and ONE draw call,
+	// which is the whole of C19 and the reason the art lives in the shared atlas.
+	const unsigned partFirst = s_used;
+	{
+		// 6.3. THE HIGHEST-VALUE CULL IN THE PROJECT, by PLAN.md's own note on C2. Each
+		// body's tier is decided once, here, from its bounding DIAMETER in pixels, and the
+		// plume loop, the part loop and the proxy loop below all read that one decision.
+		//
+		// The flown body is PINNED — C3 promotes a thing that must stay visible to a
+		// fixed-size icon rather than dropping it — and debris is not. So a tumbling
+		// booster really does vanish once it is under a pixel, while the rocket the player
+		// is flying never can, however far out they zoom.
+		//
+		// The radius is turned into pixels by hand rather than through cameraProject, for
+		// the same reason buildDebris does it: a radius has no direction, and projecting it
+		// would let the camera's rotation move it.
+		s_lodCount[0] = s_lodCount[1] = s_lodCount[2] = s_lodCount[3] = 0;
+		for (int b = 0; b < s_bodyCount; b++) {
+			const double d_px = mapProjectedPx(
+				2.0 * (double)craftGroupRadius(&s_ship, s_body[b].group), s_cam.mpp);
+			s_bodyLod[b] = mapLod(d_px, &s_mapPolicy, b == s_active);
+			s_lodCount[s_bodyLod[b]]++;
+		}
+
+		// PLUMES FIRST, then the parts, into ONE contiguous run submitted with ONE
+		// C3D_DrawArrays. There is no depth buffer (gfx/screen.h), so submission order
+		// is the layering: building the flame first is what puts the engine bell over
+		// the top of it instead of the flame washing across the bell. Both use the same
+		// atlas, so merging them costs nothing and keeps 4.6 inside C19's one batch.
+		//
+		// 5.2. TWO LOOPS OVER THE BODIES, NOT ONE. Every body's plumes go down before any
+		// body's parts, because the layering is global — a booster falling behind the craft
+		// must not have its flame painted over the craft's engine bell. Each body has its
+		// own transform, its own throttle and its own ambient density, and each contributes a
+		// contiguous run, so the whole scene is still ONE draw call: C19 survives staging.
+
+			// 8.4. THE GLOW GOES DOWN FIRST, before the plumes and before the parts. Same rule,
+		// same reason: no depth buffer, so submission order is the layering, and a bow shock
+		// painted over the top of the rocket would hide the thing it is happening to. It
+		// shares the run and the atlas cell, so C19 is still one draw call for the whole
+		// craft layer.
+		//
+		// Velocity comes from the body's centre-of-mass state, the same pair the heat itself
+		// was computed from — a glow aligned to a velocity the heat did not come from is the
+		// one way this could look wrong without being wrong.
+		//
+		// KNOWN AND ACCEPTED: for a body on rails that is FROZEN velocity, the one it had when
+		// the conic took over, because railsEval is not called here. It does not matter in
+		// practice — rails begin above the atmosphere, so a body up there is only cooling, and
+		// HEAT_COOL's twenty-second time constant puts the glow below the visible threshold
+		// inside about a minute of clock time, long before the frozen heading has drifted far
+		// from the real one. Calling railsEval per glowing body to fix a case that fades out
+		// on its own was not worth the conic solve.
+		s_heatVerts = 0;
+		s_heatPx    = 0;
+		for (int b = 0; b < s_bodyCount; b++) {
+			if (s_bodyLod[b] != MAP_LOD_FULL)
+				continue;
+			const float glow = heatingGlow(&s_heatPolicy, &s_heat[b]);
+			if (!(glow > 0.0f))
+				continue;   // the common case, and it costs one compare
+			const float radius = craftGroupRadius(&s_ship, s_body[b].group);
+			wvec2 com, vel;
+			craftBodyComState(&s_body[b], &com, &vel);
+			const int n = heatDrawBuild(glow, radius,
+			                            v2((float)vel.x, (float)vel.y),
+			                            s_bodyOrigin[b],
+			                            &s_cam, APSIS_TOP_W, APSIS_TOP_H,
+			                            &s_vbo[s_used], (int)(MAX_VERTS - s_used));
+			s_used      += (unsigned)n;
+			s_heatVerts += n;
+
+			// The overdraw charge, accumulated HERE rather than re-derived after the submit,
+			// so it is exact rather than merely close: `n` is 6 or 0, so a body the viewport
+			// rejected contributes nothing — which is precisely the known imprecision the
+			// parts accounting further down still carries. The side in metres is the same
+			// expression heatdraw.c sizes the quad with, doubled from half-size to full.
+			if (n > 0) {
+				const double side = 2.0 * (double)radius
+				                    * ((double)HEATDRAW_SIZE_MIN + (double)glow
+				                       * ((double)HEATDRAW_SIZE_MAX
+				                          - (double)HEATDRAW_SIZE_MIN))
+				                    / s_cam.mpp;
+				s_heatPx += (unsigned)(side * side);
+			}
+		}
+
+		s_plumeVerts = 0;
+		for (int b = 0; b < s_bodyCount; b++) {
+			// No plume on a body that is not being drawn as parts. A flame is a detail of
+			// the engine bell it comes out of; without the bell it is a stray orange smear,
+			// and at map zoom it would be a smear several times the size of the rocket.
+			if (s_bodyLod[b] != MAP_LOD_FULL)
+				continue;
+			if (s_plumeLen[b] <= 0)
+				continue;
+			const int n = plumeDrawBuild(&s_plume[s_plumeFirst[b]], s_plumeLen[b],
+			                             craftBodyThrottle(&s_body[b]),
+			                             craftBodyDensity(&s_body[b]),
+			                             s_bodyOrigin[b], s_bodyRot[b],
+			                             &s_cam, APSIS_TOP_W, APSIS_TOP_H,
+			                             &s_vbo[s_used], (int)(MAX_VERTS - s_used));
+			s_used       += (unsigned)n;
+			s_plumeVerts += n;
+		}
+
+		for (int b = 0; b < s_bodyCount; b++) {
+			if (s_bodyLod[b] != MAP_LOD_FULL)
+				continue;
+			if (s_craftLen[b] <= 0)
+				continue;
+			const int n = partDrawBuild(&s_craft[s_craftFirst[b]], s_craftLen[b],
+			                            s_bodyOrigin[b], s_bodyRot[b],
+			                            &s_cam, APSIS_TOP_W, APSIS_TOP_H,
+			                            &s_vbo[s_used], (int)(MAX_VERTS - s_used));
+			s_used += (unsigned)n;
+		}
+
+		// The proxies, IN THE SAME RUN as the parts. They come from the same atlas cell, so
+		// splitting them into their own layer would cost a second draw call to save nothing
+		// — C19 stays one batch for the whole craft layer whatever tier each body is at.
+		for (int b = 0; b < s_bodyCount; b++) {
+			if (s_bodyLod[b] == MAP_LOD_FULL || s_bodyLod[b] == MAP_LOD_NONE)
+				continue;
+			const wvec2 d     = wvSub(s_bodyOrigin[b], s_cam.pos);
+			const vec2  local = v2((float)d.x, (float)d.y);
+			const vec2  c     = cameraProject(&s_cam, local);
+			const float d_px  = (float)mapProjectedPx(
+				2.0 * (double)craftGroupRadius(&s_ship, s_body[b].group), s_cam.mpp);
+			// Off-screen proxies are still rejected. C2 collapses the geometry; it does not
+			// exempt it from C1, and a dot half a screen away costs six vertices for nothing.
+			if (!viewportAccepts(c, MAP_DOT_PX, APSIS_TOP_W, APSIS_TOP_H))
+				continue;
+			const vec2 scr = v2((float)APSIS_TOP_W * 0.5f + c.x,
+			                    (float)APSIS_TOP_H * 0.5f + c.y);
+			s_used += (unsigned)mapDrawCraftProxy(scr, d_px, s_bodyLod[b], &s_mapStyle,
+			                                      &s_vbo[s_used], (int)(MAX_VERTS - s_used));
+		}
+	}
+	const unsigned partCount = s_used - partFirst;
+
+	// -- submit -------------------------------------------------------------------
+	if (starCount) {
+		C3D_DrawArrays(GPU_TRIANGLES, starFirst, starCount);
+		metricsCountDrawLayer(MET_LAYER_STARS, starCount, APSIS_TOP_W * APSIS_TOP_H);
+	}
+	if (atmoCount) {
+		C3D_DrawArrays(GPU_TRIANGLES, atmoFirst, atmoCount);
+		// The BAND's pixel count, not the screen's. C11 exists so that this number is
+		// smaller than a full screen; reporting a full screen here would hide the exact
+		// thing the overdraw meter is being asked to show.
+		metricsCountDrawLayer(MET_LAYER_ATMO, atmoCount,
+		                      (unsigned)(band_px * (double)APSIS_TOP_W));
+	}
+	if (terrCount) {
+		C3D_DrawArrays(GPU_TRIANGLE_STRIP, terrFirst, terrCount);
+		metricsCountDrawLayer(MET_LAYER_TERRAIN, terrCount,
+		                      (unsigned)(APSIS_TOP_W * APSIS_TOP_H / 2));
+	}
+	if (mapCount) {
+		C3D_DrawArrays(GPU_TRIANGLES, mapFirst, mapCount);
+		// Rings are one pixel wide and dots are two pixels square, so the honest fill charge
+		// is the ring segments' own area plus four pixels a dot — NOT a screen. Charging a
+		// screen here would bury the exact saving C13 exists to make visible.
+		metricsCountDrawLayer(MET_LAYER_MAP, mapCount,
+		                      (unsigned)(s_mapStats.ring_segs * 32 * 2
+		                                 + s_mapStats.bodies_dot * 4));
+	}
+	if (trajCount) {
+		C3D_DrawArrays(GPU_TRIANGLES, trajFirst, trajCount);
+		// The line's own fill: each emitted segment is a quad `half_w * 2` px wide, and its
+		// length is bounded by the screen diagonal because anything longer has been clipped
+		// away by the time it reaches the rasteriser. Charging the emitted count rather than
+		// the sampled count is the point — an honest meter has to show C9 working.
+		metricsCountDrawLayer(MET_LAYER_TRAJ, trajCount,
+		                      (unsigned)((float)s_trajEmit * s_trajStyle.half_w
+		                                 * 2.0f * 32.0f));
+	}
+	if (partCount) {
+		C3D_DrawArrays(GPU_TRIANGLES, partFirst, partCount);
+
+		// The parts' own screen area, so the overdraw meter reports what they actually
+		// cost. Charging them a full screen would drown the number C12 and C1 exist to
+		// keep small. One quad's area is (w/mpp * h/mpp); summing per part is cheap and
+		// honest, and at map zoom it correctly reports almost nothing.
+		//
+		// KNOWN IMPRECISION, left in deliberately at 4.7: this sums EVERY part and every
+		// visible plume, including any that partDrawBuild's new viewport reject threw
+		// away. So while a craft is straddling the screen edge the meter over-charges the
+		// half that is off it. Getting it exact needs partDrawBuild to report which parts
+		// survived — an out-param array on the draw path's hot loop, to make a debug
+		// counter tidier. Not worth it: the whole-craft case, which is the one that
+		// matters, is already exact — a craft entirely off screen emits nothing and is
+		// charged nothing — and the error is bounded by one craft's own area, which C12/C1
+		// hold to a couple of hundred px² anyway.
+		//
+		// 6.3 NOTE: that "emits nothing" used to be provable from `partCount == 0`, because
+		// the parts were the only thing in this layer. They are not any more — a collapsed
+		// body still emits its proxy quad — so the exactness now rests on the per-body,
+		// per-tier accounting below rather than on the layer's total being zero.
+		//
+		// 6.3. PER BODY, and per tier. The first version of this loop walked every part in
+		// s_craft regardless, which was right while every body was drawn in full and became
+		// wrong the moment C2 started collapsing them: a body at MAP_LOD_DOT draws four
+		// pixels and was still being charged for six full-size sprites. The A/B run that
+		// found it is the one that makes the point — with the collapse on and off, the
+		// vertex column moved 36 -> 6 and the `pixels` column did not move at all, which is
+		// the overdraw meter reporting a saving it had not noticed.
+		unsigned px = 0;
+		for (int b = 0; b < s_bodyCount; b++) {
+			if (s_bodyLod[b] == MAP_LOD_NONE)
+				continue;
+			if (s_bodyLod[b] != MAP_LOD_FULL) {
+				// One proxy quad: the tier's own size, not the craft's.
+				const double q = (s_bodyLod[b] == MAP_LOD_DOT)
+					? (double)MAP_DOT_PX
+					: mapProjectedPx(2.0 * (double)craftGroupRadius(&s_ship,
+					                                                s_body[b].group),
+					                 s_cam.mpp);
+				px += (unsigned)(q * q);
+				continue;
+			}
+			for (int i = 0; i < s_craftLen[b]; i++) {
+				float w_m, h_m;
+				atlasSpriteSize(s_craft[s_craftFirst[b] + i].sprite, &w_m, &h_m);
+				const double w_px = (double)w_m / s_cam.mpp;
+				const double h_px = (double)h_m / s_cam.mpp;
+				px += (unsigned)(w_px * h_px);
+			}
+		}
+
+		// The plumes are charged too, and they are the expensive ones: every texel of
+		// ATLAS_PLUME is alpha-blended rather than replaced (gfx/atlas.c), and a vacuum
+		// flame is four nozzle widths long. Leaving them out would make the overdraw
+		// meter under-report exactly the thing C12 exists to bound.
+		//
+		// 5.2. Per body, because the shape of a flame depends on that body's own throttle
+		// and its own ambient density — a booster dropped at altitude has a wide vacuum
+		// plume while the stage above it is still throttled down.
+		//
+		// 9.3. Kept in its OWN accumulator rather than folded into `px`. The three things
+		// submitted in this one draw — sprites, flames and glow — have wildly different fill
+		// costs, and a single number for all three cannot answer 9.3's question ("which layer
+		// is the overdraw?"). The draw call is still one call; only the pixel attribution is
+		// split.
+		unsigned plumePx = 0;
+		if (s_plumeVerts > 0) {
+			for (int b = 0; b < s_bodyCount; b++) {
+				// 6.3. Same gate as the plume DRAW loop. Without it a collapsed body would
+				// be charged for a flame that was never emitted.
+				if (s_bodyLod[b] != MAP_LOD_FULL)
+					continue;
+				const float th  = craftBodyThrottle(&s_body[b]);
+				const float rho = craftBodyDensity(&s_body[b]);
+				for (int i = 0; i < s_plumeLen[b]; i++) {
+					const PlumeShape sh =
+						plumeShape(s_plume[s_plumeFirst[b] + i].nozzle, th, rho);
+					if (!sh.visible)
+						continue;
+					plumePx += (unsigned)(((double)sh.width  / s_cam.mpp) *
+					                      ((double)sh.length / s_cam.mpp));
+				}
+			}
+		}
+
+		// 8.4. And the glow, which is the single biggest alpha-blended quad in the scene on any
+		// frame it exists at all — up to 2.2 craft radii each way, so several times the rocket's
+		// own footprint. Already summed EXACTLY by the loop that emitted it, which is why it is
+		// reported as-is rather than re-derived: that loop knows which bodies the viewport
+		// rejected and this one would not.
+		//
+		// The vertex count goes to PARTS because it is one submission and splitting it would
+		// mean inventing a per-layer vertex split the draw path does not have. The PIXELS,
+		// which are what 9.3 is auditing, are exact per layer.
+		metricsCountDrawLayer(MET_LAYER_PARTS, partCount, px);
+		metricsCountDrawLayer(MET_LAYER_PLUMES, 0, plumePx);
+		metricsCountDrawLayer(MET_LAYER_HEAT, 0, s_heatPx);
+	}
+
+	// 10.7. THE TUTORIAL LINE, last and on its own texture.
+	//
+	// LAST because the font is a SECOND texture and every bind splits the submission: put it
+	// anywhere else and the atlas would have to be re-bound afterwards, turning one bind into
+	// three. Last also means it lands on top of everything, which is what a prompt wants —
+	// there is no depth buffer here, so submission order IS the layering.
+	//
+	// It costs nothing at all once the player has flown: tutorialText returns NULL at
+	// TUT_DONE, so a veteran's frame does not bind the font sheet, does not build a vertex
+	// and does not issue the call.
+	{
+		const unsigned tutFirst = s_used;
+		unsigned       cells    = 0;   // glyph cells drawn, weighted by each line's scale
+
+		// 12.3. The pause menu REPLACES the tutorial line rather than sharing the screen
+		// with it. Both are prompts, both are drawn in the same font, and a first-launch
+		// player who opens the menu would otherwise be reading two of them at once.
+		const char *tut = s_paused ? NULL : tutorialText(&s_tut);
+		if (tut) {
+			// Shadow FIRST, text over it — painter's algorithm, see TUT_SHADOW_DX.
+			s_used += (unsigned)textDraw(tut,
+			                             TUT_TEXT_X + TUT_SHADOW_DX,
+			                             TUT_TEXT_Y + TUT_SHADOW_DY,
+			                             TUT_TEXT_SCALE, APSIS_TOP_H,
+			                             0.024f, 0.039f, 0.078f, 0.70f,   // VOID, BRANDING.md
+			                             &s_vbo[s_used], (int)(MAX_VERTS - s_used));
+			s_used += (unsigned)textDraw(tut, TUT_TEXT_X, TUT_TEXT_Y,
+			                             TUT_TEXT_SCALE, APSIS_TOP_H,
+			                             0.910f, 0.941f, 1.000f, 1.0f,    // STAR, BRANDING.md
+			                             &s_vbo[s_used], (int)(MAX_VERTS - s_used));
+			cells += ((s_used - tutFirst) / 6)
+			         * (unsigned)(TUT_TEXT_SCALE * TUT_TEXT_SCALE);
+		}
+
+		// 12.3. THE PAUSE MENU. Centred, shadowed the same way and for the same measured
+		// reason: a near-white glyph on the daytime sky has almost no edge, and the menu can
+		// be opened at any altitude, over any terrain, in daylight or in shadow.
+		//
+		// The selected row is STAR and the others are SHADE — the same pair scene/title.c
+		// uses. There is no selection bar behind it here: the bar in title.c is drawn from
+		// the ATLAS sheet, and one here would split this single font span into three draws
+		// for a highlight the colour already carries.
+		if (s_paused) {
+			PauseLine line[PAUSE_LINES];
+			int       nline = 0;
+
+			line[nline].s     = "PAUSED";
+			line[nline].y     = PAUSE_TITLE_Y;
+			line[nline].scale = PAUSE_TITLE_SCALE;
+			line[nline].r     = 0.247f;   // ORBIT, BRANDING.md
+			line[nline].g     = 0.816f;
+			line[nline].b     = 0.788f;
+			nline++;
+
+			for (int i = 0; i < PAUSE_COUNT; i++) {
+				const bool on = (i == s_pauseSel);
+				line[nline].s     = s_pauseRow[i];
+				line[nline].y     = PAUSE_TOP_Y + PAUSE_STEP_Y * (float)i;
+				line[nline].scale = PAUSE_SCALE;
+				line[nline].r     = on ? 0.910f : 0.541f;   // STAR / SHADE, BRANDING.md
+				line[nline].g     = on ? 0.941f : 0.573f;
+				line[nline].b     = on ? 1.000f : 0.620f;
+				nline++;
+			}
+
+			// The confirmation says what the write RETURNED, not that it was attempted. A
+			// save that failed on a full or absent SD card and a save that worked look
+			// identical from the menu, and the failing one is the one worth seeing.
+			line[nline].y     = PAUSE_HINT_Y;
+			line[nline].scale = PAUSE_HINT_SCALE;
+			if (s_savedFlash > 0) {
+				line[nline].s = s_savedOk ? "SAVED" : "SAVE FAILED";
+				line[nline].r = s_savedOk ? 0.247f : 1.000f;
+				line[nline].g = s_savedOk ? 0.816f : 0.400f;
+				line[nline].b = s_savedOk ? 0.788f : 0.400f;
+			} else {
+				line[nline].s = "UP/DOWN CHOOSE  A SELECT  B RESUME";
+				line[nline].r = 0.541f;
+				line[nline].g = 0.573f;
+				line[nline].b = 0.620f;
+			}
+			nline++;
+
+			for (int i = 0; i < nline; i++) {
+				const float x = ((float)APSIS_TOP_W -
+				                 textWidth(line[i].s, line[i].scale)) * 0.5f;
+				const unsigned first = s_used;
+				s_used += (unsigned)textDraw(line[i].s,
+				                             x + TUT_SHADOW_DX, line[i].y + TUT_SHADOW_DY,
+				                             line[i].scale, APSIS_TOP_H,
+				                             0.024f, 0.039f, 0.078f, 0.80f,   // VOID
+				                             &s_vbo[s_used], (int)(MAX_VERTS - s_used));
+				s_used += (unsigned)textDraw(line[i].s, x, line[i].y,
+				                             line[i].scale, APSIS_TOP_H,
+				                             line[i].r, line[i].g, line[i].b, 1.0f,
+				                             &s_vbo[s_used], (int)(MAX_VERTS - s_used));
+				cells += ((s_used - first) / 6)
+				         * (unsigned)(line[i].scale * line[i].scale);
+			}
+		}
+
+		const unsigned n = s_used - tutFirst;
+		if (n > 0) {
+			textBind();
+			C3D_DrawArrays(GPU_TRIANGLES, tutFirst, n);
+			// Glyphs are 5x7 in a 6x8 cell; the honest fill is the cells, not a screen.
+			metricsCountDrawLayer(MET_LAYER_PARTS, n, cells * (FONT_CELL_W * FONT_CELL_H));
+		}
+	}
+
+#ifdef APSIS_WORLDSAVE_PROBE
+	// 8.6. Save the world, read it back, put it back into the scene, and print the difference.
+	//
+	// THREE round trips, in the order the shipping code performs them, each one reported
+	// separately so that a failure names which of the three broke rather than "the save is
+	// wrong":
+	//
+	//   ser   THE FORMAT. A is captured off the live scene, written to text, parsed back into
+	//         B, and A and B are compared with memcmp. Both are memset to zero by
+	//         worldSaveClear before being filled, so every padding byte is zero in both and
+	//         the memcmp means what it looks like it means. `ser_same` is 1 or it is broken.
+	//
+	//   sd    THE SD CARD. The same snapshot out through worldStoreSave and back in through
+	//         worldStoreLoad, timed. 7.4c measured a craft file at about 50 ms and that number
+	//         is the whole reason 8.6 saves off-frame rather than on a button - a figure
+	//         inherited from a different file, of a different size, is an assumption, and this
+	//         column is what turns it into a measurement.
+	//
+	//   apply THE SCENE. applyWorld rebuilds every body from B, and C is captured straight back
+	//         out of the rebuilt scene. THIS ONE IS NOT BIT-EXACT AND MUST NOT BE ASSERTED AS
+	//         SUCH: craftBodySetPrimary replants the physics frame and Box2D hands the transform
+	//         back through floats, so the position returns within metres rather than within
+	//         bits. The row carries the worst actual error in metres and m/s, and the discrete
+	//         state - tallies, mission log, rails, landing, fuel slots - separately, because
+	//         THAT half has no excuse to be approximate.
+	//
+	// Everything is malloc'd rather than static: three WorldSaves and a Craft are about 28 KB,
+	// which is most of the main thread's 32 KB stack and is .bss this shipping build should not
+	// carry for a probe.
+	if (!s_wsProbeDone && ++s_wsProbeFrame >= WSP_FRAME) {
+		s_wsProbeDone = true;
+		mkdir("sdmc:/apsis", 0777);
+		FILE *lg = fopen("sdmc:/apsis/worldsaveprobe.csv", "w");
+		if (lg) {
+			fprintf(lg, "what,value\n");
+
+			WorldSave *A = malloc(sizeof *A);
+			WorldSave *B = malloc(sizeof *B);
+			WorldSave *C = malloc(sizeof *C);
+			Craft     *K = malloc(sizeof *K);
+			char      *X = malloc(WORLDSAVE_MAX_BYTES);
+
+			if (!A || !B || !C || !K || !X) {
+				fprintf(lg, "alloc,failed\n");
+			} else {
+				const double k = CPU_TICKS_PER_MSEC;
+				WorldSaveError we;
+
+				const u64 t0 = svcGetSystemTick();
+				captureWorld(A);
+				const u64 t1 = svcGetSystemTick();
+				const int n  = worldSaveWrite(A, &s_ship, X, WORLDSAVE_MAX_BYTES);
+				const u64 t2 = svcGetSystemTick();
+				const bool parsed = (n > 0) &&
+				                    worldSaveParse(B, K, &s_parts, X, (size_t)n, &we);
+				const u64 t3 = svcGetSystemTick();
+
+				fprintf(lg, "frame,%u\n", s_wsProbeFrame);
+				fprintf(lg, "sim_time,%.3f\n", A->sim_time);
+				fprintf(lg, "primary,%d\n", A->primary);
+				fprintf(lg, "bodies,%d\n", A->body_count);
+				fprintf(lg, "parts,%d\n", s_ship.count);
+				fprintf(lg, "fuel0,%.3f\n",
+				        (A->body_count > 0 && A->body[0].fuel_count > 0)
+				            ? (double)A->body[0].fuel[0] : -1.0);
+				fprintf(lg, "bytes,%d\n", n);
+				fprintf(lg, "max_bytes,%d\n", (int)WORLDSAVE_MAX_BYTES);
+				fprintf(lg, "capture_ms,%.3f\n", (double)(t1 - t0) / k);
+				fprintf(lg, "write_ms,%.3f\n",   (double)(t2 - t1) / k);
+				fprintf(lg, "parse_ms,%.3f\n",   (double)(t3 - t2) / k);
+				fprintf(lg, "parsed,%d\n", parsed ? 1 : 0);
+				if (!parsed)
+					fprintf(lg, "parse_err,line %d %s\n", we.line, we.msg);
+				fprintf(lg, "ser_same,%d\n",
+				        parsed ? (memcmp(A, B, sizeof *A) == 0 ? 1 : 0) : -1);
+				fprintf(lg, "ser_craft_parts,%d\n", parsed ? K->count : -1);
+
+				// -- the SD card ------------------------------------------------------------
+				const u64 t4 = svcGetSystemTick();
+				const bool wrote = worldStoreSave(A, &s_ship);
+				const u64 t5 = svcGetSystemTick();
+				const bool readb = wrote && worldStoreLoad(B, K, &s_parts);
+				const u64 t6 = svcGetSystemTick();
+				fprintf(lg, "sd_save_ms,%.3f\n", (double)(t5 - t4) / k);
+				fprintf(lg, "sd_load_ms,%.3f\n", (double)(t6 - t5) / k);
+				fprintf(lg, "sd_wrote,%d\n", wrote ? 1 : 0);
+				fprintf(lg, "sd_read,%d\n", readb ? 1 : 0);
+				fprintf(lg, "sd_same,%d\n",
+				        readb ? (memcmp(A, B, sizeof *A) == 0 ? 1 : 0) : -1);
+
+				// -- the scene --------------------------------------------------------------
+				// The craft the snapshot was taken with has to be in place before applyWorld,
+				// exactly as worldInit puts it there: worldStoreLoad parsed it into K.
+				if (readb) {
+					s_ship = *K;
+					const u64 t7 = svcGetSystemTick();
+					const bool applied = applyWorld(B);
+					const u64 t8 = svcGetSystemTick();
+					fprintf(lg, "apply_ms,%.3f\n", (double)(t8 - t7) / k);
+					fprintf(lg, "applied,%d\n", applied ? 1 : 0);
+
+					if (applied) {
+						captureWorld(C);
+
+						// The discrete half. No tolerance is allowed here - a tally, a
+						// mission flag or a rails switch that came back different is a bug
+						// and not a rounding error.
+						int disc = (C->primary == A->primary) &&
+						           (C->active == A->active) &&
+						           (C->body_count == A->body_count) &&
+						           (C->body_seq == A->body_seq) &&
+						           (C->warp_level == A->warp_level) &&
+						           (C->sim_time == A->sim_time) &&
+						           (memcmp(&C->mission, &A->mission, sizeof C->mission) == 0) &&
+						           (memcmp(&C->node, &A->node, sizeof C->node) == 0) &&
+						           (C->captures == A->captures) &&
+						           (C->releases == A->releases) &&
+						           (C->touchdowns == A->touchdowns) &&
+						           (C->liftoffs == A->liftoffs) &&
+						           (C->burnups == A->burnups) &&
+						           (C->soi_enters == A->soi_enters) &&
+						           (C->soi_exits == A->soi_exits) &&
+						           (C->despawns == A->despawns) &&
+						           (C->switches == A->switches) &&
+						           (C->breaks_gone == A->breaks_gone);
+
+						double dr = 0.0, dv = 0.0, drot = 0.0, dfuel = 0.0;
+						for (int b = 0; b < A->body_count && b < C->body_count; b++) {
+							const WorldSaveBody *a = &A->body[b];
+							const WorldSaveBody *c = &C->body[b];
+							disc = disc && (a->group == c->group) && (a->age == c->age) &&
+							       (a->rails.on == c->rails.on) &&
+							       (a->landed.landed == c->landed.landed) &&
+							       (a->fuel_count == c->fuel_count);
+
+							const double ex = fabs(a->com.x - c->com.x);
+							const double ey = fabs(a->com.y - c->com.y);
+							const double vx = fabs(a->vel.x - c->vel.x);
+							const double vy = fabs(a->vel.y - c->vel.y);
+							if (ex > dr) dr = ex;
+							if (ey > dr) dr = ey;
+							if (vx > dv) dv = vx;
+							if (vy > dv) dv = vy;
+							const double er = fabs((double)a->rot - (double)c->rot);
+							if (er > drot) drot = er;
+							for (int i = 0; i < a->fuel_count && i < c->fuel_count; i++) {
+								const double ef = fabs((double)a->fuel[i] - (double)c->fuel[i]);
+								if (ef > dfuel) dfuel = ef;
+							}
+						}
+
+						fprintf(lg, "apply_discrete_same,%d\n", disc ? 1 : 0);
+						fprintf(lg, "apply_max_dpos_m,%.6f\n", dr);
+						fprintf(lg, "apply_max_dvel_ms,%.6f\n", dv);
+						fprintf(lg, "apply_max_drot_rad,%.6f\n", drot);
+						fprintf(lg, "apply_max_dfuel_kg,%.6f\n", dfuel);
+						fprintf(lg, "apply_craft_parts,%d\n", s_ship.count);
+						fprintf(lg, "apply_bodies,%d\n", s_bodyCount);
+						fprintf(lg, "apply_altitude_m,%.1f\n",
+						        (s_bodyCount > 0)
+						            ? (double)craftBodyAltitude(&s_body[0]) : -1.0);
+						fprintf(lg, "apply_mu,%.0f\n",
+						        (s_bodyCount > 0) ? craftBodyMu(&s_body[0]) : -1.0);
+					}
+				}
+
+				free(A); free(B); free(C); free(K); free(X);
+			}
+			fclose(lg);
+		}
+	}
+#endif
+
+#ifdef APSIS_MAP_PROBE
+	// One row per frame. `craft_v` is the WHOLE craft layer — parts, plumes and proxies —
+	// because that is the number C2 is claimed to collapse, and reporting only the parts
+	// would let a proxy that costs more than the sprite it replaced hide inside the total.
+	// `s_mapProbeDone` is not a tidiness flag, it is the fix for a bug this probe had on its
+	// first run. The close at the bottom sets s_mapProbeLog back to NULL, so on the very next
+	// frame this block reopened the file — with "w", which TRUNCATES — and reset the frame
+	// counter to 0. The sweep then ran a second time with the zoom already clamped at the far
+	// limit (then the flat MPP_FAR constant, which 8.2d replaced with a per-body one),
+	// and what landed on the SD card was 1181 identical rows at mpp 12000 with the real ramp
+	// erased underneath them. The give-away was a `ramp` column reading 2398 on the row
+	// labelled frame 0: the counter that does not reset, on the row that had.
+	if (!s_mapProbeLog && !s_mapProbeDone) {
+		mkdir("sdmc:/apsis", 0777);
+		s_mapProbeLog = fopen("sdmc:/apsis/mapprobe.csv", "w");
+		if (s_mapProbeLog) {
+			fprintf(s_mapProbeLog,
+			        // 8.1 added the six `bod_*`/`ring_*` columns. `full,quad,dot,none`
+			        // are the CRAFT LOD tallies and always have been; the map layer's own
+			        // per-body verdicts were invisible in this file, which is exactly the
+			        // thing 8.1 needed to be able to see go from one body to eight.
+			        "frame,ramp,mpp,d_px,lod,craft_v,plume_v,map_v,traj_v,"
+			        "full,quad,dot,none,map_dots,map_rings,"
+			        // 9.1 added `bod_dot_culled`. Without it the dot clip could not be shown
+			        // to fire: `bod_dot` is the tier tally and is incremented BEFORE
+			        // mapDiscVisible runs, so comparing it against anything in this file was a
+			        // check that could not go red.
+			        "bod_full,bod_quad,bod_dot,bod_none,ring_drawn,ring_culled,ring_segs,"
+			        "bod_dot_culled\n");
+			s_mapProbeFrame = 0;
+		}
+	}
+	if (s_mapProbeLog && s_mapProbeFrame >= 0 && s_mapProbeFrame <= MAP_PROBE_FRAMES) {
+		const double d_px = mapProjectedPx(
+			2.0 * (double)craftGroupRadius(&s_ship, s_body[s_active].group), s_cam.mpp);
+		fprintf(s_mapProbeLog,
+		        "%d,%d,%.6f,%.4f,%d,%u,%d,%u,%u,%d,%d,%d,%d,%d,%d,"
+		        "%d,%d,%d,%d,%d,%d,%d,%d\n",
+		        s_mapProbeFrame, s_mapProbeRamp, s_cam.mpp, d_px, (int)s_bodyLod[s_active],
+		        partCount, s_plumeVerts, mapCount, trajCount,
+		        s_lodCount[0], s_lodCount[1], s_lodCount[2], s_lodCount[3],
+		        s_mapStats.bodies_dot, s_mapStats.rings_drawn,
+		        s_mapStats.bodies_full, s_mapStats.bodies_quad, s_mapStats.bodies_dot,
+		        s_mapStats.bodies_none, s_mapStats.rings_drawn, s_mapStats.rings_culled,
+		        s_mapStats.ring_segs, s_mapStats.bodies_dot_culled);
+		s_mapProbeFrame++;
+		if (s_mapProbeFrame == MAP_PROBE_FRAMES + 1) {
+			fflush(s_mapProbeLog);
+			fclose(s_mapProbeLog);
+			s_mapProbeLog  = NULL;
+			s_mapProbeDone = true;
+		}
+	}
+#endif
+
+#ifdef APSIS_WARP_PROBE
+	// One row per frame, and NEVER closed: unlike the 6.3 sweep this probe has no end — it
+	// holds at the top rung for as long as the run lasts, so there is no "done" frame to
+	// close on and therefore no chance of the reopen-and-truncate bug that sweep had. The
+	// flush is per row instead, which costs nothing that matters at 60 rows a second and
+	// means a run killed at the emulator still leaves every row it wrote.
+	//
+	// `rails` and `alt` are here so a row can be trusted: if the craft ever came off rails
+	// the level would have been forced to 0 and the whole comparison would be 1x against 1x
+	// without saying so. `simt` is the proof the clock is actually being warped — it must
+	// climb 1666x faster on the top rung than on the bottom one, and that is the only
+	// evidence that "no difference in frame time" means "the warp is free" rather than "the
+	// warp is not happening".
+	if (!s_warpProbeLog) {
+		mkdir("sdmc:/apsis", 0777);
+		s_warpProbeLog = fopen("sdmc:/apsis/warpprobe.csv", "w");
+		if (s_warpProbeLog) {
+			fprintf(s_warpProbeLog,
+			        "frame,level,max,rate,simt,alt,rails,craft_v,traj_v,map_v\n");
+			s_warpProbeFrame = 0;
+		}
+	}
+	if (s_warpProbeLog && !s_warpProbeDone) {
+		wvec2 rp;
+		railsEval(&s_rails[s_active], s_simTime, &rp, NULL, NULL);
+		fprintf(s_warpProbeLog, "%d,%d,%d,%.0f,%.3f,%.0f,%d,%u,%u,%u\n",
+		        s_warpProbeFrame, s_warpLevel, s_warpMax, worldWarpRate(),
+		        s_simTime, wvLen(rp) - PRIMARY_R, s_rails[s_active].on ? 1 : 0,
+		        partCount, trajCount, mapCount);
+		fflush(s_warpProbeLog);
+		s_warpProbeFrame++;
+	}
+#endif
+
+#ifdef APSIS_MISSION_PROBE
+	// One row per frame, flushed per row and never closed — 6.4's shape, for 6.4's reason:
+	// the run has no defined end, so there is no "done" frame to close on.
+	//
+	// `alt` and `rails` are the INPUT to the decision and `cap` is the event, so a score that
+	// moved without a capture — or a capture that scored nothing, which is what the two red
+	// checks look like — is visible as such rather than having to be inferred from a
+	// screenshot. `flags` is the same four characters the HUD prints, so the log and the
+	// picture can be checked against each other rather than each being believed on its own.
+	if (!s_missionProbeLog) {
+		mkdir("sdmc:/apsis", 0777);
+		s_missionProbeLog = fopen("sdmc:/apsis/missionprobe.csv", "w");
+		if (s_missionProbeLog) {
+			fprintf(s_missionProbeLog,
+			        "frame,simt,alt,rails,cap,primary,flags,score,ent,exi\n");
+			s_missionProbeFrame = 0;
+		}
+	}
+	if (s_missionProbeLog) {
+		char mf[MISSION_FLAG_COUNT + 1];
+		missionFlagString(&s_mission, s_primary, mf);
+		const CraftBody *mb = activeBody();
+		const bool onRails  = (s_active >= 0 && s_active < s_bodyCount && s_rails[s_active].on);
+		fprintf(s_missionProbeLog, "%d,%.3f,%.0f,%d,%d,%s,%s,%d,%d,%d\n",
+		        s_missionProbeFrame, s_simTime,
+		        (mb && !onRails) ? (double)craftBodyAltitude(mb) : 0.0,
+		        onRails ? 1 : 0, s_captures, worldPrimaryName(), mf,
+		        missionScore(&s_mission), s_soiEnters, s_soiExits);
+		fflush(s_missionProbeLog);
+		s_missionProbeFrame++;
+	}
+#endif
+
+#ifdef APSIS_HEAT_PROBE
+	// One row per frame, flushed per row and never closed — 6.4's shape, for 6.4's reason:
+	// the run has no defined end (it finishes when the craft hits the ground or comes apart,
+	// and the harness is killed some seconds later), so there is no "done" frame to close on.
+	//
+	// The columns are the whole 8.4 claim, in order of what they prove:
+	//   alt, spd, rho, drag  — the INPUT. heating.h's gain is `into_craft * drag * speed /
+	//                          (mass * skin_c)`, so a temperature that rises without these
+	//                          rising with it would be the model heating from nothing.
+	//   tempK, peakK         — the OUTPUT, per frame. This is the curve.
+	//   glow                 — heatingGlow's 0..1 ramp, i.e. what the drawing is scaled by.
+	//   hv                   — heat vertices this frame: 6 when the glow was drawn, 0 when it
+	//                          was culled. The cull made visible, exactly as `s_plumeVerts` is.
+	//   burn, brk            — burn-ups and cumulative joint breaks, so a run that ended in a
+	//                          break-up says which of the two killed the craft.
+	//   nb                   — bodies alive, because a burn-up is supposed to SPLIT the craft
+	//                          and this is the number that has to climb when it does.
+	if (!s_heatProbeLog) {
+		mkdir("sdmc:/apsis", 0777);
+		s_heatProbeLog = fopen("sdmc:/apsis/heatprobe.csv", "w");
+		if (s_heatProbeLog) {
+			fprintf(s_heatProbeLog,
+			        "frame,simt,alt,spd,rho,drag,tempK,peakK,glow,hv,burn,brk,nb\n");
+			s_heatProbeFrame = 0;
+		}
+	}
+	if (s_heatProbeLog) {
+		const CraftBody *hb = activeBody();
+		wvec2 hr, hv2;
+		if (hb)
+			craftBodyComState(hb, &hr, &hv2);
+		else
+			hr = hv2 = wv(0.0, 0.0);
+		const float hg = (s_active >= 0 && s_active < s_bodyCount)
+		                 ? heatingGlow(&s_heatPolicy, &s_heat[s_active]) : 0.0f;
+		fprintf(s_heatProbeLog, "%d,%.3f,%.0f,%.1f,%.6f,%.0f,%.1f,%.1f,%.4f,%d,%d,%d,%d\n",
+		        s_heatProbeFrame, s_simTime,
+		        hb ? (wvLen(hr) - PRIMARY_R) : 0.0, hb ? wvLen(hv2) : 0.0,
+		        hb ? (double)craftBodyRho(hb) : 0.0, hb ? (double)craftBodyDrag(hb) : 0.0,
+		        (double)worldCraftHeatK(), (double)worldCraftHeatPeak(), (double)hg,
+		        s_heatVerts, s_burnups, worldBreakTotal(), s_bodyCount);
+		fflush(s_heatProbeLog);
+		s_heatProbeFrame++;
+	}
+#endif
+
+#ifdef APSIS_SOI_PROBE
+	// One row per frame, flushed per row and never closed — the 6.4 probe's shape, and for
+	// the same reason: this run has no defined end, so there is no "done" frame to close on
+	// and therefore no way to reproduce the reopen-and-truncate bug the 6.3 sweep had.
+	//
+	// `prim`, `ent` and `ext` are the transition itself: `prim` steps from 3 (Earth) to 4
+	// (the Moon) on exactly one row, `ent` steps 0 -> 1 on the same row, and every row after
+	// it repeats the new values. `dpos`/`dvel` hold the last measured discontinuity and stay
+	// at it, so the value survives however the run is killed. `alt` is measured against
+	// whatever the primary now is, which is what makes it fall discontinuously on the
+	// transition row — 17 Mm above Earth is 3 Mm above the Moon, and that jump is the
+	// readout being correct rather than the craft moving.
+	if (!s_soiProbeLog) {
+		mkdir("sdmc:/apsis", 0777);
+		s_soiProbeLog = fopen("sdmc:/apsis/soiprobe.csv", "w");
+		if (s_soiProbeLog) {
+			fprintf(s_soiProbeLog,
+			        "frame,simt,level,rails,prim,ent,ext,alt,dpos,dvel,last,t_last,ref\n");
+			s_soiProbeFrame = 0;
+		}
+	}
+	if (s_soiProbeLog) {
+		wvec2 rp;
+		if (s_rails[s_active].on)
+			railsEval(&s_rails[s_active], s_simTime, &rp, NULL, NULL);
+		else
+			craftBodyComState(&s_body[s_active], &rp, NULL);
+
+		fprintf(s_soiProbeLog, "%d,%.3f,%d,%d,%d,%d,%d,%.1f,%.6f,%.6f,%d,%.3f,%d\n",
+		        s_soiProbeFrame, s_simTime, s_warpLevel, s_rails[s_active].on ? 1 : 0,
+		        s_primary, s_soiEnters, s_soiExits, wvLen(rp) - PRIMARY_R,
+		        s_soiProbeDPos, s_soiProbeDVel, s_soiProbeLast, s_soiProbeT,
+		        s_soiProbeRefused);
+		fflush(s_soiProbeLog);
+		s_soiProbeFrame++;
+	}
+#endif
+
+#ifdef APSIS_NODE_PROBE
+	// The row carries the answer AND the check side by side. `ap`/`pe` are what sim/node
+	// predicted through orbitApoapsis; `exp_ap`/`exp_pe` are the closed form, computed here
+	// from the injection constants alone — vis-viva for the energy, r*v for the angular
+	// momentum, and e from the two of them. It shares no code with sim/node.c, which is the
+	// only reason it is worth logging: two routes to the same number, and a disagreement
+	// means one of them is wrong rather than both being the same mistake twice.
+	//
+	// The closed form is only valid because the injection is CIRCULAR and the burn is purely
+	// prograde, which makes the burn point the new periapsis. `cur_ap`/`cur_pe` are logged so
+	// that assumption is visible in the data instead of being taken on trust: if they ever
+	// differ from each other, the expected columns on that row mean nothing.
+	//
+	// `!s_nodeProbeDone` in the OPEN guard, not just the write guard. Without it the frame
+	// after the ladder finishes finds a NULL handle, reopens the file with "w", truncates
+	// everything the run just measured and then writes nothing — which is exactly the bug
+	// the 6.3 sweep had, and it reproduced here first time: a completed 960-frame run left a
+	// zero-byte CSV. The failure is silent and looks identical to "the probe never ran".
+	if (!s_nodeProbeLog && !s_nodeProbeDone) {
+		mkdir("sdmc:/apsis", 0777);
+		s_nodeProbeLog = fopen("sdmc:/apsis/nodeprobe.csv", "w");
+		if (s_nodeProbeLog) {
+			fprintf(s_nodeProbeLog,
+			        "frame,rung,dv,eta,ok,ap,pe,exp_ap,exp_pe,cur_ap,cur_pe,"
+			        "pts,emit,cull,traj_v\n");
+			s_nodeProbeFrame = 0;
+		}
+	}
+	if (s_nodeProbeLog && !s_nodeProbeDone) {
+		int rung = s_nodeProbeFrame / NODE_PROBE_HOLD;
+		if (rung >= NODE_PROBE_RUNGS) rung = NODE_PROBE_RUNGS - 1;
+
+		const double r0  = PRIMARY_R + WARP_PROBE_ALT;
+		const double v1  = WARP_PROBE_VFRAC * sqrt(WORLD_MU / r0) + s_nodeProbeDv[rung];
+		const double eng = 0.5 * v1 * v1 - WORLD_MU / r0;
+		const double h1  = r0 * v1;
+		const double a1  = -WORLD_MU / (2.0 * eng);
+		double e2 = 1.0 + 2.0 * eng * h1 * h1 / (WORLD_MU * WORLD_MU);
+		const double e1 = (e2 > 0.0) ? sqrt(e2) : 0.0;
+
+		fprintf(s_nodeProbeLog,
+		        "%d,%d,%.0f,%.1f,%d,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%d,%d,%d,%u\n",
+		        s_nodeProbeFrame, rung, s_nodeProbeDv[rung], worldNodeEta(),
+		        (s_node.active && s_nodeOk) ? 1 : (s_node.active ? 0 : -1),
+		        worldNodeApoapsis(), worldNodePeriapsis(),
+		        (eng < 0.0) ? a1 * (1.0 + e1) : 0.0,
+		        (eng < 0.0) ? a1 * (1.0 - e1) : 0.0,
+		        s_curOrbitOk ? orbitApoapsis(&s_curOrbit)  : 0.0,
+		        s_curOrbitOk ? orbitPeriapsis(&s_curOrbit) : 0.0,
+		        s_nodePts, s_nodeEmit, s_nodeCull, trajCount);
+		fflush(s_nodeProbeLog);
+		s_nodeProbeFrame++;
+		if (s_nodeProbeFrame >= NODE_PROBE_HOLD * NODE_PROBE_RUNGS) {
+			fclose(s_nodeProbeLog);
+			s_nodeProbeLog  = NULL;
+			s_nodeProbeDone = true;
+		}
+	}
+#endif
+}
+
+void worldExit(void)
+{
+	// 10.7. The first-flight marker, written ON THE WAY OUT and not on the frame the last
+	// tutorial step clears.
+	//
+	// MEASURED, and this is why it moved: with the fopen/fputs/fclose inline in worldUpdate,
+	// the completion frame cost 58.961 ms of work against a 13.0 ms budget (frames.csv frame
+	// 1870 of the 10.3/10.7 run — the two frames either side of it were 1.560 ms). One SD
+	// write is nearly four dropped frames, and it landed exactly as the player was watching
+	// their first rocket climb. Out here the same write happens while the scene is already
+	// being torn down and nothing is being drawn, so it costs the player nothing.
+	//
+	// THE TRADE: a console powered off mid-flight never reaches worldExit, so that player
+	// gets the tutorial again next time. That is the right way round — repeating a five-step
+	// prompt is a smaller harm than a visible stall, and 8.6's world save already takes the
+	// same "on clean exit" position.
+	if (tutorialDone(&s_tut) && !s_tutMarked) {
+		mkdir("sdmc:/apsis", 0777);
+		FILE *f = fopen(FLOWN_PATH, "w");
+		if (f) {
+			fputs("1\n", f);
+			fclose(f);
+		}
+		// Set even if the write failed: a card that is full or absent should cost the player
+		// a repeated tutorial next boot, never a retry loop or a crash on this one.
+		s_tutMarked = true;
+	}
+
+#ifdef APSIS_C14_PROBE
+	// 9.1. The C14 price tag, written once, on the way out — the totals are meaningless
+	// until the run is over and writing them per frame would be the probe measuring itself.
+	{
+		mkdir("sdmc:/apsis", 0777);
+		FILE *lg = fopen("sdmc:/apsis/c14.csv", "w");
+		if (lg) {
+			const double k  = CPU_TICKS_PER_MSEC;
+			const double fr = (s_c14StepFrames > 0) ? (double)s_c14StepFrames : 1.0;
+
+			fprintf(lg, "what,value\n");
+			fprintf(lg, "step_frames,%llu\n", (unsigned long long)s_c14StepFrames);
+			fprintf(lg, "max_bodies,%d\n", s_c14MaxBodies);
+			fprintf(lg, "other_steps,%llu\n", (unsigned long long)s_c14OtherSteps);
+			fprintf(lg, "other_steps_per_frame,%.4f\n", (double)s_c14OtherSteps / fr);
+			fprintf(lg, "active_ms_total,%.4f\n", (double)s_c14ActiveTicks / k);
+			fprintf(lg, "other_ms_total,%.4f\n", (double)s_c14OtherTicks / k);
+			// The two numbers the ledger entry will actually quote: what an inactive body
+			// costs the mean frame, and what it cost the worst one.
+			fprintf(lg, "active_ms_per_frame,%.6f\n", (double)s_c14ActiveTicks / k / fr);
+			fprintf(lg, "other_ms_per_frame,%.6f\n", (double)s_c14OtherTicks / k / fr);
+			fprintf(lg, "other_ms_worst_frame,%.6f\n", (double)s_c14WorstOther / k);
+			fclose(lg);
+		}
+	}
+#endif
+
+#if WORLD_PERSIST
+	// 8.6. The world goes to the SD card HERE, and this is the only place it does.
+	//
+	// After the last frame has been presented, for the reason worldInit's load is before the
+	// first one: 7.4c measured a save at about 50 ms (mkdir 24.4 + fopen 33.4 + fwrite 0.1 +
+	// fclose 16.7, scene/craftstore.h). Three frames' worth. There is no frame here for it to
+	// hitch, and there is no button in the flight scene left to bind it to - A, B, X, Y, L, R,
+	// L+R, SELECT, the D-pad and the touch screen are all taken.
+	//
+	// THE COST OF THAT CHOICE, stated rather than hidden: a console powered off, or a crash,
+	// without pressing START never reaches this line and loses the session.
+	//
+	// Before the teardown below, which is the point: captureWorld reads the live bodies.
+	captureWorld(&s_save);
+	worldStoreSave(&s_save, &s_ship);
+#endif
+
+	for (int b = 0; b < s_bodyCount; b++)
+		craftBodyExit(&s_body[b]);
+	s_bodyCount = 0;
+	s_active    = 0;
+
+	free(s_strip);
+	s_strip = NULL;
+	free(s_cache);
+	s_cache = NULL;
+
+	if (s_vbo) {
+		linearFree(s_vbo);
+		s_vbo = NULL;
+	}
+	textExit();
+	atlasExit();
+	shaderProgramFree(&s_program);
+	if (s_dvlb) {
+		DVLB_Free(s_dvlb);
+		s_dvlb = NULL;
+	}
+}
+
+double   worldAltitudeM(void)      { return cameraRadius(&s_cam) - PRIMARY_R; }
+double   worldMetresPerPixel(void) { return s_cam.mpp; }
+int      worldTerrainVertices(void){ return s_info.vertices; }
+int      worldTerrainLevel(void)   { return s_info.level; }
+unsigned worldChunksGeneratedThisFrame(void) { return s_cache ? s_cache->gen_frame : 0u; }
+
+// -- the craft, for the 4.3 debug overlay -------------------------------------------
+// Reported rather than asserted: these are the numbers that say whether the body Box2D
+// built is the rocket sim/craft.h described, and whether the C17 window is holding it up.
+// A disagreement between the two masses means one of them is describing a different rocket.
+// 5.2. Every one of these now reports the ACTIVE body, not "the craft" — there is no
+// longer one of those. `s_ship` is still the whole design, so the two analytic figures
+// below deliberately keep covering all parts including jettisoned ones; the Box2D-side
+// figures next to them cover only the stage being flown. A mass readout that fell by four
+// tonnes at separation while the analytic one did not is the pair working, not a bug.
+int worldCraftParts(void) { return s_ship.count; }
+
+float worldCraftAnalyticMass(void) { return craftWetMass(&s_ship); }
+
+float worldCraftBodyMass(void)
+{
+	const CraftBody *b = activeBody();
+	if (!b) return 0.0f;
+	float m = 0.0f;
+	craftBodyMass(b, &m, NULL, NULL, NULL);
+	return m;
+}
+
+float worldCraftAnalyticCoMY(void) { return craftCentreOfMass(&s_ship).y; }
+
+float worldCraftBodyCoMY(void)
+{
+	const CraftBody *b = activeBody();
+	if (!b) return 0.0f;
+	float y = 0.0f;
+	craftBodyMass(b, NULL, NULL, &y, NULL);
+	return y;
+}
+
+float worldCraftInertia(void)
+{
+	const CraftBody *b = activeBody();
+	if (!b) return 0.0f;
+	float i = 0.0f;
+	craftBodyMass(b, NULL, NULL, NULL, &i);
+	return i;
+}
+
+float worldCraftClearance(void)
+{
+	const CraftBody *b = activeBody();
+	return b ? craftBodyGroundClearance(b) : 0.0f;
+}
+
+bool worldCraftAwake(void)
+{
+	const CraftBody *b = activeBody();
+	return b ? craftBodyAwake(b) : false;
+}
+
+// Points the solver ACTUALLY has, not points the window last computed: 4.4 removes the
+// chain from the world above CRAFTBODY_GROUND_SUSPEND_Y, and a readout that kept showing 48
+// while there was no ground body would be the one place that hid it.
+int worldCraftGroundPoints(void)
+{
+	const CraftBody *b = activeBody();
+	return (b && b->ground) ? b->win.count : 0;
+}
+
+int worldCraftGroundRebuilds(void)
+{
+	const CraftBody *b = activeBody();
+	return b ? b->rebuilds : 0;
+}
+
+// 7.4b. See scene/world.h — the pair that says the save loaded and that its staging links
+// came with it.
+bool worldShipFromSave(void) { return s_shipFromSave; }
+int  worldStagePresses(void) { return s_stagePresses; }
+
+// 5.2. How many bodies exist, and which welded group the active one is. Together they are
+// the staging readout: `bodies 2  grp 1` after one separation says a stage really did leave
+// and that the camera stayed with the part that is still burning.
+int worldBodyCount(void) { return s_bodyCount; }
+
+// 6.6. Which slot is flown, and how many times that has changed. The index is 0-based here
+// and shown 1-based on the HUD, because the readout is `2/3` — a position in a list the
+// player is stepping through, not an array subscript.
+int worldActiveIndex(void) { return s_active; }
+int worldSwitches(void)    { return s_switches; }
+
+// 5.3. Every join this craft has shed, over every body it has been cut into. Summed rather
+// than read off the active body because a booster that shakes itself apart after separation
+// is exactly the case a per-body counter on the flown stage would hide.
+//
+// 5.4 added `s_breaksGone`, and it is not bookkeeping for its own sake: a sum over LIVE bodies
+// alone goes DOWN when one of them is despawned, so the moment C16 deleted a piece of wreckage
+// the readout would un-count the break that created it. A counter that can fall is worse than
+// no counter, because the number it shows is right up until the frame it is not.
+int worldBreakTotal(void)
+{
+	int n = s_breaksGone;
+	for (int b = 0; b < s_bodyCount; b++)
+		n += craftBodyBreakTotal(&s_body[b]);
+	return n;
+}
+
+// 5.4. How many bodies C16 has deleted since the scene loaded — evictions and expiries
+// together. On the readout beside `bodies` because the two only make sense as a pair: `bodies`
+// stops climbing once the budget is reached, and without this there is nothing to say whether
+// that is the cap doing its job or staging having quietly stopped working.
+int worldDespawns(void) { return s_despawns; }
+
+int worldCraftGroup(void)
+{
+	const CraftBody *b = activeBody();
+	return b ? b->group : -1;
+}
+
+// 4.4. Everything the flight readout needs. All of it is what HAPPENED on the last step —
+// thrust is zero on dry tanks at full throttle, because that is what the rocket did.
+float worldCraftThrottle(void)  { const CraftBody *b = activeBody(); return b ? craftBodyThrottle(b)      : 0.0f; }
+float worldCraftFuel(void)      { const CraftBody *b = activeBody(); return b ? craftBodyFuelFraction(b)  : 0.0f; }
+float worldCraftThrust(void)    { const CraftBody *b = activeBody(); return b ? craftBodyThrust(b)        : 0.0f; }
+float worldCraftDensity(void)   { const CraftBody *b = activeBody(); return b ? craftBodyDensity(b)       : 0.0f; }
+float worldCraftMassNow(void)   { const CraftBody *b = activeBody(); return b ? craftBodyMassNow(b)       : 0.0f; }
+// 6.1. Altitude and vertical speed come from whichever of the two simulations is running.
+//
+// Reading Box2D unconditionally would freeze both readouts the moment the craft went on
+// rails — the body is not being stepped, so its transform and its velocity are exactly the
+// ones it had when it left, and the HUD would show a rocket hanging motionless at 50 km
+// while the conic carried it round the planet. It also happens to be the instrument 6.1's
+// verify needs: these two numbers running continuously across the boundary IS "no visible
+// position or velocity discontinuity".
+float worldCraftAltitude(void)
+{
+	const CraftBody *b = activeBody();
+	if (!b)
+		return 0.0f;
+	if (!s_rails[s_active].on)
+		return craftBodyAltitude(b);
+
+	wvec2 r;
+	railsEval(&s_rails[s_active], s_simTime, &r, NULL, NULL);
+	return (float)(wvLen(r) - PRIMARY_R);
+}
+
+float worldCraftVSpeed(void)
+{
+	const CraftBody *b = activeBody();
+	if (!b)
+		return 0.0f;
+	if (!s_rails[s_active].on)
+		return craftBodyVerticalSpeed(b);
+
+	// The RADIAL component — the rate the radius is changing. Box2D's answer is the physics
+	// frame's +y velocity, which is the same thing to within the 0.18 degrees the re-anchor
+	// threshold allows (see craftBodyVerticalSpeed), so the two agree across the seam.
+	wvec2 r, v;
+	railsEval(&s_rails[s_active], s_simTime, &r, &v, NULL);
+	return (float)wvDot(wvNorm(r), v);
+}
+
+// 6.1. Is the flown craft on rails, and how many times has anything crossed the boundary?
+//
+// The counters are on the HUD because a scene where the transition fires once is right and
+// one where it fires every few frames is the chatter the hysteresis exists to prevent —
+// and those two are indistinguishable from the rocket, which coasts identically either way.
+bool worldCraftOnRails(void) { return s_bodyCount > 0 && s_rails[s_active].on; }
+int  worldRailsCaptures(void) { return s_captures; }
+int  worldRailsReleases(void) { return s_releases; }
+
+// 6.1. Seconds of simulated flight. 6.4 multiplies the rate this advances at; it is still
+// the integral of the frames that have been simulated, just not of the seconds they took.
+double worldSimTime(void) { return s_simTime; }
+
+// 6.4. The level, the ceiling and the multiplier. All three on the HUD, because level alone
+// cannot tell a player who pressed SELECT and saw nothing happen whether the button is dead
+// or the ceiling is where they already are.
+int    worldWarpLevel(void) { return s_warpLevel; }
+int    worldWarpMax(void)   { return s_warpMax; }
+double worldWarpRate(void)  { return warpRate(s_warpLevel); }
+
+int worldTrajPoints(void)   { return s_trajPts; }
+int worldTrajEmitted(void)  { return s_trajEmit; }
+int worldTrajCulled(void)   { return s_trajCull; }
+
+// 6.5. The manoeuvre node, for the readout. `worldNodeOk` is deliberately separate from
+// `worldNodeActive`: a node can exist and still have no drawable conic (a burn big enough to
+// cancel the orbit), and a readout that could not tell those two apart would report "no node"
+// for a node the player had just placed.
+bool   worldNodeActive(void) { return s_node.active; }
+bool   worldNodeOk(void)     { return s_nodeOk; }
+double worldNodeDeltaV(void) { return nodeDeltaV(&s_node); }
+double worldNodeDvPro(void)  { return s_node.dv_pro; }
+double worldNodeDvNorm(void) { return s_node.dv_norm; }
+double worldNodeEta(void)    { return nodeTimeUntil(&s_node, s_simTime); }
+int    worldNodePoints(void) { return s_nodePts; }
+int    worldNodeEmitted(void){ return s_nodeEmit; }
+int    worldNodeCulled(void) { return s_nodeCull; }
+
+// The planned orbit's shape, for the readout and for the probe. Zero when there is no
+// planned orbit, which is distinguishable from a real value by worldNodeOk.
+double worldNodeApoapsis(void)  { return s_nodeOk ? orbitApoapsis(&s_nodeOrbit)  : 0.0; }
+// 8.5. The two things the HUD has room for. The MissionLog itself is deliberately NOT
+// exposed: main.c would then need sim/mission.h, and the only caller that will legitimately
+// want the whole struct is 8.6's save, which lives on this side of the wall anyway.
+int worldMissionScore(void) { return missionScore(&s_mission); }
+int worldMissionMax(void)   { return BODIES_COUNT * MISSION_FLAG_COUNT; }
+
+void worldMissionFlags(char *out, int cap)
+{
+	if (!out || cap <= 0)
+		return;
+	char s[MISSION_FLAG_COUNT + 1];
+	missionFlagString(&s_mission, s_primary, s);
+	int i = 0;
+	for (; i < MISSION_FLAG_COUNT && i < cap - 1; i++)
+		out[i] = s[i];
+	out[i] = '\0';
+}
+
+double worldNodePeriapsis(void) { return s_nodeOk ? orbitPeriapsis(&s_nodeOrbit) : 0.0; }
+
+int worldCraftLodCount(int tier)
+{
+	return (tier >= 0 && tier < 4) ? s_lodCount[tier] : 0;
+}
+
+int worldMapBodyDots(void)   { return s_mapStats.bodies_dot; }
+int worldMapRingsDrawn(void) { return s_mapStats.rings_drawn; }
+
+// 8.2. The name comes off the System rather than the BodyDef table, because the System is
+// what `s_primary` actually indexes — the two agree by construction (bodiesBuild copies the
+// name across) and reading the one that is indexed cannot go stale.
+const char *worldPrimaryName(void)
+{
+	return (s_primary >= 0 && s_primary < s_system.count)
+	       ? s_system.bodies[s_primary].name : "?";
+}
+
+int worldSoiEnters(void) { return s_soiEnters; }
+int worldSoiExits(void)  { return s_soiExits; }
+
+// 8.3. The flown craft only — the counters below are world-wide, this one is not. A HUD that
+// said "landed" because a piece of debris three kilometres away had settled would be worse
+// than no readout at all.
+bool worldCraftLanded(void)
+{
+	return s_active >= 0 && s_active < s_bodyCount && s_landed[s_active].landed;
+}
+
+int worldTouchdowns(void) { return s_touchdowns; }
+int worldLiftoffs(void)   { return s_liftoffs; }
+
+#ifdef APSIS_RAILS_PROBE
+// 6.1 PROBE. The last transition, measured at the seam. See the note by s_probePolicy.
+float worldRailsProbeDPos(void)  { return s_probeDPos; }
+float worldRailsProbeDVel(void)  { return s_probeDVel; }
+float worldRailsProbeAlt(void)   { return s_probeAlt; }
+int   worldRailsProbeDir(void)   { return s_probeDir; }
+int   worldRailsProbeRefused(void) { return s_probeRefused; }
+#endif
+int   worldCraftReanchors(void) { const CraftBody *b = activeBody(); return b ? craftBodyReanchors(b)     : 0; }
+
+// 4.5.
+float worldCraftDrag(void)      { const CraftBody *b = activeBody(); return b ? craftBodyDrag(b) : 0.0f; }
+float worldCraftGee(void)       { const CraftBody *b = activeBody(); return b ? craftBodyGee(b)  : 0.0f; }
+float worldCraftRho(void)       { const CraftBody *b = activeBody(); return b ? craftBodyRho(b)  : 0.0f; }
+
+// 5.5. Attitude, and deliberately BOTH halves of it — what was asked for and what the craft
+// could actually do about it. `steer` is the command, `gimbal` the deflection the engines
+// were really given (zero on a fixed engine however hard the pad is held), and `rcs open of
+// blocks` the nozzles that fired against the blocks the group owns. A rocket that will not
+// turn reads its reason straight off the line: no gimbal and no open nozzles is a craft with
+// nothing to steer with, and `0 of 1` with RCS on is a demand its layout cannot help with.
+//
+// Degrees, not radians, on the screen only — data/parts.txt quotes the range in degrees and
+// nobody reads 0.0873 as five. The conversion happens here and nowhere else.
+float worldCraftSteer(void)     { const CraftBody *b = activeBody(); return b ? craftBodySteer(b)     : 0.0f; }
+int   worldCraftRcsOpen(void)   { const CraftBody *b = activeBody(); return b ? craftBodyRcsOpen(b)   : 0; }
+int   worldCraftRcsBlocks(void) { const CraftBody *b = activeBody(); return b ? craftBodyRcsBlocks(b) : 0; }
+bool  worldCraftRcsOn(void)     { const CraftBody *b = activeBody(); return b ? craftBodyRcsOn(b)     : false; }
+
+float worldCraftGimbalDeg(void)
+{
+	const CraftBody *b = activeBody();
+	return b ? craftBodyGimbal(b) * 180.0f / 3.14159265358979323846f : 0.0f;
+}
+
+// Degrees per second, positive counter-clockwise. The number the player is trying to null.
+float worldCraftSpinDeg(void)
+{
+	const CraftBody *b = activeBody();
+	return b ? craftBodyAngularRate(b) * 180.0f / 3.14159265358979323846f : 0.0f;
+}
+
+// 4.6. Six per engine that survived BOTH culls, against the number of engines the craft
+// actually has. The pair is the instrument: `0 of 1` at idle and `6 of 1` at throttle is
+// C12's threshold cull working, and `0 of 1` with the throttle up is the off-screen one.
+int worldPlumeVerts(void)   { return s_plumeVerts; }
+int worldPlumeSources(void) { return s_plumeCount; }
+
+// 8.4. The heat, in kelvin ABOVE AMBIENT (sim/heating.h) — so a craft on the pad reads 0 and
+// there is no ambient table to explain on the HUD. `worldCraftHeatPeak` never decays, which is
+// what makes it the number worth reporting after an entry: the live temperature has already
+// started falling by the time the player looks.
+float worldCraftHeatK(void)
+{
+	return (s_active >= 0 && s_active < s_bodyCount) ? s_heat[s_active].temp : 0.0f;
+}
+
+float worldCraftHeatPeak(void)
+{
+	return (s_active >= 0 && s_active < s_bodyCount) ? s_heat[s_active].peak : 0.0f;
+}
+
+bool worldCraftGlowing(void)
+{
+	return (s_active >= 0 && s_active < s_bodyCount) && s_heat[s_active].glowing;
+}
+
+int worldBurnups(void)   { return s_burnups; }
+int worldHeatVerts(void) { return s_heatVerts; }
+
+// Thrust-to-weight against the gravity the solver is ACTUALLY working against at the
+// craft's current radius, not against a fixed surface figure. They agree on the pad and
+// diverge with altitude, which is the correct behaviour and the reason this reads `gee`
+// rather than CRAFTBODY_G. Falls back to the surface value before the first substep has
+// run, when `gee` is still zero and dividing by it would give an infinity.
+float worldCraftTWR(void)
+{
+	const float m = worldCraftMassNow();
+	const float g = worldCraftGee() > 0.0f ? worldCraftGee() : CRAFTBODY_G;
+	return (m > 0.0f) ? worldCraftThrust() / (m * g) : 0.0f;
+}
+
+// Read from the camera's own position rather than from s_light, so it is meaningful on
+// the very first frame — before worldDraw has ever run and filled the strip.
+float worldSunLight(void)
+{
+	return dayNightLightAtPoint(&s_day, s_cam.pos.x, s_cam.pos.y);
+}

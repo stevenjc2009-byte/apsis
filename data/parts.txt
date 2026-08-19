@@ -1,0 +1,123 @@
+# APSIS — part definitions. Parsed by source/sim/part.c; format documented in
+# source/sim/part.h.
+#
+# UNITS ARE SI: kilograms, newtons, metres, seconds. No tonnes, no kilonewtons.
+# Specific impulse is the one exception and is in seconds, as every engine is quoted.
+#
+# Hull vertices are part-local metres from the part's centre, COUNTER-CLOCKWISE and
+# convex — the parser rejects anything else, because Box2D would silently accept it and
+# then simulate a different shape.
+#
+# Node positions are part-local metres too. `engine` names a node defined ABOVE it.
+#
+# SIZES MUST BE WHOLE TEXELS. BRANDING.md fixes the art scale at 1 part-metre = 8 texels,
+# and tools/gen_atlas.py rasterises each sprite at exactly `size * 8` — so a size of 1.6 m
+# would want 12.8 texels and the script stops rather than round it. Keep sizes on 0.125 m.
+#
+# Phase 4 was "one part that flies", so it defined exactly two: something to hold the
+# fuel and something to burn it. Phase 5.2 adds the third — something to let go.
+#
+# 5.3 adds `strength` — the axial force in newtons the join ABOVE a part carries before it
+# lets go. Zero, and the default, is indestructible. The figures below are all 4000000 N,
+# chosen at the boundary between "landed" and "crashed" and measured in the one instrument
+# the physics actually has: the velocity change across one 1/60 s substep.
+#
+#   * The heaviest load normal flight puts on a join in the shipping two-stage craft is
+#     about 112 kN (8400 kg of upper assembly at 27.6 m/s^2 of net specific force, less the
+#     120 kN of thrust that assembly makes for itself). 4 MN is 36x that, so no ascent ever
+#     breaks the rocket.
+#   * The bottom join carries 8400 kg, so it fails at a specific force of 4000000 / 8400 =
+#     476 m/s^2 — arresting about 7.8 m/s in one substep. A touchdown under about 7 m/s
+#     survives; a crash at 30 m/s is 1800 m/s^2, nearly four times over, and sheds the stack.
+#
+# THE FIRST NUMBER HERE WAS 1500000 AND IT WAS WRONG, which is worth keeping written down
+# because the arithmetic that produced it looked fine. 1.5 MN put the failure threshold at
+# 179 m/s^2, and the craft's own SPAWN — dropped 0.5 m above the pad by craftBodyInit so
+# that settling is observable — arrives at sqrt(2 * 9.81 * 0.5) = 3.13 m/s, which Box2D
+# arrests in one step at about 198 m/s^2. The rocket therefore broke its own bottom join
+# before the player had touched anything: measured in Azahar on 2026-08-18, HUD reading
+# `bodies 2  grp 0  brk 1` with `m 8700/8400` on a craft still sitting on the pad.
+# 4 MN puts the spawn impact at 0.42 of the limit instead of 1.11 of it.
+
+part tank_small
+	label   Small Tank
+	sprite  tank_small
+	size    2.0 4.0
+	mass    400
+	fuel    3600
+	drag    0.30
+	strength 4000000
+	hull    -1.0 -2.0   1.0 -2.0   1.0 2.0   -1.0 2.0
+	node    top     0.0  2.0
+	node    bottom  0.0 -2.0
+end
+
+# Thrust is quoted in vacuum and scaled down by ambient pressure at the point of use
+# (4.4), the same way the two ISP figures are — so `thrust` here is the vacuum figure,
+# never the sea-level one. Getting that backwards makes a rocket that gets weaker as it
+# climbs, which looks like a drag bug and is not one.
+part engine_small
+	label   Kestrel
+	sprite  engine_small
+	size    2.0 1.5
+	mass    300
+	thrust  120000
+	isp     250 285
+	drag    0.40
+	strength 4000000
+	gimbal  5
+	hull    -1.0 -0.75   1.0 -0.75   0.7 0.75   -0.7 0.75
+	node    top     0.0  0.75
+	node    bottom  0.0 -0.75
+	engine  bottom
+end
+
+# 5.2. `separate` is both the impulse and the fact that this is a decoupler — there is no
+# `kind` field, and source/sim/part.h says why. It is in NEWTON-SECONDS, applied equal and
+# opposite to the two stages at the instant the join is cut, so the number to reason about
+# is impulse over mass: 4000 N s under a 4300 kg upper stage is 0.93 m/s of separation.
+# Enough to open a visible gap in about a second, and far too little to look like an
+# explosion — SFS's own separation is a nudge, not a kick.
+#
+# 0.5 m tall so a stack still reads as two stages with a seam, at 8 texels per metre that
+# is 4 texels, and 2.0 x 0.5 lands on whole texels as tools/gen_atlas.py demands.
+part decoupler_small
+	label   Separator
+	sprite  decoupler_small
+	size    2.0 0.5
+	mass    100
+	drag    0.30
+	separate 4000
+	strength 4000000
+	hull    -1.0 -0.25   1.0 -0.25   1.0 0.25   -1.0 0.25
+	node    top     0.0  0.25
+	node    bottom  0.0 -0.25
+end
+
+# 5.5. Attitude control with the engines off. `rcs` is the force PER NOZZLE and is also the
+# fact that this part is an RCS block — no `kind` field, same rule as `thrust` and
+# `separate`. The four nozzles are a convention, not data: they sit at the part's centre
+# and fire along its local +X, -X, +Y and -Y. source/sim/part.h says why.
+#
+# 500 N a nozzle sounds enormous next to a real cold-gas thruster, and it is. The rocket it
+# has to turn is 8700 kg with a moment of inertia in the tens of thousands of kg m^2, and a
+# handheld game where the player holds left for forty seconds before the nose moves is not
+# a game. The paired nozzles work out at 500 N over a 2 m arm each way, so 2000 N m of
+# couple — enough to swing the stack in a few seconds and still slow enough to be steered
+# rather than flicked.
+#
+# 2.0 x 0.5 m so it stacks inline like the decoupler and lands on whole texels at 8 per
+# metre (16 x 4). Light hull with dark nozzle nubs at the corners: BRANDING.md rule 3,
+# light hull and dark mechanism, so the thing that does the work is the thing that is dark.
+part rcs_block
+	label   RCS Block
+	sprite  rcs_block
+	size    2.0 0.5
+	mass    80
+	drag    0.30
+	rcs     500
+	strength 4000000
+	hull    -1.0 -0.25   1.0 -0.25   1.0 0.25   -1.0 0.25
+	node    top     0.0  0.25
+	node    bottom  0.0 -0.25
+end

@@ -1,0 +1,28 @@
+# Build output. Everything here is reproducible from source with `make` (devkitARM)
+# or `make -f Makefile.host test` (host), so none of it belongs in the history.
+build/
+build-host/
+cia/build/
+external/box2d/build-3ds/
+external/box2d/build-host/
+
+# The linked binaries and the packaged title. These ship on the GitHub release
+# instead of in the tree — a committed binary goes stale the moment a source file
+# changes, and a stale one is worse than none.
+apsis.elf
+apsis.3dsx
+apsis.smdh
+apsis.cia
+apsis.bnr
+
+# Emulator captures from the measurement runs. Kept out because they are evidence
+# for one run on one day, and the numbers taken off them are already written down
+# in RELEASE-NOTES.md and PLAN.md.
+shots-*/
+
+# The frame-time CSV the instrument writes, if a run is done inside the tree.
+*.csv
+
+# Python bytecode from the asset generators in tools/.
+__pycache__/
+*.pyc

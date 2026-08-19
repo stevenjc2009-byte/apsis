@@ -1,0 +1,650 @@
+// APSIS — part definition format tests (Phase 4.1).
+//
+// Two jobs, and the second is the one that matters.
+//
+// 1. The parser reads what it is supposed to read.
+// 2. THE PARSER REFUSES WHAT IT IS SUPPOSED TO REFUSE, on the right line. Every
+//    validation rule in part.c is a claim that a particular kind of bad data cannot
+//    reach the solver, and a claim like that is worthless unless something proves the
+//    check can go red. So most of this file is deliberately-broken part definitions.
+//
+// Section 1 parses `data/parts.txt` — the file that actually ships — rather than an
+// inline copy of it. An inline copy would test the parser against a string that nobody
+// loads, and would go stale the first time the real file changed. Reading it here is
+// the reason the buffer interface exists (see part.h).
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "sim/part.h"
+#include "test.h"
+
+// A minimal valid part, in pieces, so the line numbers asserted below can be counted by
+// hand: P_HEAD is lines 1-4, and whatever follows starts at line 5.
+#define P_HEAD \
+	"part p\n" \
+	"\tsprite s\n" \
+	"\tsize 1 1\n" \
+	"\tmass 10\n"
+
+// One line. A unit square, counter-clockwise.
+#define P_HULL "\thull -0.5 -0.5  0.5 -0.5  0.5 0.5  -0.5 0.5\n"
+
+static bool parseText(PartTable *t, const char *text, PartParseError *e)
+{
+	memset(e, 0, sizeof *e);
+	return partTableParse(t, text, strlen(text), e);
+}
+
+static void expectFail(const char *what, const char *text, int want_line)
+{
+	char n1[160], n2[160];
+	PartTable t;
+	PartParseError e;
+
+	snprintf(n1, sizeof n1, "rejected: %s", what);
+	snprintf(n2, sizeof n2, "rejected: %s, reported on the right line", what);
+
+	const bool ok = parseText(&t, text, &e);
+	CHECK_TRUE(n1, !ok);
+	CHECK_EQ_INT(n2, ok ? -1 : e.line, want_line);
+}
+
+static char *readWholeFile(const char *path, size_t *out_len)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return NULL;
+
+	fseek(f, 0, SEEK_END);
+	const long n = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	if (n < 0) {
+		fclose(f);
+		return NULL;
+	}
+
+	char *buf = (char *)malloc((size_t)n + 1);
+	if (!buf) {
+		fclose(f);
+		return NULL;
+	}
+	const size_t got = fread(buf, 1, (size_t)n, f);
+	fclose(f);
+	buf[got] = '\0';
+	*out_len = got;
+	return buf;
+}
+
+void test_part(void);
+
+void test_part(void)
+{
+	printf("\n-- part definition format (4.1) --\n");
+
+	// ---------------------------------------------------------------------------
+	// 1. The file that actually ships.
+	// ---------------------------------------------------------------------------
+	{
+		size_t len = 0;
+		char *text = readWholeFile("data/parts.txt", &len);
+		CHECK_TRUE("data/parts.txt opens (run from the project root)", text != NULL);
+
+		if (text) {
+			PartTable t;
+			PartParseError e;
+			memset(&e, 0, sizeof e);
+			const bool ok = partTableParse(&t, text, len, &e);
+			if (!ok)
+				printf("      parse error, line %d: %s\n", e.line, e.msg);
+			CHECK_TRUE("the shipping part file parses", ok);
+
+			if (ok) {
+				// Two at Phase 4, three since 5.2 added the decoupler, four since
+				// 5.5 added the RCS block. Pinned to an exact count on purpose: a
+				// part that appears in this file without a test is a part nothing
+				// checks the numbers of.
+				CHECK_EQ_INT("it defines four parts", t.count, 4);
+
+				const Part *tank = partFind(&t, "tank_small");
+				const Part *eng  = partFind(&t, "engine_small");
+				const Part *dec  = partFind(&t, "decoupler_small");
+				const Part *rcs  = partFind(&t, "rcs_block");
+				CHECK_TRUE("tank_small is there", tank != NULL);
+				CHECK_TRUE("engine_small is there", eng != NULL);
+				CHECK_TRUE("decoupler_small is there", dec != NULL);
+				CHECK_TRUE("rcs_block is there", rcs != NULL);
+				CHECK_TRUE("a part that does not exist is not there",
+				           partFind(&t, "nope") == NULL);
+
+				if (dec) {
+					// 4000 N s under a 4300 kg upper stage is 0.93 m/s of
+					// separation - the figure data/parts.txt reasons about.
+					CHECK_NEAR_F("the decoupler carries 4000 N s",
+					             dec->sep_impulse, 4000.0f, 0.001f);
+					CHECK_TRUE("the decoupler is a decoupler", partIsDecoupler(dec));
+					CHECK_TRUE("the decoupler is not an engine", !partIsEngine(dec));
+					CHECK_TRUE("the decoupler is not a tank", !partIsTank(dec));
+					CHECK_EQ_INT("the decoupler has two nodes", dec->node_count, 2);
+					CHECK_NEAR_F("it is half a metre tall", dec->height, 0.5f, 0.001f);
+					// 8 texels per metre (BRANDING.md), so both sides must be whole
+					// texels or tools/gen_atlas.py stops rather than rounding.
+					CHECK_NEAR_F("its width is whole texels",
+					             dec->width * 8.0f, 16.0f, 0.0001f);
+					CHECK_NEAR_F("its height is whole texels",
+					             dec->height * 8.0f, 4.0f, 0.0001f);
+				}
+				if (tank)
+					CHECK_TRUE("the tank does not separate", !partIsDecoupler(tank));
+				if (eng)
+					CHECK_TRUE("the engine does not separate", !partIsDecoupler(eng));
+
+				if (tank) {
+					CHECK_TRUE("the tank's label kept its space",
+					           strcmp(tank->label, "Small Tank") == 0);
+					CHECK_NEAR_F("the tank is 3600 kg of fuel",
+					             tank->fuel_mass, 3600.0f, 0.001f);
+					CHECK_NEAR_F("the tank's wet mass is dry plus fuel",
+					             partWetMass(tank), 4000.0f, 0.001f);
+					CHECK_TRUE("the tank is a tank", partIsTank(tank));
+					CHECK_TRUE("the tank is not an engine", !partIsEngine(tank));
+					CHECK_EQ_INT("the tank has no engine node", tank->engine_node, -1);
+					CHECK_EQ_INT("the tank's hull is a quad", tank->hull_count, 4);
+					CHECK_EQ_INT("the tank has two nodes", tank->node_count, 2);
+					CHECK_NEAR_F("the tank's top node is at the top of the hull",
+					             tank->node[partNodeIndex(tank, "top")].pos.y,
+					             tank->height * 0.5f, 0.001f);
+				}
+
+				if (eng) {
+					// A label given in the file wins; the id is only the fallback.
+					CHECK_TRUE("the engine's label is not its id",
+					           strcmp(eng->label, "Kestrel") == 0);
+					CHECK_TRUE("the engine is an engine", partIsEngine(eng));
+					CHECK_TRUE("the engine carries no fuel of its own",
+					           !partIsTank(eng));
+					CHECK_NEAR_F("the engine is 120 kN in vacuum",
+					             eng->thrust_vac, 120000.0f, 0.1f);
+					CHECK_TRUE("vacuum isp beats sea-level isp",
+					           eng->isp_vac > eng->isp_sl);
+					CHECK_TRUE("the engine node exists",
+					           eng->engine_node >= 0 &&
+					           eng->engine_node < eng->node_count);
+					CHECK_TRUE("thrust comes out of the bottom",
+					           eng->node[eng->engine_node].pos.y < 0.0f);
+					CHECK_EQ_INT("a node name that is not there is -1",
+					             partNodeIndex(eng, "side"), -1);
+				}
+
+				// 5.3. `strength` is the axial force the join ABOVE a part carries
+				// before it lets go. Every shipping part carries the same 4 MN,
+				// and data/parts.txt derives that number in its header — if it is
+				// ever retuned this is the assertion that says so out loud rather
+				// than letting a rocket quietly start surviving crashes.
+				if (tank && eng && dec) {
+					CHECK_NEAR_F("the tank's join is rated 4 MN",
+					             tank->joint_strength, 4000000.0f, 1.0f);
+					CHECK_NEAR_F("the engine's join is rated 4 MN",
+					             eng->joint_strength, 4000000.0f, 1.0f);
+					CHECK_NEAR_F("the decoupler's join is rated 4 MN",
+					             dec->joint_strength, 4000000.0f, 1.0f);
+					CHECK_TRUE("the tank's join can break", partCanBreak(tank));
+					CHECK_TRUE("the engine's join can break", partCanBreak(eng));
+					CHECK_TRUE("the decoupler's join can break", partCanBreak(dec));
+				}
+
+				// 5.5. The shipping engine gimbals, and the number it gimbals by
+				// has to survive the DEGREES-to-RADIANS conversion at parse time.
+				// Asserting the radian value here rather than the degree one is
+				// deliberate: everything downstream is handed radians, so this is
+				// the assertion that goes red if the conversion is ever dropped or
+				// doubled up.
+				if (eng) {
+					CHECK_TRUE("the engine can gimbal", partCanGimbal(eng));
+					CHECK_NEAR_F("5 degrees reached the table as radians",
+					             eng->gimbal_range, 0.0872665f, 1e-5f);
+					CHECK_TRUE("the engine is not an RCS block", !partIsRcs(eng));
+				}
+				if (tank)
+					CHECK_TRUE("the tank cannot gimbal", !partCanGimbal(tank));
+				if (dec)
+					CHECK_TRUE("the decoupler cannot gimbal", !partCanGimbal(dec));
+
+				if (rcs) {
+					CHECK_TRUE("the RCS block is an RCS block", partIsRcs(rcs));
+					CHECK_NEAR_F("its nozzles are 500 N each",
+					             rcs->rcs_force, 500.0f, 0.001f);
+					CHECK_TRUE("it is not an engine", !partIsEngine(rcs));
+					CHECK_TRUE("it is not a tank", !partIsTank(rcs));
+					CHECK_TRUE("it does not separate", !partIsDecoupler(rcs));
+					CHECK_TRUE("it cannot gimbal", !partCanGimbal(rcs));
+					CHECK_EQ_INT("it has no engine node", rcs->engine_node, -1);
+					CHECK_EQ_INT("it has two nodes so it stacks inline",
+					             rcs->node_count, 2);
+					// Same rule as the decoupler: 8 texels per metre, so both sides
+					// have to be whole texels or tools/gen_atlas.py stops.
+					CHECK_NEAR_F("its width is whole texels",
+					             rcs->width * 8.0f, 16.0f, 0.0001f);
+					CHECK_NEAR_F("its height is whole texels",
+					             rcs->height * 8.0f, 4.0f, 0.0001f);
+				}
+			}
+			free(text);
+		}
+	}
+
+	// ---------------------------------------------------------------------------
+	// 2. The dull parts of the format, which are the ones that break quietly.
+	// ---------------------------------------------------------------------------
+	{
+		PartTable t;
+		PartParseError e;
+
+		// A comment after a value, a comment-only line, blank lines, CRLF, and no
+		// trailing newline at all — every one of these is something an editor or a
+		// git checkout does to a file without asking.
+		const char *awkward =
+			"# leading comment\r\n"
+			"\r\n"
+			"part p   # trailing comment\r\n"
+			"\tsprite s\r\n"
+			"\tsize 1 1\r\n"
+			"\tmass 10 # kilograms\r\n"
+			"\thull -0.5 -0.5  0.5 -0.5  0.5 0.5  -0.5 0.5\r\n"
+			"end";
+		CHECK_TRUE("comments, blank lines, CRLF and no final newline all parse",
+		           parseText(&t, awkward, &e));
+		CHECK_EQ_INT("and it produced one part", t.count, 1);
+		if (t.count == 1) {
+			CHECK_NEAR_F("a trailing comment did not become part of the number",
+			             t.part[0].dry_mass, 10.0f, 0.001f);
+			CHECK_TRUE("a part with no label falls back to its id",
+			           strcmp(t.part[0].label, "p") == 0);
+			// 5.3. The default this whole design rests on: a part written before
+			// `strength` existed is INDESTRUCTIBLE, so adding the field changed
+			// the behaviour of nothing. A built-in finite default would have
+			// silently made every old craft breakable.
+			CHECK_NEAR_F("a part that says nothing about strength gets zero",
+			             t.part[0].joint_strength, 0.0f, 0.0f);
+			CHECK_TRUE("...and zero means its join cannot break",
+			           !partCanBreak(&t.part[0]));
+		}
+
+		// len, not a NUL, is authoritative — the 3DS gets these bytes from bin2s,
+		// which does not append a terminator.
+		const char *unterminated = P_HEAD P_HULL "end\nGARBAGE";
+		CHECK_TRUE("parsing stops at len, not at a NUL",
+		           partTableParse(&t, unterminated,
+		                          strlen(unterminated) - strlen("\nGARBAGE"), &e));
+	}
+
+	// ---------------------------------------------------------------------------
+	// 3. Geometry the solver cannot have. These are the controls: each is a hull
+	//    Box2D would accept and then simulate as something else.
+	// ---------------------------------------------------------------------------
+	{
+		// The same quad as P_HULL, wound the other way. This is the control that
+		// proves the winding check can go red — without it, "the hull is CCW" is an
+		// assertion no test has ever seen fail.
+		expectFail("a clockwise hull",
+		           P_HEAD
+		           "\thull -0.5 -0.5  -0.5 0.5  0.5 0.5  0.5 -0.5\n"
+		           "end\n",
+		           6);
+
+		expectFail("a hull with a reflex corner",
+		           P_HEAD
+		           "\thull -1 -1   1 -1   0 0   1 1   -1 1\n"
+		           "end\n",
+		           6);
+
+		// Legal geometry, illegal input: b2PolygonShape::Set welds collinear points
+		// away, so the hull reaching the solver would not be the one in the file.
+		expectFail("a hull with three points in a line",
+		           P_HEAD
+		           "\thull -1 -1   0 -1   1 -1   1 1   -1 1\n"
+		           "end\n",
+		           6);
+
+		expectFail("a hull with nine vertices",
+		           P_HEAD
+		           "\thull 0 0  1 0  2 0  3 0  4 0  5 0  6 0  7 0  8 0\n"
+		           "end\n",
+		           5);
+
+		expectFail("a hull with an odd number of coordinates",
+		           P_HEAD
+		           "\thull -1 -1  1 -1  1\n"
+		           "end\n",
+		           5);
+
+		expectFail("a part with two hulls",
+		           P_HEAD P_HULL
+		           "\thull -1 -1  1 -1  1 1  -1 1\n"
+		           "end\n",
+		           6);
+
+		expectFail("a part with no hull at all",
+		           P_HEAD
+		           "end\n",
+		           5);
+	}
+
+	// ---------------------------------------------------------------------------
+	// 4. Fields that must be present, and numbers that must be numbers.
+	// ---------------------------------------------------------------------------
+	{
+		expectFail("a part with no sprite",
+		           "part p\n"
+		           "\tsize 1 1\n"
+		           "\tmass 10\n"
+		           P_HULL
+		           "end\n",
+		           5);
+
+		expectFail("a part with no mass",
+		           "part p\n"
+		           "\tsprite s\n"
+		           "\tsize 1 1\n"
+		           P_HULL
+		           "end\n",
+		           5);
+
+		expectFail("a part with zero size",
+		           "part p\n"
+		           "\tsprite s\n"
+		           "\tsize 0 1\n"
+		           "\tmass 10\n"
+		           P_HULL
+		           "end\n",
+		           6);
+
+		expectFail("negative fuel",
+		           P_HEAD
+		           "\tfuel -1\n"
+		           P_HULL
+		           "end\n",
+		           7);
+
+		// 5.3. Negative is the one value that reads as though a limit had been set
+		// while making partCanBreak false — i.e. it would produce an indestructible
+		// part that LOOKS breakable in the file. Caught in partValidate, so the line
+		// reported is the part's `end`, same as negative fuel above.
+		expectFail("negative strength",
+		           P_HEAD
+		           "\tstrength -1\n"
+		           P_HULL
+		           "end\n",
+		           7);
+
+		expectFail("strength with two values",
+		           "part p\n"
+		           "\tstrength 10 20\n",
+		           2);
+
+		// The most dangerous input in the file, because strtod would happily return
+		// 400 and leave "kg" behind.
+		expectFail("a number with a unit stuck on the end",
+		           "part p\n"
+		           "\tsprite s\n"
+		           "\tsize 1 1\n"
+		           "\tmass 400kg\n",
+		           4);
+
+		expectFail("a value that is not a number at all",
+		           "part p\n"
+		           "\tsprite s\n"
+		           "\tsize wide tall\n",
+		           3);
+
+		expectFail("a field with too many values",
+		           "part p\n"
+		           "\tmass 10 20\n",
+		           2);
+	}
+
+	// ---------------------------------------------------------------------------
+	// 5. Engines: thrust and its node are one fact, and half of it is a bug.
+	// ---------------------------------------------------------------------------
+	{
+		expectFail("thrust with no engine node",
+		           P_HEAD
+		           "\tthrust 1000\n"
+		           "\tisp 250 280\n"
+		           P_HULL
+		           "end\n",
+		           8);
+
+		expectFail("an engine node with no thrust",
+		           P_HEAD
+		           "\tnode bottom 0 -0.5\n"
+		           "\tengine bottom\n"
+		           P_HULL
+		           "end\n",
+		           8);
+
+		expectFail("thrust with no isp",
+		           P_HEAD
+		           "\tthrust 1000\n"
+		           "\tnode bottom 0 -0.5\n"
+		           "\tengine bottom\n"
+		           P_HULL
+		           "end\n",
+		           9);
+
+		// The node has to exist ABOVE the engine line, and the error has to name the
+		// engine's line — not the part's — or in a forty-part file the message points
+		// at the wrong place.
+		expectFail("an engine naming a node that does not exist",
+		           P_HEAD
+		           "\tengine bottom\n"
+		           P_HULL
+		           "end\n",
+		           5);
+
+		expectFail("an engine naming a node defined below it",
+		           P_HEAD
+		           "\tengine bottom\n"
+		           "\tnode bottom 0 -0.5\n"
+		           P_HULL
+		           "end\n",
+		           5);
+
+		expectFail("two nodes with the same name",
+		           P_HEAD
+		           "\tnode top 0 0.5\n"
+		           "\tnode top 0 -0.5\n"
+		           P_HULL
+		           "end\n",
+		           6);
+	}
+
+	// ---------------------------------------------------------------------------
+	// 6. Block structure.
+	// ---------------------------------------------------------------------------
+	{
+		expectFail("a key outside any part block",
+		           "mass 10\n",
+		           1);
+
+		expectFail("a part that is never closed",
+		           P_HEAD P_HULL,
+		           1);
+
+		expectFail("a second part opened before the first closed",
+		           P_HEAD P_HULL
+		           "part q\n",
+		           6);
+
+		expectFail("two parts with the same id",
+		           P_HEAD P_HULL "end\n"
+		           P_HEAD P_HULL "end\n",
+		           7);
+
+		expectFail("an unknown key",
+		           P_HEAD
+		           "\tcolour red\n",
+		           5);
+
+		expectFail("end with an argument",
+		           P_HEAD P_HULL
+		           "end now\n",
+		           6);
+
+		expectFail("part with no id",
+		           "part\n",
+		           1);
+
+		expectFail("an empty file",
+		           "",
+		           0);
+
+		expectFail("a file of nothing but comments",
+		           "# nothing here\n# or here\n",
+		           0);
+	}
+
+	// ---------------------------------------------------------------------------
+	// 6b. 5.2: `separate`, which is both the impulse and the decoupler flag.
+	// ---------------------------------------------------------------------------
+	{
+		PartTable t;
+		PartParseError e;
+
+		CHECK_TRUE("a part with a separation impulse parses",
+		           parseText(&t, P_HEAD "\tseparate 4000\n" P_HULL "end\n", &e));
+		if (t.count == 1) {
+			CHECK_NEAR_F("...and keeps the newton-seconds it was given",
+			             t.part[0].sep_impulse, 4000.0f, 0.001f);
+			CHECK_TRUE("...and is a decoupler because of them",
+			           partIsDecoupler(&t.part[0]));
+			CHECK_TRUE("...without becoming an engine", !partIsEngine(&t.part[0]));
+			CHECK_TRUE("...or a tank", !partIsTank(&t.part[0]));
+		}
+
+		// The DEFAULT matters as much as the value: every part written before 5.2 has to
+		// still be a part that does not separate, with no edit to the data file.
+		CHECK_TRUE("a part with no separate line parses",
+		           parseText(&t, P_HEAD P_HULL "end\n", &e));
+		if (t.count == 1) {
+			CHECK_NEAR_F("...and has no separation impulse",
+			             t.part[0].sep_impulse, 0.0f, 0.0f);
+			CHECK_TRUE("...so it is not a decoupler", !partIsDecoupler(&t.part[0]));
+		}
+
+		// A negative impulse would fire the two stages INTO each other, which Box2D
+		// resolves as an explosion rather than as an error. P_HEAD is lines 1-4, so
+		// `separate` is line 5, the hull is 6 and `end` — where validation runs — is 7.
+		expectFail("a negative separation impulse",
+		           P_HEAD "\tseparate -100\n" P_HULL "end\n", 7);
+		expectFail("separate with no number",
+		           P_HEAD "\tseparate\n" P_HULL "end\n", 5);
+		expectFail("separate with two numbers",
+		           P_HEAD "\tseparate 1 2\n" P_HULL "end\n", 5);
+	}
+
+	// ---------------------------------------------------------------------------
+	// 6c. 5.5: `gimbal`, which is stated in DEGREES and stored in RADIANS, and
+	// `rcs`, which is both the force per nozzle and the RCS-block flag.
+	// ---------------------------------------------------------------------------
+	{
+		PartTable t;
+		PartParseError e;
+
+		// A gimbal needs thrust to mean anything, so the valid case has to carry an
+		// engine with it: thrust, isp and an engine node, or partValidate rejects it
+		// for a reason that has nothing to do with the gimbal.
+		#define P_ENGINE "\tthrust 1000\n\tisp 200 250\n\tnode bottom 0 -0.5\n\tengine bottom\n"
+
+		CHECK_TRUE("an engine with a gimbal range parses",
+		           parseText(&t, P_HEAD P_ENGINE "\tgimbal 5\n" P_HULL "end\n", &e));
+		if (t.count == 1) {
+			// THE CONVERSION IS THE POINT. 5 degrees is 0.0872665 rad; a table that
+			// still holds 5.0 here would gimbal an engine by 286 degrees the first
+			// time a command reached it.
+			CHECK_NEAR_F("...and it was converted from degrees to radians",
+			             t.part[0].gimbal_range, 0.0872665f, 1e-5f);
+			CHECK_TRUE("...so the part can gimbal", partCanGimbal(&t.part[0]));
+		}
+
+		// The default, as with every other field added after Phase 4: an engine
+		// written before 5.5 is a FIXED engine and flies exactly as it did.
+		CHECK_TRUE("an engine with no gimbal line parses",
+		           parseText(&t, P_HEAD P_ENGINE P_HULL "end\n", &e));
+		if (t.count == 1) {
+			CHECK_NEAR_F("...and its gimbal range is zero",
+			             t.part[0].gimbal_range, 0.0f, 0.0f);
+			CHECK_TRUE("...so it cannot gimbal", !partCanGimbal(&t.part[0]));
+		}
+
+		// A gimbal on something with no thrust is the silent-failure case part.c
+		// exists to refuse: it reads as though the craft can steer and does nothing
+		// at all, in flight, only when the player needs it. P_HEAD is lines 1-4, so
+		// `gimbal` is 5, the hull is 6, and `end` — where validation runs — is 7.
+		expectFail("a gimbal on a part with no thrust",
+		           P_HEAD "\tgimbal 5\n" P_HULL "end\n", 7);
+		expectFail("a negative gimbal range",
+		           P_HEAD P_ENGINE "\tgimbal -5\n" P_HULL "end\n", 11);
+		expectFail("gimbal with no number",
+		           P_HEAD "\tgimbal\n" P_HULL "end\n", 5);
+		expectFail("gimbal with two numbers",
+		           P_HEAD "\tgimbal 1 2\n" P_HULL "end\n", 5);
+
+		CHECK_TRUE("a part with an rcs force parses",
+		           parseText(&t, P_HEAD "\trcs 500\n" P_HULL "end\n", &e));
+		if (t.count == 1) {
+			CHECK_NEAR_F("...and keeps the newtons per nozzle it was given",
+			             t.part[0].rcs_force, 500.0f, 0.001f);
+			CHECK_TRUE("...and is an RCS block because of them",
+			           partIsRcs(&t.part[0]));
+			CHECK_TRUE("...without becoming an engine", !partIsEngine(&t.part[0]));
+			CHECK_TRUE("...or a tank", !partIsTank(&t.part[0]));
+			CHECK_TRUE("...or a decoupler", !partIsDecoupler(&t.part[0]));
+		}
+
+		CHECK_TRUE("a part with no rcs line parses",
+		           parseText(&t, P_HEAD P_HULL "end\n", &e));
+		if (t.count == 1) {
+			CHECK_NEAR_F("...and has no rcs force", t.part[0].rcs_force, 0.0f, 0.0f);
+			CHECK_TRUE("...so it is not an RCS block", !partIsRcs(&t.part[0]));
+		}
+
+		// Negative would make a thruster suck: it would fire the craft the opposite
+		// way from the one sim/rcs.c solved for, which looks like an inverted stick
+		// rather than like bad data.
+		expectFail("a negative rcs force",
+		           P_HEAD "\trcs -500\n" P_HULL "end\n", 7);
+		expectFail("rcs with no number",
+		           P_HEAD "\trcs\n" P_HULL "end\n", 5);
+		expectFail("rcs with two numbers",
+		           P_HEAD "\trcs 1 2\n" P_HULL "end\n", 5);
+
+		#undef P_ENGINE
+	}
+
+	// ---------------------------------------------------------------------------
+	// 7. The format's own limits — every one an error, never a truncation.
+	// ---------------------------------------------------------------------------
+	{
+		PartTable t;
+		PartParseError e;
+
+		expectFail("an id longer than the format allows",
+		           "part aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+		           1);
+
+		// Nine nodes, one more than PART_NODE_MAX. P_HEAD is 4 lines, so the ninth
+		// node is line 13.
+		char many[1024];
+		int w = snprintf(many, sizeof many, "%s", P_HEAD);
+		for (int i = 0; i < 9; i++)
+			w += snprintf(many + w, sizeof many - (size_t)w, "\tnode n%d 0 %d\n", i, i);
+		snprintf(many + w, sizeof many - (size_t)w, "%send\n", P_HULL);
+
+		CHECK_TRUE("rejected: more nodes than a part can have",
+		           !parseText(&t, many, &e));
+		CHECK_EQ_INT("rejected: more nodes than a part can have, on the ninth",
+		             e.line, 13);
+	}
+}

@@ -1,0 +1,95 @@
+#---------------------------------------------------------------------------------
+# APSIS — host test harness (Phase 0.6).
+#
+# Pure logic (orbits, part maths, save format) has to be debuggable on the PC, not
+# only on a 3DS via Azahar/hardware — orbital mechanics bugs are miserable to chase
+# on a handheld. This Makefile is deliberately separate from the console `Makefile`:
+# it builds with the HOST toolchain (plain gcc), never devkitARM, and links nothing
+# from libctru/citro3d.
+#
+# source/sim/ is where that pure logic will live once it exists — this harness
+# ships BEFORE there is anything in it (0.6 comes before the first sim code), so
+# the wildcard below has to tolerate that directory being empty without erroring.
+#
+# Run:
+#   make -f Makefile.host test
+#   make -f Makefile.host clean
+#---------------------------------------------------------------------------------
+
+# No `cc` on PATH on this machine (Windows/MSYS2 ships gcc, not a `cc` symlink).
+# GNU Make's built-in rules already set CC=cc, so plain `CC ?= gcc` is a no-op —
+# only override when CC is still at that built-in default, so an explicit
+# `make -f Makefile.host CC=clang` or CC from the environment still wins.
+ifeq ($(origin CC),default)
+CC := gcc
+endif
+
+BUILD := build-host
+
+# gcc needs a writable temp dir for intermediate files, and on this machine's
+# `make` the recipe shell does NOT reliably inherit TMP/TEMP from the invoking
+# shell even though the invoking shell has them exported (confirmed with a
+# throwaway `env | grep TMP` recipe — the parent shell had TMP set, the recipe's
+# /bin/sh did not). Point gcc at our own build dir instead of trusting the
+# ambient environment; it exists by the time any compile runs because every
+# object rule below `mkdir -p`s its own directory first.
+export TMPDIR := $(CURDIR)/$(BUILD)
+export TMP    := $(CURDIR)/$(BUILD)
+export TEMP   := $(CURDIR)/$(BUILD)
+
+# -Wdouble-promotion mirrors the console Makefile's reasoning: the game mixes a
+# double orbital layer with a float local-physics layer, and an accidental
+# float->double promotion is the same real bug on the host as on hardware — this
+# build must catch it in the same place, not just at the end of a devkitARM build.
+#
+# -MMD -MP writes a .d file beside every .o listing the headers that object was
+# compiled against, and the `-include` at the bottom of this file feeds them back
+# in. WITHOUT IT, EDITING A HEADER REBUILDS NOTHING. On 2026-08-18 adding two
+# fields to `CraftPart` in sim/craft.h produced 30 red assertions across
+# test_craft.c and test_fuel.c — objects compiled against the OLD struct layout
+# linked against a craft.c compiled against the new one, so a craft reported two
+# parts to the function that filled it and zero to the test that read it. The
+# failure looked exactly like a logic bug in code that had not been touched.
+# -MP adds a phony target per header so a DELETED header does not wedge the build.
+CFLAGS := -std=c11 -Wall -Wextra -Wdouble-promotion -O2 -g -Isource -MMD -MP
+
+TEST_SRCS := $(wildcard tests/*.c)
+SIM_SRCS  := $(wildcard source/sim/*.c)
+SRCS      := $(TEST_SRCS) $(SIM_SRCS)
+OBJS      := $(patsubst %.c,$(BUILD)/%.o,$(SRCS))
+DEPS      := $(OBJS:.o=.d)
+
+# Git Bash and MSYS2 bash both set $OS=Windows_NT (inherited from the Windows
+# environment) and both need the .exe suffix to execute a binary directly.
+ifeq ($(OS),Windows_NT)
+EXE_EXT := .exe
+else
+EXE_EXT :=
+endif
+
+TARGET := $(BUILD)/apsis_tests$(EXE_EXT)
+
+.PHONY: test clean
+
+# Default goal: build, then run. The runner's own exit code is what decides
+# whether this recipe's shell command is treated as having failed, so a red
+# suite makes `make -f Makefile.host test` fail too — see tests/test_main.c for
+# the exact exit(0)/exit(1) contract.
+test: $(TARGET)
+	$(TARGET)
+
+$(TARGET): $(OBJS)
+	$(CC) $(CFLAGS) -o $@ $(OBJS)
+
+# $(dir $@) mirrors the source tree under build-host/ (tests/, source/sim/) so
+# same-named files in different directories can never collide.
+$(BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+clean:
+	rm -rf $(BUILD)
+
+# Last, and with a leading dash: on the first build the .d files do not exist yet
+# and make must not stop for it.
+-include $(DEPS)

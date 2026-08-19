@@ -1,0 +1,223 @@
+# APSIS — Orbital Flight Simulator
+
+A 2D orbital flight simulator for the Nintendo 3DS, in the mould of *Spaceflight
+Simulator*: build a rocket part by part, launch it, and fly real patched-conic
+transfers across an eight-body solar system.
+
+Written from scratch in C for devkitARM. No engine, no borrowed code beyond Box2D
+for the rigid-body step. Built and measured against an **Old 3DS** — one 268 MHz
+ARM11 core, 6 MB of VRAM — from the first commit.
+
+**APSIS** is the point in an orbit of greatest or least distance from the body
+being orbited: the root of *apoapsis* and *periapsis*.
+
+---
+
+## Install
+
+**CIA (recommended).** Copy `apsis.cia` to your SD card and install it with FBI.
+It appears on the HOME menu as *APSIS*.
+
+**3DSX.** Copy `apsis.3dsx` to `/3ds/apsis/apsis.3dsx` on your SD card and launch
+it from the Homebrew Launcher.
+
+Both builds are the same game. The CIA installs as title ID `000400000A591500`
+(UniqueId `0xA5915`) — if you have other hand-picked homebrew installed, check FBI's
+title list for a collision before installing.
+
+The game writes to `sdmc:/apsis/` and creates the folder on first run.
+
+---
+
+## Controls
+
+### Title screen
+
+| Input | Does |
+|---|---|
+| D-pad up/down, circle pad up/down | Move the selection (wraps) |
+| A | Choose FLY, BUILD or QUIT |
+| START | Quit APSIS |
+
+### Flight
+
+| Input | Does |
+|---|---|
+| D-pad up / down | Throttle in / out (ramped, hold it) |
+| D-pad left / right | Steer — engine gimbal, and RCS torque if RCS is on |
+| A | Stage: fire the deepest decoupler in the flown craft |
+| Y | Toggle RCS on/off (off by default) |
+| X **held** | Translate modifier — the circle pad becomes the RCS translation stick and the camera stops panning |
+| Circle pad | Pan the camera |
+| L / R | Zoom in / out — surface to interplanetary |
+| L + R together | Switch which craft you are flying (clears any manoeuvre node) |
+| SELECT | Time warp **up** one step |
+| B | Time warp **down** one step |
+| START | Pause — **Resume**, **Save**, **Quit to title** |
+
+**The pause menu is where you save without ending the flight.** Up/down chooses, A
+selects, B resumes. The whole simulation stops while it is open, which is why the
+save can afford its ~50 ms, and the menu reports what the write actually returned
+rather than that it was attempted. Quitting saves too — leaving the flight scene
+always has.
+
+**Manoeuvre nodes are on the touchscreen.** Tap anywhere outside the narrow
+left-hand time column to place a node on your current orbit. Drag horizontally for
+prograde/retrograde delta-v and vertically for normal; drag in the time column to
+slide the node around the orbit — a full-height drag is one revolution. A *tap* in
+the time column clears the node. Placing gets the big target and clearing gets the
+narrow one, deliberately: clearing is the destructive one.
+
+Time warp refuses to go up when it would be unsafe — under thrust, deep in an
+atmosphere, or with a periapsis inside the air. That is not a bug; the ceiling is
+shown on the HUD as `x<level> <current>/<max>`.
+
+### Builder
+
+| Input | Does |
+|---|---|
+| Stylus, drag from the palette | Place a new part |
+| Stylus, drag a placed part | Move it — parts snap to attach nodes. The root part is fixed |
+| Stylus, tap a part | Select it |
+| X | Rotate the selected part (or the one being dragged) by 15° |
+| Y | Mirror the selected part about the vertical axis |
+| B | Abandon the drag / clear the selection |
+| D-pad up/down | Move through the staging rows |
+| A | Link or unlink adjacent stages (merge/split) |
+| L | Save the craft to `sdmc:/apsis/craft.txt` — **asks first** if a save already exists |
+| R | Load it back — **replaces** what is on the canvas |
+| START | Back to the title screen |
+
+There is one save slot. If it is already occupied, L does not overwrite it straight
+away: the canvas asks *OVERWRITE SAVED CRAFT?* and waits for a second L to confirm
+or B to cancel. On an empty slot L just saves, because there is nothing to lose.
+
+---
+
+## Parts
+
+| Part | Size | Mass | Numbers |
+|---|---|---|---|
+| Tank (small) | 2.0 × 4.0 m | 400 kg | 3,600 kg of fuel |
+| Kestrel engine | 2.0 × 1.5 m | 300 kg | 120 kN, Isp 250 s sea level / 285 s vacuum, 5° gimbal |
+| Separator | 2.0 × 0.5 m | 100 kg | 4,000 N·s separation impulse |
+| RCS block | 2.0 × 0.5 m | 80 kg | 4 nozzles, 500 N each |
+
+Every joint holds to 4 MN. Past that it breaks — and so does a hard landing, and so
+does a reentry that gets hotter than 1,800 K.
+
+---
+
+## The solar system
+
+Eight bodies: the Sun, Mercury, Venus, Earth and the Moon, Mars and Phobos and
+Deimos. Placed by running real J2000 orbital elements through the same Kepler
+solver a flown craft uses.
+
+Everything is at **1:20 scale** — lengths divided by 20, surface gravity kept real,
+periods divided by √20 — so the sky runs about 4.47× faster than reality. Earth's
+year is 81.7 days, the Moon's month is 6.1, and a 60 km orbit takes 24 minutes at
+1.62 km/s. Atmospheres are per-body (Venus 65, Earth 1.225, Mars 0.020 kg/m³ at the
+surface); Mercury, the Moon, Phobos and Deimos have none.
+
+Two things to know before you go looking for them. **Phobos's sphere of influence
+is smaller than Phobos** — that is true in reality too, and at this scale it means
+patched conics can never hand your craft over to it. And crossing an SOI boundary
+under heavy time warp is late by up to a frame of warped time; your position and
+velocity stay exact, only the acceleration history is approximated.
+
+---
+
+## Files on the SD card
+
+Everything lives in `sdmc:/apsis/`.
+
+| File | Written by | What it is |
+|---|---|---|
+| `world.sav` | Flight — on exit, and on **START → SAVE** | The whole scene: clock, craft, orbits, fuel, mission log |
+| `craft.txt` | Builder, on **L** | Your saved rocket design |
+| `flown.txt` | Flight, on exit | Marker that the tutorial has been shown. Delete it to see the tutorial again |
+| `frames.csv` | Every scene | Per-frame timing log. Frame numbering restarts at 1 on every scene entry |
+| `scene.txt` | *You*, by hand | Boot straight into a scene — `world`, `editor`, `spike` or `bench`. Read once, then deleted |
+
+**`scene.txt` has a side effect worth knowing:** a scene entered that way exits the
+whole application when it is left, instead of returning to the title, because there
+is no title to return to. That is deliberate — every measurement run ends by leaving
+the scene and reading `frames.csv`, and a build that returned to a menu would never
+close the file. In the flight scene "leaving" means START and then **QUIT**; the
+other scenes still leave on START alone.
+
+The tutorial runs once, on your first flight: five steps, throttle up through
+dropping the spent stage. The marker is written when you leave the flight scene, so
+powering the console off mid-flight will replay it.
+
+---
+
+## Building it yourself
+
+Needs devkitPro with devkitARM and the 3DS toolchain. **Build only from the
+devkitPro MSYS2 bash prompt** — Git Bash cannot run the toolchain — and keep the
+path free of spaces, or `make` dies.
+
+```bash
+make
+```
+
+produces `apsis.3dsx` and `apsis.smdh`.
+
+```bash
+make cia
+```
+
+runs the normal build first, then `tools/make_cia.sh`, which drives `bannertool`
+and `makerom` over `cia/apsis.rsf` to produce `apsis.cia`.
+
+The simulation layer also builds and runs on the host, with no 3DS involved:
+
+```bash
+make -f Makefile.host test
+```
+
+2,216 assertions covering Kepler solving, patched conics, trajectory sampling,
+welding, staging, damage, debris, thrust, RCS, rails, warp, manoeuvre nodes, the
+editor's placement model, craft serialisation, the body table, SOI hand-off,
+landing, heating, the mission log, the world save and the tutorial.
+
+Art and audio are generated, not checked in as binaries you have to trust:
+`tools/gen_atlas.py`, `gen_font.py`, `gen_icon.py`, `gen_banner.py`,
+`gen_banner_audio.py` and `gen_audio.py` are all deterministic and re-runnable.
+
+---
+
+## Performance
+
+The design budget is **13.0 ms** of work per frame, against the 3DS's 16.71 ms at
+59.83 Hz. Measured in Azahar over a 30-minute soak of 108,581 frames: work p50
+**0.957 ms**, p99 **3.260 ms**, **0 dropped frames**, and every memory counter flat.
+Memory: 2.460 MB of a 32 MB linear heap and 0.732 MB of 6 MB of VRAM, allocated once
+at init. Overdraw 2.09× screen mean.
+
+**None of these numbers come from real hardware yet.** Azahar's GPU timer returns a
+constant, so every GPU claim in this project is unproven until it runs on a console;
+`HARDWARE-TESTS.md` lists the fifty checks that close that gap.
+
+---
+
+## Licence
+
+APSIS is **MIT** — see [LICENSE](LICENSE). Use it, fork it, ship it; keep the notice.
+
+The one piece of code not written for this project is **Box2D** (Erin Catto), vendored
+at `external/box2d/` and also MIT — its own licence is at `external/box2d/LICENSE`, and
+every change made to it for the 3DS is listed in `external/box2d/APSIS-PATCHES.md`.
+
+Everything else — the physics above the rigid-body step, the orbital mechanics, the
+renderer, the part art, the font, the sound and the icon — is original, and the art and
+audio are generated by the scripts in `tools/` rather than checked in as binaries you
+have to take on trust.
+
+---
+
+## Changelog
+
+[CHANGELOG.md](CHANGELOG.md). This is **1.0.0**.

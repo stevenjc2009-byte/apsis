@@ -1,0 +1,16 @@
+# Everything text stays LF in the repository AND in the working copy. This is a
+# devkitARM project: the sources are compiled by a toolchain running under MSYS2,
+# the asset pipeline is POSIX shell and Python, and Windows' default CRLF
+# conversion would rewrite every file on checkout for no benefit.
+* text=auto eol=lf
+
+# The generated asset blobs and the art they came from. Marked binary so git
+# never tries to translate or diff them.
+*.bin  binary
+*.png  binary
+*.wav  binary
+*.cia  binary
+*.3dsx binary
+*.smdh binary
+*.bnr  binary
+*.elf  binary

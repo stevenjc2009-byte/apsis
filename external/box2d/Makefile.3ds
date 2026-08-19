@@ -1,0 +1,51 @@
+# Box2D 2.4.1 → libbox2d.a for the Nintendo 3DS (ARM11 / devkitARM).
+#
+# Vendored for APSIS. Box2D has no OS dependencies — it is plain C++ with its own
+# allocator — so no source file needs excluding or patching for the 3DS.
+#
+# Build ONLY from devkitPro's MSYS2 bash:
+#   C:/devkitPro/msys2/usr/bin/bash.exe -lc 'cd /c/.../sfs/external/box2d && make -f Makefile.3ds'
+#
+# Flags mirror the main project's so the .a links cleanly: same architecture, same
+# hard-float ABI, same -mword-relocations. -fno-exceptions/-fno-rtti keep the
+# library out of the unwinder, which matters on a 64 MB console; Box2D never throws.
+
+ifeq ($(strip $(DEVKITARM)),)
+$(error DEVKITARM is not set — run this from devkitPro MSYS2 bash)
+endif
+
+CXX     := $(DEVKITARM)/bin/arm-none-eabi-g++
+AR      := $(DEVKITARM)/bin/arm-none-eabi-ar
+
+ARCH    := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
+
+CXXFLAGS := $(ARCH) -O3 -mword-relocations \
+            -ffunction-sections -fdata-sections \
+            -fno-exceptions -fno-rtti -std=gnu++17 \
+            -Wall -Wno-psabi \
+            -D__3DS__ -DNDEBUG \
+            -Iinclude -Isrc -I$(DEVKITPRO)/libctru/include
+
+BUILD   := build-3ds
+SOURCES := $(shell find src -name '*.cpp')
+OBJECTS := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SOURCES))
+
+# lib/ beside include/ so the main Makefile can just add external/box2d to LIBDIRS
+# and get both -I.../include and -L.../lib for free, exactly like $(CTRULIB).
+TARGET  := lib/libbox2d.a
+
+all: $(TARGET)
+
+$(TARGET): $(OBJECTS)
+	@mkdir -p $(dir $@)
+	@$(AR) rcs $@ $(OBJECTS)
+	@echo "built $@"
+
+$(BUILD)/%.o: src/%.cpp
+	@mkdir -p $(dir $@)
+	@$(CXX) $(CXXFLAGS) -c $< -o $@
+
+clean:
+	@rm -rf $(BUILD) lib
+
+.PHONY: all clean

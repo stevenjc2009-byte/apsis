@@ -1,0 +1,82 @@
+; APSIS — sprite vertex shader (PICA200 vertex assembly)
+;
+; This is the shader everything 2D in APSIS goes through: parts, terrain strips,
+; trajectory lines, plumes, UI. It does exactly one thing — transform a position by
+; one uniform matrix and pass a vertex colour straight to the fragment stage.
+;
+; It has to be this thin. The PICA200 has NO programmable fragment shader — only
+; fixed-function TEV combiners — so every shading effect in the game (the cylinder
+; ramp on a fuel tank, the day/night terminator, the atmosphere gradient) is baked
+; into a texture or carried in these vertex colours. There is nowhere else to put it.
+;
+; The vertex format was frozen in Phase 2.2 (see gfx/vertex.h) at 20 bytes:
+;     v0 = position  2 x float
+;     v1 = texcoord  2 x float
+;     v2 = colour    4 x unsigned byte, arriving as 0..255 — scaled here, see invbyte
+;
+; Position is 2D because this is a 2D game with the depth test disabled. The z that
+; the projection matrix needs is supplied HERE as a constant instead of being fetched
+; per vertex: every vertex in the Phase 1 spike carried the same hardcoded 0.5f, so
+; shipping it 4208 times a frame was pure bandwidth.
+;
+; Letting the attribute loader default the missing z to zero would ALSO have worked
+; arithmetically, but it changes the depth reaching the projection matrix and risks
+; silent clipping — a whole-screen failure that looks like a rendering bug. Using the
+; same 0.5 keeps the transformed result bit-for-bit identical to the 36-byte format
+; that the Phase 1 measurements were taken with.
+
+; Uniforms
+.fvec projection[4]
+
+; Constants
+.constf myconst(0.0, 1.0, -1.0, 0.5)
+.alias  zeros myconst.xxxx
+.alias  ones  myconst.yyyy
+
+; 1/255, for un-scaling the packed colour attribute.
+;
+; MEASURED, NOT ASSUMED. The PICA200 does NOT normalise GPU_UNSIGNED_BYTE vertex
+; attributes — a byte of 255 arrives at the vertex shader as 255.0, not as 1.0. This
+; was established by rendering: the first 20-byte build came out with every
+; vertex-coloured layer (atmosphere, stars, terrain, trajectory) pure white while every
+; TEXTURED layer (rocket, bands, plume) looked perfectly correct. That split is the
+; signature of a colour attribute saturating — the TEV clamps 255.0 to 1.0, so all four
+; channels become 1.0 and alpha becomes fully opaque.
+;
+; citro2d scales by 1/255 in its own shader for exactly this reason; the same thing is
+; done here. The cost is one vertex-shader multiply, which is free next to the 16 bytes
+; per vertex the packing saves.
+.constf invbyte(0.00392156862745, 0.00392156862745, 0.00392156862745, 0.00392156862745)
+
+; Outputs
+.out outpos position
+.out outtex texcoord0
+.out outclr color
+
+; Inputs
+.alias inpos v0
+.alias intex v1
+.alias inclr v2
+
+.proc main
+	; r0 = (inpos.xy, 0.5, 1.0)
+	; z is a shader constant, not a vertex attribute — see the header comment.
+	mov r0.xy, inpos
+	mov r0.z,  myconst.wwww
+	mov r0.w,  ones
+
+	; outpos = projection * r0
+	dp4 outpos.x, projection[0], r0
+	dp4 outpos.y, projection[1], r0
+	dp4 outpos.z, projection[2], r0
+	dp4 outpos.w, projection[3], r0
+
+	; texcoord passes through untouched. The colour is scaled from the 0..255 range
+	; the hardware delivers into the 0..1 range the TEV stage expects — see invbyte.
+	; All shading is baked into one or the other, because there is no fragment shader
+	; to do it in.
+	mov outtex, intex
+	mul outclr, invbyte, inclr
+
+	end
+.end
