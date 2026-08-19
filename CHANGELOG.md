@@ -4,6 +4,66 @@ All notable changes to APSIS. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] — 2026-08-19
+
+The first release ran on real hardware, and two things came back. Both are fixed
+here. Nothing else changed — no gameplay, no balance, no new content.
+
+### Fixed
+
+- **APSIS could hard-crash an Old 3DS.** Not the app — the console, on returning
+  to the title screen after a flight. One player's New 2DS XL ran 1.0.0 for an
+  hour without complaint while another's Old 3DS died the moment he pressed
+  START, and the difference between them turned out to be luck, not logic.
+
+  Every scene parsed `sprite.shbin` into its own `DVLB_s` and its own
+  `shaderProgram_s`, and freed both on exit. libctru's `shaderProgramFree` frees
+  `program->vertexShader` and **does not clear the field** — disassembled out of
+  the shipped 1.0.0 binary at `0x139d80`, there is no store of zero anywhere in
+  that function. citro3d meanwhile keeps its own pointer to the last program
+  bound and nothing clears that either, so the instant a scene exited, citro3d
+  held a pointer to freed heap — and the *next* scene's first `C3D_BindProgram`
+  walked `oldProg->vertexShader->dvle` straight through it.
+
+  Measured, from the crash dump off the console that died: data abort, DFSR
+  `0x05` (translation fault), **FAR `0x00000009`**, PC `0x00134D5C` — the
+  instruction `ldr ip, [ip, #8]` inside `C3D_BindProgram`, with `ip` holding the
+  value `1` that whatever was allocated after the free had left in the recycled
+  block. `titleDraw` and `main` sit under it on the stack, so it died on the
+  first frame drawn after the return to the title.
+
+  The fix is one vertex shader for the whole process, built in `screenInit` and
+  torn down in `screenExit`, bound by all four scenes. With a single address,
+  `C3D_BindProgram`'s `oldProg != program` test is never true after the first
+  bind and the path that does the walking is never entered. It also deletes
+  three redundant DVLBs, since all four scenes were parsing the identical shader.
+
+  Nulling the freed pointer would **not** have fixed it: the only null check in
+  that path guards the program pointer, not the shader instance behind it, so a
+  nulled `vertexShader` would have moved the same crash from address 9 to
+  address 0.
+
+- **The tutorial text was hard to read against the sky.** The prompts in the
+  top-left of the flight screen were drawn straight onto daylight blue.
+  Measured off a native-resolution frame: glyph `(200,208,223)` on sky
+  `(88,136,205)` is **2.33:1**, well under the 4.5:1 that body text needs, and no
+  colour-only change reaches it — pure white on that sky is still only 3.0:1.
+  The prompts now sit on a dark backing panel. Re-measured on the same frame:
+  **10.89:1**. It costs six vertices and one draw call, and no extra texture
+  bind.
+
+### Known
+
+- **The Old 3DS crash cannot be reproduced on demand.** It is a read of recycled
+  heap, so whether it faults depends on what the allocator happened to put there
+  — which is why a New 2DS XL survived it and why Azahar never caught it. The fix
+  is therefore proven by construction and by a no-regression soak, not by a
+  red-then-green test. Only real hardware can close it.
+
+- **52 FPS on a New 2DS XL**, stable — about 19.2 ms of work against the 13.0 ms
+  budget. Left undiagnosed in this release, deliberately. The per-frame CPU/GPU
+  split is on the SD card at `sdmc:/apsis/frames.csv` for whoever chases it.
+
 ## [1.0.0] — 2026-08-19
 
 The first release. Build a rocket part by part, launch it, and fly patched-conic
@@ -118,4 +178,5 @@ checks (H1–H50) that a real console still has to answer.
 
 - The editor has one craft slot, not named slots.
 
+[1.0.1]: https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.0.1
 [1.0.0]: https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.0.0

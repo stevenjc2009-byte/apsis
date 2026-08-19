@@ -45,6 +45,16 @@ void screenExit(void);
 // The top render target, for code that needs to bind it directly.
 C3D_RenderTarget *screenTop(void);
 
+// THE ONE VERTEX SHADER. Every scene binds this and no scene owns one.
+//
+// Valid from screenInit to screenExit. Scenes must NOT call shaderProgramFree on it —
+// a scene that frees its shader and lets the next scene bind a different one is exactly
+// the use-after-free that crashed a real Old 3DS on v1.0.0; screen.c has the dump.
+//
+// The projection uniform lives on it, so a scene wanting the location asks for
+// shaderInstanceGetUniformLocation(screenShader()->vertexShader, "projection").
+shaderProgram_s *screenShader(void);
+
 // ---------------------------------------------------------------------------
 // THE BOTTOM SCREEN AS A RENDER TARGET (Phase 7.1)
 //

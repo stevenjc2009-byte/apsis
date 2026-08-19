@@ -51,7 +51,6 @@
 #include "sim/viewport.h"
 #include "sim/warp.h"
 #include "sim/worldsave.h"
-#include "sprite_shbin.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -190,6 +189,31 @@
 #define TUT_SHADOW_DX     1.0f
 #define TUT_SHADOW_DY     1.0f
 
+// 1.0.1. A SOLID BACKING PANEL UNDER THE LINE, because the shadow above was not enough.
+//
+// He read it on a real console — "some text is slightly unreadable when launching the
+// rocket in the top left" — and the measurement agrees. Sampled off a NATIVE-resolution
+// frame, which is the only scale at which this is visible at all: the daytime sky at
+// launch altitude is (88, 136, 205), and the STAR line as it actually RESOLVES — 1 px
+// strokes in a 6x8 cell, blended with the sky on either side of them — is
+// (159, 177, 203). That is a contrast ratio of **1.65:1**, against 4.5:1 for readable
+// body text and 3:1 even for large text. The 1 px shadow measures 2.03:1 against the
+// same sky, so it was not carrying it either.
+//
+// Note what the measurement RULES OUT. Pure STAR (#E8F0FF) on that sky is only 3.0:1
+// BEFORE any blending, so no amount of outlining, thickening or scaling up in STAR can
+// reach 4.5:1 — the background has to go. VOID behind STAR is about 18:1, and unlike a
+// colour-only fix it is independent of altitude, terrain and time of day.
+//
+// It costs SIX VERTICES and one draw call, and NO extra texture bind: it is drawn from
+// the atlas's flat-white cell while the atlas is still bound, after the parts layer and
+// before textBind. The alternative was an 8-way dark outline, which would have cost eight
+// extra passes over every glyph — the wrong trade on hardware already running at 19.2 ms.
+#define TUT_PANEL_PAD_X   3.0f
+#define TUT_PANEL_PAD_Y   2.0f
+#define TUT_PANEL_ALPHA   0.85f
+#define TUT_PANEL_VERTS   6
+
 // 12.3. THE PAUSE MENU — the fix for "there is no way to save without leaving".
 //
 // It is on START, and START used to quit outright (main.c). That is not a control being
@@ -225,7 +249,7 @@
 
 #define MAX_VERTS (2 * MAX_RUNGS + STAR_MAX_VERTS + PART_MAX_VERTS + PLUME_MAX_VERTS \
                    + TRAJ_MAX_VERTS + NODE_MAX_VERTS + MAP_MAX_VERTS \
-                   + TUT_MAX_VERTS + PAUSE_MAX_VERTS + 6)
+                   + TUT_MAX_VERTS + TUT_PANEL_VERTS + PAUSE_MAX_VERTS + 6)
 
 #define CIRCLE_FULL 150.0   // circle pad reading at full deflection, approximately
 
@@ -243,8 +267,6 @@ static double groundRadiusAt(const void *ctx, double angle)
 	return terrainRadiusAt((const Terrain *)ctx, angle);
 }
 
-static DVLB_s         *s_dvlb;
-static shaderProgram_s s_program;
 static int             s_locProjection;
 
 static Vertex *s_vbo;
@@ -2078,14 +2100,10 @@ static bool applyWorld(const WorldSave *w)
 
 bool worldInit(void)
 {
-	s_dvlb = DVLB_ParseFile((u32 *)sprite_shbin, sprite_shbin_size);
-	if (!s_dvlb)
-		return false;
-
-	shaderProgramInit(&s_program);
-	shaderProgramSetVsh(&s_program, &s_dvlb->DVLE[0]);
+	// 1.0.1. The shader belongs to screen.c and outlives every scene — see screenShader
+	// in gfx/screen.h for the Old 3DS crash that came of each scene owning its own.
 	s_locProjection =
-		shaderInstanceGetUniformLocation(s_program.vertexShader, "projection");
+		shaderInstanceGetUniformLocation(screenShader()->vertexShader, "projection");
 	if (s_locProjection < 0)
 		return false;
 
@@ -3569,7 +3587,7 @@ void worldUpdate(float dt)
 
 void worldDraw(void)
 {
-	C3D_BindProgram(&s_program);
+	C3D_BindProgram(screenShader());
 
 	C3D_AttrInfo *attr = C3D_GetAttrInfo();
 	vertexDeclareAttrs(attr);
@@ -4097,13 +4115,56 @@ void worldDraw(void)
 	// TUT_DONE, so a veteran's frame does not bind the font sheet, does not build a vertex
 	// and does not issue the call.
 	{
-		const unsigned tutFirst = s_used;
-		unsigned       cells    = 0;   // glyph cells drawn, weighted by each line's scale
-
 		// 12.3. The pause menu REPLACES the tutorial line rather than sharing the screen
 		// with it. Both are prompts, both are drawn in the same font, and a first-launch
 		// player who opens the menu would otherwise be reading two of them at once.
 		const char *tut = s_paused ? NULL : tutorialText(&s_tut);
+
+		// 1.0.1. THE BACKING PANEL, and it goes out BEFORE the font is bound.
+		//
+		// The atlas is still the bound texture at this point — textBind is the next thing
+		// that happens — so this quad rides the existing bind and costs one draw call and
+		// nothing else. It is sized from textWidth rather than from TUT_TEXT_MAX so that a
+		// short prompt does not get a panel three times its length. See TUT_PANEL_PAD_X
+		// for the contrast measurement that makes this necessary at all.
+		if (tut) {
+			const unsigned panelFirst = s_used;
+
+			float pu0, pv0, pu1, pv1;
+			atlasCellUV(ATLAS_WHITE, &pu0, &pv0, &pu1, &pv1);
+
+			const float px0 = TUT_TEXT_X - TUT_PANEL_PAD_X;
+			const float px1 = TUT_TEXT_X + textWidth(tut, (float)TUT_TEXT_SCALE)
+			                  + TUT_PANEL_PAD_X;
+
+			// gfx/text.c does this same flip once per line: y is measured DOWN from the
+			// top of the screen for layout, and the GPU wants it up. A rect's top edge is
+			// therefore the larger GPU y.
+			const float py1 = (float)APSIS_TOP_H - (TUT_TEXT_Y - TUT_PANEL_PAD_Y);
+			const float py0 = (float)APSIS_TOP_H
+			                  - (TUT_TEXT_Y + (float)textHeight((float)TUT_TEXT_SCALE)
+			                     + TUT_PANEL_PAD_Y);
+
+			// VOID, BRANDING.md, at TUT_PANEL_ALPHA so the sky still shows through enough
+			// to read as an overlay rather than a hole cut in the world.
+			push(px0, py0, pu0, pv0, 0.024f, 0.039f, 0.078f, TUT_PANEL_ALPHA);
+			push(px1, py0, pu1, pv0, 0.024f, 0.039f, 0.078f, TUT_PANEL_ALPHA);
+			push(px1, py1, pu1, pv1, 0.024f, 0.039f, 0.078f, TUT_PANEL_ALPHA);
+			push(px0, py0, pu0, pv0, 0.024f, 0.039f, 0.078f, TUT_PANEL_ALPHA);
+			push(px1, py1, pu1, pv1, 0.024f, 0.039f, 0.078f, TUT_PANEL_ALPHA);
+			push(px0, py1, pu0, pv1, 0.024f, 0.039f, 0.078f, TUT_PANEL_ALPHA);
+
+			const unsigned panelCount = s_used - panelFirst;
+			if (panelCount) {
+				C3D_DrawArrays(GPU_TRIANGLES, panelFirst, panelCount);
+				metricsCountDrawLayer(MET_LAYER_UI, panelCount,
+				                      (unsigned)((px1 - px0) * (py1 - py0)));
+			}
+		}
+
+		const unsigned tutFirst = s_used;
+		unsigned       cells    = 0;   // glyph cells drawn, weighted by each line's scale
+
 		if (tut) {
 			// Shadow FIRST, text over it — painter's algorithm, see TUT_SHADOW_DX.
 			s_used += (unsigned)textDraw(tut,
@@ -4724,11 +4785,6 @@ void worldExit(void)
 	}
 	textExit();
 	atlasExit();
-	shaderProgramFree(&s_program);
-	if (s_dvlb) {
-		DVLB_Free(s_dvlb);
-		s_dvlb = NULL;
-	}
 }
 
 double   worldAltitudeM(void)      { return cameraRadius(&s_cam) - PRIMARY_R; }

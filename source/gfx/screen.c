@@ -3,6 +3,7 @@
 #include <stdio.h>
 
 #include "debug/metrics.h"
+#include "sprite_shbin.h"
 
 #define DISPLAY_TRANSFER_FLAGS                                                     \
 	(GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
@@ -13,6 +14,38 @@
 static C3D_RenderTarget *s_top;
 static C3D_RenderTarget *s_bottom;   // 7.1 — NULL unless a scene asked for it
 static PrintConsole      s_console;
+
+// ONE VERTEX SHADER FOR THE WHOLE PROCESS, and it is a crash fix, not a tidy-up.
+//
+// Every scene used to parse sprite.shbin into its own DVLB and own shaderProgram_s, and
+// free both on exit. libctru's shaderProgramFree frees program->vertexShader and DOES NOT
+// clear the field — disassembled out of the shipped v1.0.0 binary at 0x139d80, there is no
+// store of zero anywhere in that function. citro3d meanwhile keeps its own pointer to the
+// last program bound (__C3D_Context.program) and nothing clears that either. So the moment
+// a scene exited, citro3d was holding a pointer to a shaderProgram_s whose vertexShader
+// pointed at freed heap, and the NEXT scene's first C3D_BindProgram walked
+// oldProg->vertexShader->dvle straight through it to compare output maps.
+//
+// MEASURED, on a real Old 3DS, in crash_dump_00000026.dmp: data abort, dfsr 0x05
+// (translation fault), FAR 0x00000009, pc 0x00134D5C — the instruction `ldr ip, [ip, #8]`
+// inside C3D_BindProgram with ip = 1, a value left in the recycled block by whatever was
+// allocated after the free. titleDraw and main sit under it on the stack, so it died on
+// the first frame drawn after returning to the title screen. A New 2DS XL ran the same
+// build fine: the read is of recycled heap and the two consoles lay their heaps out
+// differently, so it is survivable on one and fatal on the other. That is also why Azahar
+// never caught it — the same key sequence there returns to the title without complaint.
+//
+// One program for everyone fixes it at the root: with a single address, C3D_BindProgram's
+// `oldProg != program` test is never true after the first bind and the compare path that
+// does the walking is never entered. All four scenes were parsing the identical
+// sprite.shbin anyway, so this also deletes three redundant DVLBs.
+//
+// NULLING THE POINTER AFTER THE FREE IS NOT A FIX, and the disassembly is why: the only
+// null check in that path is `cmp oldProg, #0` at 0x00134d2c, which guards the program
+// pointer and not the instance behind it. 0x00134d54 does `ldr ip, [lr]` unguarded. A
+// nulled vertexShader would simply move the same crash from address 9 to address 0.
+static DVLB_s         *s_shaderDvlb;
+static shaderProgram_s s_shaderProgram;
 
 // C20 (7.5). Frames of bottom-screen redraw still owed. Two per change, because the panel
 // has two framebuffers — the header has the full argument. It starts at 2 rather than 0 so
@@ -28,6 +61,8 @@ unsigned screenBottomSkips(void) { return s_bottomSkips; }
 
 C3D_RenderTarget *screenTop(void)    { return s_top; }
 C3D_RenderTarget *screenBottom(void) { return s_bottom; }
+
+shaderProgram_s *screenShader(void) { return &s_shaderProgram; }
 
 bool screenInit(void)
 {
@@ -45,6 +80,16 @@ bool screenInit(void)
 		return false;
 
 	C3D_RenderTargetSetOutput(s_top, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+
+	// Built once here and torn down once in screenExit, so that it outlives every scene
+	// that binds it. See the s_shaderProgram comment for the crash this is fixing.
+	s_shaderDvlb = DVLB_ParseFile((u32 *)sprite_shbin, sprite_shbin_size);
+	if (!s_shaderDvlb)
+		return false;
+
+	shaderProgramInit(&s_shaderProgram);
+	if (shaderProgramSetVsh(&s_shaderProgram, &s_shaderDvlb->DVLE[0]) < 0)
+		return false;
 
 	// The bottom screen is a text console, not a C3D target. Because of that it
 	// would never be swapped by C3D_FrameEnd; single-buffering it removes the
@@ -172,6 +217,17 @@ void screenExit(void)
 		C3D_RenderTargetDelete(s_top);
 		s_top = NULL;
 	}
+
+	// Freed here and nowhere else, AFTER the last scene has exited and BEFORE C3D_Fini —
+	// the whole point of hoisting it out of the scenes is that nothing can bind it again
+	// once it is gone. Process teardown follows immediately, so citro3d's stale
+	// __C3D_Context.program pointer never gets a chance to be walked.
+	shaderProgramFree(&s_shaderProgram);
+	if (s_shaderDvlb) {
+		DVLB_Free(s_shaderDvlb);
+		s_shaderDvlb = NULL;
+	}
+
 	C3D_Fini();
 	gfxExit();
 }

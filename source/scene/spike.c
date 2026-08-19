@@ -11,7 +11,6 @@
 #include "gfx/screen.h"
 #include "gfx/vertex.h"
 #include "phys/b2c.h"
-#include "sprite_shbin.h"
 
 // ---------------------------------------------------------------------------
 // Scene constants. Every one of these comes from PLAN.md step 1.1 except
@@ -63,8 +62,6 @@
 // directly rather than declaring its own. It shrank from 36 bytes to 20 between the
 // Phase 1 measurements and now; the numbers in the vault are labelled with which.
 
-static DVLB_s         *s_dvlb;
-static shaderProgram_s s_program;
 static int             s_locProjection;
 
 static Vertex *s_vbo;
@@ -182,15 +179,10 @@ static void quadRot(float cx, float cy, float halfW, float halfH, float sinA,
 
 bool spikeInit(void)
 {
-	s_dvlb = DVLB_ParseFile((u32 *)sprite_shbin, sprite_shbin_size);
-	if (!s_dvlb)
-		return false;
-
-	shaderProgramInit(&s_program);
-	shaderProgramSetVsh(&s_program, &s_dvlb->DVLE[0]);
-
+	// 1.0.1. The shader belongs to screen.c and outlives every scene — see screenShader
+	// in gfx/screen.h for the Old 3DS crash that came of each scene owning its own.
 	s_locProjection =
-		shaderInstanceGetUniformLocation(s_program.vertexShader, "projection");
+		shaderInstanceGetUniformLocation(screenShader()->vertexShader, "projection");
 	if (s_locProjection < 0)
 		return false;
 
@@ -304,7 +296,7 @@ void spikeUpdate(float dt)
 
 void spikeDraw(void)
 {
-	C3D_BindProgram(&s_program);
+	C3D_BindProgram(screenShader());
 
 	C3D_AttrInfo *attr = C3D_GetAttrInfo();
 	vertexDeclareAttrs(attr);
@@ -561,9 +553,4 @@ void spikeExit(void)
 		s_vbo = NULL;
 	}
 	atlasExit();
-	shaderProgramFree(&s_program);
-	if (s_dvlb) {
-		DVLB_Free(s_dvlb);
-		s_dvlb = NULL;
-	}
 }

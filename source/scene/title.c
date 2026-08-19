@@ -13,7 +13,6 @@
 #include "gfx/text.h"
 #include "gfx/vertex.h"
 
-#include "sprite_shbin.h"
 
 // Background stars, the wordmark, the subtitle, three menu rows and the hint line.
 // Worst case is 96 star quads plus about 70 glyph quads plus 4 panel quads — 1,020
@@ -71,8 +70,6 @@ static const TitleChoice s_menuChoice[MENU_COUNT] = {
 	TITLE_FLY, TITLE_BUILD, TITLE_QUIT
 };
 
-static DVLB_s         *s_dvlb;
-static shaderProgram_s s_program;
 static int             s_locProjection;
 
 static Vertex *s_vbo;
@@ -161,15 +158,10 @@ static void pushBackdrop(void)
 
 bool titleInit(void)
 {
-	s_dvlb = DVLB_ParseFile((u32 *)sprite_shbin, sprite_shbin_size);
-	if (!s_dvlb)
-		return false;
-
-	shaderProgramInit(&s_program);
-	shaderProgramSetVsh(&s_program, &s_dvlb->DVLE[0]);
-
+	// 1.0.1. The shader belongs to screen.c and outlives every scene — see screenShader
+	// in gfx/screen.h for the Old 3DS crash that came of each scene owning its own.
 	s_locProjection =
-		shaderInstanceGetUniformLocation(s_program.vertexShader, "projection");
+		shaderInstanceGetUniformLocation(screenShader()->vertexShader, "projection");
 	if (s_locProjection < 0)
 		return false;
 
@@ -210,11 +202,6 @@ void titleExit(void)
 	}
 	textExit();
 	atlasExit();
-	shaderProgramFree(&s_program);
-	if (s_dvlb) {
-		DVLB_Free(s_dvlb);
-		s_dvlb = NULL;
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -268,7 +255,7 @@ TitleChoice titleChoice(void)
 
 void titleDraw(void)
 {
-	C3D_BindProgram(&s_program);
+	C3D_BindProgram(screenShader());
 
 	C3D_AttrInfo *attr = C3D_GetAttrInfo();
 	vertexDeclareAttrs(attr);
