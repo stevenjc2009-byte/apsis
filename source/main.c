@@ -229,9 +229,12 @@ int main(void)
 
 		// The editor owns the bottom screen, so it has no console to print on. Every
 		// printf below is gated on this rather than on `!editor` directly, because what
-		// the gate is actually about is whether a console exists. The title screen keeps
-		// the console: it draws on the TOP screen only and has nothing worth giving the
-		// instrument up for (scene/title.h says why).
+		// the gate is actually about is whether a console exists. The title takes the
+		// bottom target too since 13.x, but keeps the flag: its banner and CSV status
+		// lines are one-shots printed around titleInit, and nothing may print on a
+		// schedule once that target exists - the loop therefore gates metricsPrint on
+		// !title, because a recurring print would land in an orphaned framebuffer
+		// pointer (see the call site).
 		const bool console = !editor;
 
 		printf("\x1b[2J");
@@ -775,11 +778,19 @@ int main(void)
 			screenEndFrame();
 			metricsEndFrame();
 
-			// metricsPrint writes to the console; the editor does not have one. The metric
-			// itself still runs — metricsBeginFrame/EndFrame above are what fill the CSV, and
-			// they are unconditional — so the editor is measured exactly as every other scene
-			// is, just not displayed.
-			if (console)
+			// metricsPrint writes to the console; the editor does not have one, and since
+			// 13.x neither has the title. screenInitBottomTarget re-enabled bottom double
+			// buffering, which orphans the framebuffer pointer consoleInit had cached
+			// (libctru keeps it as a plain u16* and never re-queries) - printing here now
+			// paints changed digits straight into whichever of the two live LCD buffers
+			// that pointer still names. When that happens to be the buffer being scanned
+			// out, stray console glyphs flash on the menu for a frame or two until its
+			// next display transfer wipes them: the periodic bottom-only menu glitch,
+			// invisible under Azahar's present-on-swap model and caught only by real
+			// scanout. The metric itself still runs - metricsBeginFrame/EndFrame above are
+			// what fill the CSV, and they are unconditional - so the title and editor are
+			// measured exactly as every other scene is, just not displayed.
+			if (console && !title)
 				metricsPrint();
 		}
 
