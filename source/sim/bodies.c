@@ -38,6 +38,18 @@
 // for Mars. That is the number that decides whether an atmosphere kills you or is barely
 // there, and it is the only honest way to make Mars feel like Mars — see the note on
 // `atmo_rho0` in aero.c.
+//
+// GAS GIANTS (P8) — the fields exist, the rows do not yet. `star`, `gas`, `cloud_top` and
+// `kill_radius` are live in sim/celestial_rules.h and fully host-tested, but no row in THIS
+// table is gas-classed: PLAN.md:19-20 scoped the launch system to "inner system + moons",
+// and appending Jupiter or Saturn is a content change with a save-format consequence —
+// worldsave.c's mission line writes exactly BODIES_COUNT earned[] bytes — so it waits for
+// the phase that owns it, per the append-only rule on the enum in bodies.h. When they are
+// added, the sane values are already decided: cloud tops at the reference radius plus
+// APSIS_KM(300) of haze (Jupiter's real cloud decks sit within a few hundred kilometres of
+// the 1-bar level), crush at the reference radius itself — reach the "surface" and pressure
+// has you — and an atmosphere whose height reaches the cloud tops with a rho0 in the tens,
+// which is what makes the pass-through drag heavy without any new force code.
 // ---------------------------------------------------------------------------------------
 
 static const BodyDef s_bodies[BODIES_COUNT] = {
@@ -48,6 +60,15 @@ static const BodyDef s_bodies[BODIES_COUNT] = {
 		// body with no height field would need a special case in every caller, and a
 		// special case that exists to serve one row is more expensive than the row.
 		.radius = APSIS_KM(695700.0), .surface_g = 274.0, .seed = 0xa5a5f00du,
+		// P8. THE SUN KILL. Everything inside twice the photospheric radius is destroyed
+		// within about two seconds, shields regardless — see celestial_rules.h for why
+		// this is not the heat model's business. The radius is a GAMEPLAY number and is
+		// written as a multiple of the row above it rather than dressed up as data: real
+		// coronal temperatures reach lethal-for-matter well inside a few solar radii, but
+		// no almanac prints "the radius at which a rocket dies", so the honest form is
+		// the multiple and the reason it was chosen.
+		.star = true,
+		.kill_radius = APSIS_KM(695700.0) * 2.0,
 	},
 
 	// ---- planets, in order out from the Sun ---------------------------------------

@@ -30,6 +30,7 @@
 #define KEY_LAND    "land"
 #define KEY_HEAT    "heat"
 #define KEY_FUEL    "fuel"
+#define KEY_LINK    "link"
 
 // Which of a body's four sub-records have been seen. A body is not complete until all of
 // them have, and the parser refuses a file where one is missing — a body restored with its
@@ -91,6 +92,20 @@ static bool consistent(const WorldSave *w)
 		return false;
 	if (w->mission.total < 0)
 		return false;
+
+	// P7. Links are optional (a pre-docking save has none), but a PRESENT link must name
+	// real craft slots in canonical order — the parser stores what it reads and world.c
+	// dereferences it, so an out-of-range or swapped pair is caught here rather than at
+	// the frame a port lookup walks off the part array.
+	if (w->link_count < 0 || w->link_count > WORLDSAVE_LINK_MAX)
+		return false;
+	for (int i = 0; i < w->link_count; i++) {
+		const int lo = w->link[i].a_slot, hi = w->link[i].b_slot;
+		if (lo < 0 || hi < 0 || lo >= CRAFT_PART_MAX || hi >= CRAFT_PART_MAX)
+			return false;
+		if (lo >= hi)
+			return false;
+	}
 
 	for (int i = 0; i < w->body_count; i++) {
 		if (w->body[i].fuel_count < 0 || w->body[i].fuel_count > CRAFT_PART_MAX)
@@ -213,6 +228,14 @@ int worldSaveWrite(const WorldSave *w, const Craft *c, char *out, size_t cap)
 				return -1;
 		}
 		if (!put(&at, &left, "\n"))
+			return -1;
+	}
+
+	// P7. The docked-port pairs, after the bodies (they are per-craft facts, not per-body
+	// ones) and before the embedded craft. Absent entirely when there are none, which is
+	// what keeps a pre-docking save byte-identical to what 8.6 would have written.
+	for (int i = 0; i < w->link_count; i++) {
+		if (!put(&at, &left, KEY_LINK " %d %d\n", w->link[i].a_slot, w->link[i].b_slot))
 			return -1;
 	}
 
@@ -600,7 +623,14 @@ bool worldSaveParse(WorldSave *w, Craft *c, const PartTable *table,
 			FIELD_U(body);
 			FIELD_U(flag);
 			END_OF_LINE();
-			if (body >= BODIES_COUNT || flag > MISSION_ALL) {
+			// P8. A ring flag is either one achievement bit (<= MISSION_ALL) or exactly
+			// one death tag from celestial_rules.h — the 0x10.. band above the achievement
+			// space, chosen so this stays a single range test. Anything else is a value
+			// no version of the game ever wrote, and loading it would be inventing an
+			// event nobody recorded.
+			if (body >= BODIES_COUNT ||
+			    (flag > MISSION_ALL &&
+			     (flag < MISSION_DEATH_SOLAR || flag > MISSION_DEATH_CRUSH))) {
 				fail(err, line, "mission log entry out of range");
 				goto bad;
 			}
@@ -696,6 +726,24 @@ bool worldSaveParse(WorldSave *w, Craft *c, const PartTable *table,
 				FIELD_F(b->fuel[s]);
 			END_OF_LINE();
 			got |= GOT_FUEL;
+
+		} else if (strcmp(tok, KEY_LINK) == 0) {
+			// P7. Optional lines, so no GOT bit guards them — but the header must be
+			// complete first, because that is where the format's other sections start
+			// taking facts, and a link before `time` would be a file written by nothing.
+			if ((seen & HDR_ALL) != HDR_ALL) {
+				fail(err, line, "link before the world header is complete");
+				goto bad;
+			}
+			if (w->link_count >= WORLDSAVE_LINK_MAX) {
+				fail(err, line, "more docked links than the cap holds");
+				goto bad;
+			}
+			WorldSaveLink *l = &w->link[w->link_count];
+			FIELD_I(l->a_slot);
+			FIELD_I(l->b_slot);
+			END_OF_LINE();
+			w->link_count++;
 
 		} else {
 			fail(err, line, "unknown key");

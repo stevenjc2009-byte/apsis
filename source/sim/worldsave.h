@@ -119,12 +119,27 @@
 // The most craft bodies a save can hold.
 //
 // This is scene/world.c's WORLD_BODY_MAX (the C16 debris budget, 8) stated where a host test
-// can see it — sim/ cannot include scene/. It is therefore a number in two places, which is
+// can see it �?" sim/ cannot include scene/. It is therefore a number in two places, which is
 // exactly the shape of bug craftfile.h's CRAFTFILE_MAX_BYTES note is about, so world.c carries
 // a _Static_assert that its own cap is not larger than this one. A save format that silently
 // cannot hold the bodies the scene can create would only ever fail on the run where the player
 // blew their rocket into the most pieces.
 #define WORLDSAVE_BODY_MAX 8
+
+// P7. The most docked-port links a save can hold. One link per docked PAIR of ports; the
+// figure is DOCK_LINK_MAX's twin for the same reason WORLDSAVE_BODY_MAX is WORLD_BODY_MAX's
+// — sim/ cannot see scene/, so the cap is restated where the format lives and world.c
+// static-asserts the two agree.
+#define WORLDSAVE_LINK_MAX 8
+
+// P7. One docked pair, by craft slot. Slots rather than bodies because a link outlives the
+// body layout: after a weld both ports sit in ONE body, and what must survive the save is
+// "these two ports are docked to each other", which is a fact about parts. Written with the
+// lower slot first (docking.c canonicalises) so the text form has one spelling.
+typedef struct {
+	int a_slot;
+	int b_slot;
+} WorldSaveLink;
 
 // One craft body: where it is, what it is doing, and which of the three simulation modes it is
 // in (Box2D, 6.1 rails, or 8.3 parked).
@@ -179,6 +194,13 @@ typedef struct {
 	int soi_enters, soi_exits;
 	int despawns, switches, breaks_gone;
 
+	// P7. The docked-port pairs. Optional section: a save from before docking existed has
+	// no `link` lines and parses with link_count 0, which is the islands precedent for an
+	// additive key — old files load unchanged, and a NEW file in an OLD build fails loudly
+	// at "unknown key" rather than loading with its docks silently missing.
+	int           link_count;
+	WorldSaveLink link[WORLDSAVE_LINK_MAX];
+
 	WorldSaveBody body[WORLDSAVE_BODY_MAX];
 } WorldSave;
 
@@ -188,12 +210,14 @@ typedef struct {
 //
 // Per body: five lines of at most ~512 bytes (a `%.17g` double is 24 characters and the widest
 // line carries ten of them), plus a fuel line of CRAFT_PART_MAX numbers at 16 bytes each. Plus
-// the whole craft file, plus 2 KB for the header, the mission ring and the node.
+// the whole craft file, plus 2 KB for the header, the mission ring and the node — and the
+// P7 link lines, at ~24 bytes each against a 32-byte budget so the arithmetic stays honest.
 //
-// ⚠ At the current caps this is about 46 KB. It does NOT belong on the stack — the 3DS main
+// �s� At the current caps this is about 46 KB. It does NOT belong on the stack �?" the 3DS main
 // thread gets 32 KB. Callers on the device must hold it in .bss, and scene/worldstore.c does.
 #define WORLDSAVE_MAX_BYTES \
-	(WORLDSAVE_BODY_MAX * (512 + CRAFT_PART_MAX * 16) + CRAFTFILE_MAX_BYTES + 2048)
+	(WORLDSAVE_BODY_MAX * (512 + CRAFT_PART_MAX * 16) + CRAFTFILE_MAX_BYTES + \
+	 WORLDSAVE_LINK_MAX * 32 + 2048)
 
 // Where a parse gave up and why. The same shape as CraftFileError and sim/part.h's
 // PartParseError, so a caller that already knows how to report one does not have to learn a

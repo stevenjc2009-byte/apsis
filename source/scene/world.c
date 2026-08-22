@@ -29,6 +29,7 @@
 #include "sim/atmosphere.h"
 #include "sim/bodies.h"
 #include "sim/camera.h"
+#include "sim/celestial_rules.h"   // CELESTIAL RULES (P8): sun kill, gas crush
 #include "sim/craft.h"
 #include "sim/daynight.h"
 #include "sim/debris.h"
@@ -167,6 +168,12 @@
 // TWICE, because the line is drawn twice — a shadow pass and then the text. See TUT_SHADOW_*
 // below for why, and worldDraw for the two textDraw calls that spend this.
 #define TUT_MAX_VERTS     (TUT_TEXT_MAX * 6 * 2)
+
+// TRAJECTORY MARKERS (P8). The Ap/Pe/SOI labels ride the SAME font span as the
+// tutorial line, so the span's budget has to name them: worst case is the ap and
+// pe strings at their full 15-glyph buffer limit plus the one-glyph SOI hand-off
+// letter, each drawn TWICE like the tutorial text — a shadow pass, then the fill.
+#define MARKER_LABEL_MAX_VERTS ((15 + 15 + 1) * 2 * 6)
 
 // Top-left of the top screen, at 1x. LEFT because that is the half the rocket is not in
 // at launch — it lifts off from the middle of the screen and the camera keeps it there —
@@ -642,6 +649,13 @@ static bool  s_nodeOk;
 static Orbit s_nodeOrbit;
 
 static const TrajStyle s_nodeStyle = { 1.5f, 0.98f, 0.62f, 0.16f, 0.90f, 0.30f };
+
+// TRAJECTORY MARKERS (P8). The conic's annotations, computed on the frame they are
+// drawn: the pure geometry lands in s_mk (sim/trajectory.c) and what survived
+// projection in s_mkScr (gfx/trajdraw.c), whose labels ride the font pass below.
+// No history is kept between frames — a hyperbola must not inherit an ellipse's Ap.
+static TrajMarkers      s_mk;
+static TrajMarkerScreen s_mkScr;
 
 // Touch-drag scaling. A full-width drag of the 320 px touch screen is NODE_DV_FULL m/s of
 // prograde change: 200 m/s is about a fifth of what it takes to circularise from this
@@ -2424,6 +2438,94 @@ static float warpedDt(float dt)
 	return (float)warpAdvance(s_warpLevel, (double)dt);
 }
 
+// -------------------------------------------------------------------------------
+// CELESTIAL RULES (P8). The Sun kill and the gas-giant crush, applied per body per
+// frame. The verdicts are sim/celestial_rules.h's, pure and host-tested; this block
+// only executes them, through the destruction machinery 8.4 already owns.
+//
+// WHY THE HEAT STATE CARRIES THE VERDICT. A burn-up here is not a temperature — near
+// the Sun there is no air for heating.h's drag-power balance to measure, and inside a
+// giant the killer is pressure, not heat — but it DESTROYS like a burn-up: one join
+// off the attachment tree per frame until nothing is left standing, debris rules and
+// despawn and all. So the rule latches `s_heat[].failed`, the same bit HEAT_BURNUP
+// sets, raises the same `s_heatBreak` handshake, and counts in the same `s_burnups`.
+// breakJoints' post-cut reset of `failed` (see 8.4 there) is what turns the latch into
+// a cascade: each cut re-arms it below, so a craft inside the zone sheds one part per
+// frame — sixty joins a second, which puts any craft buildable today under half a
+// second and even a full 160-slot worst case at 2.7 s, the "~2 s regardless of
+// shields" the spec asks for.
+//
+// THE LATCH IS ALSO THE ACCOUNTING EDGE. `s_burnups` and the mission-log death line
+// are written ONCE per entry into a kill zone — on the frame `failed` first sticks —
+// and never again while the body stays doomed. Without that edge a lone tank sitting
+// in the photosphere would tick the counter once a frame for ever; with it, the
+// counter reads destruction EPISODES, which is what main.c's row-29 note says it
+// counts. The bit never clears afterwards, matching heating.h's own "failed stays
+// set": a craft the Sun has begun to kill does not get better by leaving.
+//
+// RAILS ARE RELEASED FIRST, deliberately. breakJoints skips rails bodies — they have
+// no solver, so they have no joins to report — and a craft coasting into the Sun on
+// its conic would otherwise sail through the kill zone untouchable. Dropping out of
+// rails hands the exact state back to Box2D (railsRelease), the body becomes stepped,
+// and the cascade reaches it the same frame. It costs an s_releases tally, which is
+// honest: the craft DID leave rails.
+// -------------------------------------------------------------------------------
+static void celestialRuleApply(int b, wvec2 r_about_primary)
+{
+	const BodyDef *here = bodiesGet(s_primary);
+
+	// Two questions, asked in the order they can fire. The primary's own rule first:
+	// a gas giant must be the primary before anything can be inside it (its SOI is
+	// millions of kilometres across against cloud tops a few hundred kilometres
+	// high), and when the primary IS the Sun this branch already covers the dive.
+	CelestDeath how   = here ? celestialRule(here, wvLen(r_about_primary))
+	                         : CELEST_DEATH_NONE;
+	int         where = s_primary;
+
+	// Then the Sun's, whatever the primary is: a craft falling sunward from Earth is
+	// still about Earth when it crosses the thermal radius. The Sun is the ROOT of
+	// the system, so its position is the root frame's origin and the craft's distance
+	// from it is primary-frame position plus the primary's own state about the root —
+	// exactly the walk systemBodyState already does for any body.
+	if (how == CELEST_DEATH_NONE && s_primary != BODY_SUN) {
+		const BodyDef *sun = bodiesGet(BODY_SUN);
+		wvec2 rp;
+		systemBodyState(&s_system, s_primary, s_simTime, &rp, NULL);
+		if (sun && celestialRule(sun, wvLen(wvAdd(r_about_primary, rp))) != CELEST_DEATH_NONE) {
+			how   = CELEST_DEATH_SOLAR;
+			where = BODY_SUN;
+		}
+	}
+
+	if (how == CELEST_DEATH_NONE)
+		return;
+
+	// A doomed body cannot stay on its conic. breakJoints skips rails bodies — no
+	// solver, so nothing to report and nothing to shed — so a craft coasting into a
+	// kill zone would sail through untouched behind its own death sentence. Releasing
+	// here hands the exact state back to Box2D (railsRelease) and makes the body
+	// stepped, which is what puts it in the cascade this same frame.
+	if (s_rails[b].on)
+		railsRelease(b);
+
+	// The accounting edge, and behind it the cascade. See the block comment above.
+	if (!s_heat[b].failed) {
+		s_heat[b].failed = true;
+		s_burnups++;
+		missionLogDeath(&s_mission, where, how == CELEST_DEATH_SOLAR
+		                                         ? MISSION_DEATH_SOLAR
+		                                         : MISSION_DEATH_CRUSH,
+		                s_simTime);
+	}
+
+	// Re-arm every frame the body still has something left to shed. heatBreakSlot
+	// answers -1 for a lone part, which is what stops the flag (and therefore the
+	// cut attempts) once the craft is down to one piece; the piece itself stays hot
+	// and latched, which is the truth of it.
+	if (heatBreakSlot(s_body[b].group) >= 0)
+		s_heatBreak[b] = true;
+}
+
 static void stepOrRail(int b, float dt)
 {
 	CraftBody  *cb = &s_body[b];
@@ -2561,6 +2663,14 @@ static void stepOrRail(int b, float dt)
 		wvec2 com;
 		float rot;
 		railsEval(rs, s_simTime, &com, NULL, &rot);
+
+		// CELESTIAL RULES (P8). The conic is where the craft WILL be, so a kill zone on
+		// it kills from exactly here: the verdict runs against the evaluated position,
+		// and if it fires, celestialRuleApply has already released the body back to
+		// Box2D (rails are skipped by breakJoints, which would leave a doomed craft
+		// untouchable), so the cascade reaches it this very frame.
+		celestialRuleApply(b, com);
+
 		s_bodyRot[b]    = rot;
 		s_bodyOrigin[b] = craftBodyOriginFromCom(cb, com, rot);
 		return;
@@ -2667,6 +2777,12 @@ static void stepOrRail(int b, float dt)
 			s_heatBreak[b] = true;
 			s_burnups++;
 		}
+
+		// CELESTIAL RULES (P8). The stepped body's verdict, from the SAME centre-of-mass
+		// state the heat above was computed from — a rule that read a different position
+		// from the one everything else this frame acted on would kill a craft that was
+		// never where it died.
+		celestialRuleApply(b, com);
 	}
 }
 
@@ -3928,6 +4044,40 @@ void worldDraw(void)
 		                            &s_nodeEmit, &s_nodeCull);
 		s_used += (unsigned)n;
 	}
+
+	// TRAJECTORY MARKERS (P8): Ap/Pe rings and the SOI hand-off, in the SAME span so
+	// they are counted — and overdraw-charged — with the trajectory layer they annotate.
+	// The geometry comes from s_curOrbit, which sampleTrajectory already derived and put
+	// through all three of its guards; a frame with no drawable conic has no markers,
+	// which is exactly right rather than a second opinion about what is drawable.
+	//
+	// Warp needs no gate of its own: the line itself is drawn at every warp level (it
+	// is analytic on both sides of the rails seam), so its markers travel with it.
+	s_mkScr.ap_label[0]  = '\0';
+	s_mkScr.pe_label[0]  = '\0';
+	if (s_curOrbitOk && s_trajOk) {
+		trajMarkers(&s_curOrbit, orbitTrueAnomalyAt(&s_curOrbit, s_simTime),
+		            s_system.bodies[s_primary].soi, &s_mk);
+
+		// WHO is beyond the boundary: an exit hands the craft to its primary's parent,
+		// an entry (8.2's one-frame overshoot, seen from just outside) brings it back to
+		// the primary it already names. sim/trajectory.c owns WHERE; the System owns WHO.
+		char tgt = ' ';
+		if (s_mk.soi != TRAJ_SOI_NONE) {
+			const int other = (s_mk.soi == TRAJ_SOI_EXIT)
+			                  ? s_system.bodies[s_primary].parent : s_primary;
+			if (other >= 0 && other < s_system.count)
+				tgt = s_system.bodies[other].name[0];
+		}
+
+		const BodyDef *mkPrim = bodiesGet(s_primary);
+		const int n = trajMarkerBuild(&s_mk, &s_cam,
+		                              mkPrim ? mkPrim->radius : PRIMARY_R, tgt,
+		                              APSIS_TOP_W, APSIS_TOP_H,
+		                              &s_vbo[s_used], (int)(MAX_VERTS - s_used),
+		                              &s_mkScr, NULL);
+		s_used += (unsigned)n;
+	}
 	const unsigned trajCount = s_used - trajFirst;
 
 	// -- layer 6: the craft (C19, and 6.3's C2/C3 collapse) --------------------------
@@ -4331,6 +4481,57 @@ void worldDraw(void)
 				                             &s_vbo[s_used], (int)(MAX_VERTS - s_used));
 				cells += ((s_used - tutFirst) / 6)
 				         * (unsigned)(TUT_TEXT_SCALE * TUT_TEXT_SCALE);
+			}
+		}
+
+		// TRAJECTORY MARKERS (P8). The labels for the rings the trajectory layer just
+		// built, riding THIS font span so they cost no extra bind — text.h's one rule
+		// about mixing textures. Suppressed with the tutorial line's own triggers
+		// (pause menu, metrics overlay), which own this corner of the screen when up.
+		//
+		// trajdraw.c already decided visibility per marker; a label is drawn only when
+		// its ring is on screen, because a caption floating where no ring explains it
+		// reads as a bug rather than as information.
+		if (!s_paused && !configMetrics()) {
+			struct {
+				const char *text;
+				vec2        px;
+				float       cr, cg, cb;
+			} const labels[3] = {
+				{ s_mkScr.ap_label,  s_mkScr.ap_px,
+				  0.247f, 0.816f, 0.788f },                       // Orbit, BRANDING.md
+				{ s_mkScr.pe_label,  s_mkScr.pe_px,
+				  0.247f, 0.816f, 0.788f },
+				{ s_mkScr.soi_initial, s_mkScr.soi_px,
+				  1.0f,   0.604f, 0.235f },                       // Burn, BRANDING.md
+			};
+
+			for (int i = 0; i < 3; i++) {
+				if (!labels[i].text[0])
+					continue;
+
+				// text.h measures y DOWN from the top; the marker pixels are GPU-space
+				// (+y UP from the bottom). One flip, then nudge right of the ring and
+				// half a line down so the text centres on it.
+				const float lx = labels[i].px.x + TRAJ_MARKER_RING_PX + 3.0f;
+				const float ly = (float)APSIS_TOP_H - labels[i].px.y
+				                 - 0.5f * (float)textHeight((float)TUT_TEXT_SCALE);
+
+				s_used += (unsigned)textDraw(labels[i].text,
+				                             lx + TUT_SHADOW_DX,
+				                             ly + TUT_SHADOW_DY,
+				                             TUT_TEXT_SCALE, APSIS_TOP_H,
+				                             0.024f, 0.039f, 0.078f, 0.70f,
+				                             &s_vbo[s_used],
+				                             (int)(MAX_VERTS - s_used));
+				s_used += (unsigned)textDraw(labels[i].text, lx, ly,
+				                             TUT_TEXT_SCALE, APSIS_TOP_H,
+				                             labels[i].cr, labels[i].cg,
+				                             labels[i].cb, 1.0f,
+				                             &s_vbo[s_used],
+				                             (int)(MAX_VERTS - s_used));
+			cells += ((s_used - tutFirst) / 6)
+			         * (unsigned)(TUT_TEXT_SCALE * TUT_TEXT_SCALE);
 			}
 		}
 

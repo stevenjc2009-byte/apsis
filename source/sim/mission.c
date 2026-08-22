@@ -55,6 +55,31 @@ bool missionHas(const MissionLog *m, int body, MissionFlag flag)
 	return (m->earned[body] & (unsigned char)flag) != 0;
 }
 
+// P8. Deaths go to the ring and nowhere else — see the enum's comment in mission.h for
+// why they are not achievements. The write mirrors missionEarn's tail deliberately:
+// one code shape for "append a line", so there is no second path that could disagree
+// about how the ring advances.
+bool missionLogDeath(MissionLog *m, int body, MissionDeath how, double t)
+{
+	if (!m || !bodyOk(body))
+		return false;
+
+	// Exactly one death tag, not none and not a pair. Same shape as oneFlag, against a
+	// range instead of a bit pattern, because 0x10 and 0x11 are adjacent values rather
+	// than separate bits.
+	if (how < MISSION_DEATH_SOLAR || how > MISSION_DEATH_CRUSH)
+		return false;
+
+	MissionEntry *e = &m->entry[m->head];
+	e->t    = t;
+	e->body = (unsigned char)body;
+	e->flag = (unsigned char)how;
+
+	m->head = (m->head + 1) % MISSION_LOG_MAX;
+	m->total++;
+	return true;
+}
+
 bool missionFlyby(const MissionLog *m, int body)
 {
 	if (!m || !bodyOk(body))

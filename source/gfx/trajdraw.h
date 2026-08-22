@@ -21,6 +21,7 @@
 
 #include "gfx/vertex.h"
 #include "sim/camera.h"
+#include "sim/trajectory.h"
 #include "sim/wvec2.h"
 
 typedef struct {
@@ -56,3 +57,59 @@ typedef struct {
 int trajDrawBuild(const wvec2 *pts, int count, const Camera *cam,
                   int screen_w, int screen_h, const TrajStyle *style,
                   Vertex *out, int max, int *emitted, int *culled);
+
+// ---------------------------------------------------------------------------------
+// Markers (P8)
+// ---------------------------------------------------------------------------------
+
+// The ring around each marker is an octagon of unit-radius segments — the cheapest
+// closed curve that still reads as a circle at ten pixels across, and eight segments
+// is where it stops looking like a diamond. Six vertices per segment, like the line.
+#define TRAJ_MARKER_SEGS 8
+#define TRAJ_MARKER_VERTS (TRAJ_MARKER_SEGS * TRAJ_VERTS_PER_SEG)
+
+// Ring radius, in PIXELS. Screen-sized on purpose: a world-scaled ring would vanish at
+// map zoom and swallow the screen at surface zoom, and the marker's whole job is to be
+// findable from both.
+#define TRAJ_MARKER_RING_PX 4.0f
+
+// One marker's fate on THIS frame, after projection and culling. The pixel positions
+// are in the renderer's screen space (origin bottom-left, +y up) and are what the
+// label pass anchors to; the `*_on` flags say whether the ring survived the screen
+// test, and a label is drawn only when its own flag says so.
+typedef struct {
+	vec2 ap_px, pe_px, soi_px;
+	bool ap_on, pe_on, soi_on;
+
+	// The altitude strings, formatted HERE rather than in the scene so the arithmetic
+	// that produces them and the rings they sit beside cannot disagree about rounding.
+	// Radius above the primary's surface, kilometres, e.g. "AP 142 KM". A periapsis
+	// below the surface reads negative, which is the truth and is SFS's behaviour too.
+	char ap_label[16];
+	char pe_label[16];
+
+	// Single-character name initial of the body beyond the SOI hand-off, NUL-terminated,
+	// or empty when there is no hand-off marker / no body to name.
+	char soi_initial[2];
+} TrajMarkerScreen;
+
+// Projects `m`'s markers through `cam`, culls each against the screen rect grown by the
+// ring radius (the same grown-rectangle idea trajSegmentVisible applies per segment,
+// applied per point), and emits TRAJ_MARKER_VERTS vertices per surviving ring into
+// `out`. Returns the vertex count written; `*culled`, if given, receives how many of
+// the three markers were rejected.
+//
+// `primary_radius` is the current primary's reference radius in metres — the labels'
+// altitudes subtract it. `soi_target` is the initial of the body beyond the hand-off
+// boundary as the SCENE derives it (' ' for none): sim/trajectory.c owns WHERE the
+// crossing is, the System owns WHO is beyond it, and neither pretends to know the
+// other's job.
+//
+// THE FONT IS NOT TOUCHED HERE. Labels are textDraw's texture and must ride its own
+// bind and draw span (gfx/text.h's opening note); this function only fills
+// `*scr` so the scene can batch every label into that span itself.
+int trajMarkerBuild(const TrajMarkers *m, const Camera *cam,
+                    double primary_radius, char soi_target,
+                    int screen_w, int screen_h,
+                    Vertex *out, int max,
+                    TrajMarkerScreen *scr, int *culled);

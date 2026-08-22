@@ -153,3 +153,104 @@ int trajVisibleSegments(const vec2 *pts, int count, float half_w, float w, float
 		if (trajSegmentVisible(pts[i - 1], pts[i], half_w, w, h)) n++;
 	return n;
 }
+
+// ---------------------------------------------------------------------------------
+// Markers
+// ---------------------------------------------------------------------------------
+
+void trajMarkers(const Orbit *o, double nu_now, double soi_r, TrajMarkers *out)
+{
+	if (!out)
+		return;
+
+	// Written-every-call, per the header: a caller that skips filling this struct on
+	// some frame would otherwise show the previous orbit's markers over the current one.
+	out->has_ap = false;
+	out->has_pe = false;
+	out->soi    = TRAJ_SOI_NONE;
+	if (!o)
+		return;
+
+	// PERIAPSIS, always. nu = 0 is where the conic equation is at its smallest radius,
+	// for closed and open orbits alike — every conic has one.
+	const double pe_r = orbitPeriapsis(o);
+	if (isfinite(pe_r) && pe_r > 0.0) {
+		out->has_pe = true;
+		out->pe_r   = pe_r;
+		orbitStateAtTrue(o, 0.0, &out->pe, NULL);
+	}
+
+	// APOAPSIS, closed only. nu = PI is the other turning point; an escape trajectory's
+	// "furthest point" is infinity, which is not a place to draw.
+	if (orbitIsClosed(o)) {
+		const double ap_r = orbitApoapsis(o);
+		if (isfinite(ap_r) && ap_r > 0.0) {
+			out->has_ap = true;
+			out->ap_r   = ap_r;
+			orbitStateAtTrue(o, M_PI, &out->ap, NULL);
+		}
+	}
+
+	// THE SOI HAND-OFF MARKER. The boundary is a circle of radius soi_r about the
+	// primary, so the crossing is pure conic arithmetic:
+	//
+	//     p / (1 + e cos nu) = soi_r   =>   cos nu = (p/soi_r - 1) / e
+	//
+	// An almost-circular orbit (e ~ 0) whose radius never reaches the boundary has no
+	// meaningful x, and neither does one whose x leaves [-1, 1]: both mean the whole
+	// conic stays inside, which is most of the game's flying. The root body's sphere is
+	// HUGE_VAL by construction (sim/soi.h), so a craft still orbiting the Sun answers
+	// NONE through that same test rather than needing a special case here.
+	if (!isfinite(soi_r) || !(soi_r > 0.0))
+		return;
+
+	const double e = o->e;
+	const double p = orbitSemiLatus(o);
+	if (!isfinite(e) || !isfinite(p) || !(e > 1e-9) || !(p > 0.0))
+		return;
+
+	const double x = (p / soi_r - 1.0) / e;
+	if (!(x >= -1.0) || !(x <= 1.0))
+		return;
+
+	const double a = acos(x);
+
+	// An open conic only EXISTS between its asymptotes. Both solutions lie symmetric
+	// about zero, so if +a is past the asymptote, -a is too, and there is nothing to
+	// mark anywhere on the reachable arc.
+	if (!orbitIsClosed(o) && !(a <= orbitTrueAnomalyInfinity(o)))
+		return;
+
+	// The next solution ahead of the craft, in travel direction. Anomalies always
+	// increase along the flight (orbit.h), so each candidate's delta is wrapped into
+	// [0, 2pi) for a closed conic — both crossings come round eventually, take the
+	// sooner — and for an open one read literally, because each happens once and one
+	// of them may already be behind the craft.
+	double best_d = 0.0, best_nu = 0.0;
+	bool   found  = false;
+	for (int k = 0; k < 2; k++) {
+		const double cand = (k == 0) ? a : -a;
+		double d = cand - nu_now;
+		if (orbitIsClosed(o)) {
+			d = fmod(d, 2.0 * M_PI);
+			if (d < 0.0)
+				d += 2.0 * M_PI;
+		} else if (d < 0.0) {
+			continue;   // that crossing already happened
+		}
+		if (!found || d < best_d) {
+			found   = true;
+			best_d  = d;
+			best_nu = cand;
+		}
+	}
+	if (!found)
+		return;
+
+	// Which side it leaves to: dr/dnu = p e sin(nu) / (1+e cos nu)^2, whose sign is
+	// sin(nu)'s. Positive means the radius is growing through the boundary — leaving
+	// for the parent; negative means falling through from outside, which is what an
+	// 8.2 warp overshoot or a fresh hyperbolic capture can briefly show.
+	orbitStateAtTrue(o, best_nu, &out->soi_pt, NULL);
+	out->soi = (sin(best_nu) >= 0.0) ? TRAJ_SOI_EXIT : TRAJ_SOI_ENTER;
+}

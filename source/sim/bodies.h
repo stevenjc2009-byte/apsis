@@ -116,6 +116,31 @@ typedef struct {
 	double atmo_scale_height;  // density e-folding height, metres
 	double atmo_rho0;          // density AT the surface, kg/m^3 — real, not scaled
 	unsigned char atmo_colour[3];
+
+	// P8 CELESTIAL CLASS. The two ways a world kills that are not its surface, from
+	// sim/celestial_rules.h, which owns the WHY and the verdicts; this is only where
+	// the numbers live. Both class flags default to false — zero-initialised rows are
+	// solid, harmless worlds, exactly what every row before P8 was.
+	//
+	//   `star` — a star. Kills by radiation inside `kill_radius`, shields regardless;
+	//   the heat model does not apply because near a star there is no air to drag
+	//   against and its power balance is not the thing doing the killing.
+	//
+	//   `gas` — no solid surface. A craft descending through `cloud_top` (an ALTITUDE
+	//   above the reference surface, atmo_height's convention) is inside an atmosphere
+	//   that never ends; below `kill_radius` (a RADIUS from the centre, like the
+	//   star's) it is destroyed by pressure. A gas row must declare an atmosphere
+	//   reaching at least to cloud_top so the heavy drag of the pass-through comes
+	//   from craftbody.c's existing drag path rather than a second force rule.
+	//
+	// `kill_radius` is measured FROM THE CENTRE for both classes on purpose: "altitude"
+	// needs a surface, and these are the two classes whose surface is the wrong
+	// reference — a star's is lethal long before you reach it and a giant's is a
+	// fiction anyway. One field, one meaning, stated once.
+	bool   star;
+	bool   gas;
+	double cloud_top;      // gas only: metres above the surface where the clouds begin
+	double kill_radius;    // star & gas: metres from the CENTRE inside which the body kills
 } BodyDef;
 
 // The table. `BODIES_COUNT` rows, indexed by the enum above.

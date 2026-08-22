@@ -57,6 +57,22 @@ typedef enum {
 // Every flag ORed together — the perfect score at one body.
 #define MISSION_ALL (MISSION_ARRIVED | MISSION_ORBIT | MISSION_LANDED | MISSION_LEFT)
 
+// P8. HOW A CRAFT DIED. Ring-only tags written into MissionEntry.flag by
+// `missionLogDeath`, kept numerically ABOVE the achievement bit-space (MISSION_ALL is
+// 0x0F) so one range test in the world save parser can tell a death line from an
+// achievement line. The values themselves are sim/celestial_rules.h's CelestDeath —
+// that file owns both the rules and the words; mission.c only remembers the byte.
+//
+// A death is deliberately NOT an achievement: achievements are earned once and never
+// lost, while deaths are repeatable events — a player can fly into the Sun twice — so
+// they go into the RING only and never touch `earned[]`. That is also why they score
+// nothing and print no letter in missionFlagString.
+typedef enum {
+	MISSION_DEATH_NONE  = 0,
+	MISSION_DEATH_SOLAR = 0x10,   // celestial_rules.h: inside a star's kill radius
+	MISSION_DEATH_CRUSH = 0x11    // celestial_rules.h: below a gas giant's crush depth
+} MissionDeath;
+
 // One line of the log: WHEN, WHERE, WHAT. Exactly one flag per entry, because the entry is
 // written by `missionEarn`, which takes one flag.
 //
@@ -65,7 +81,7 @@ typedef enum {
 typedef struct {
 	double        t;      // sim seconds when it was earned
 	unsigned char body;   // BODY_* index
-	unsigned char flag;   // a single MissionFlag
+	unsigned char flag;   // a single MissionFlag, or one MissionDeath tag above
 } MissionEntry;
 
 // How many log lines are kept. A ring, so a long session cannot grow this struct or push
@@ -97,6 +113,14 @@ void missionInit(MissionLog *m);
 // call sites that pass a body index get it from an SOI hand-off, which is exactly the kind
 // of place a -1 arrives from.
 bool missionEarn(MissionLog *m, int body, MissionFlag flag, double t);
+
+// P8. Records a DEATH at `body` at sim time `t`, `how` being one MissionDeath tag. Unlike
+// an achievement there is no once-only rule — every death is a line, because two deaths are
+// two things that happened — so this returns true whenever the ring accepted the entry,
+// and false only for a null log, an out-of-range body, or a value that is not exactly one
+// death tag. The same three rejections missionEarn makes, for the same reason: the call
+// sites get their indices from the simulation, which is where a -1 comes from.
+bool missionLogDeath(MissionLog *m, int body, MissionDeath how, double t);
 
 // Has `body` earned `flag`?
 bool missionHas(const MissionLog *m, int body, MissionFlag flag);

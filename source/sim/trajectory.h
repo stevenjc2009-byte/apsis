@@ -126,3 +126,50 @@ bool trajSegmentVisible(vec2 a, vec2 b, float half_w, float w, float h);
 // no output: this exists so a host test can assert that zooming in really does reject
 // more, which is the only claim in C9 that a screenshot cannot settle.
 int trajVisibleSegments(const vec2 *pts, int count, float half_w, float w, float h);
+
+// ---------------------------------------------------------------------------------
+// Markers (P8)
+// ---------------------------------------------------------------------------------
+//
+// The three annotations the map needs on top of the line itself: apoapsis, periapsis,
+// and the point where this conic stops being true — the SOI hand-off. All of it is one
+// conic evaluation each, all of it is about the CURRENT primary's centre, and none of
+// it knows a camera exists. That split is C9's own: arithmetic here, projection in
+// gfx/trajdraw.c, so the host suite can pin the geometry exactly.
+
+// Which way the conic crosses the primary's SOI boundary at its next crossing ahead.
+// EXIT is radius growing through the boundary — leaving for the parent's frame, which
+// is where soiTransition would hand the craft. ENTER is radius falling through it,
+// which can only be seen from slightly OUTSIDE the sphere (8.2 documents that warp can
+// overshoot the crossing by a frame): the craft is arriving back at this primary, and
+// the body beyond the boundary is still the parent's.
+typedef enum {
+	TRAJ_SOI_NONE = 0,
+	TRAJ_SOI_EXIT,
+	TRAJ_SOI_ENTER
+} TrajSoiEvent;
+
+typedef struct {
+	bool   has_ap;    // apoapsis exists only on a closed conic; an escape has none
+	bool   has_pe;
+	wvec2  ap;        // positions ABOUT THE PRIMARY'S CENTRE — planet frame, metres
+	wvec2  pe;
+	double ap_r;      // radii from the centre, metres. What "AP 142 KM" subtracts from.
+	double pe_r;
+
+	TrajSoiEvent soi;
+	wvec2        soi_pt;   // where the conic meets the boundary, when soi != NONE
+} TrajMarkers;
+
+// Fills `out` for `o`, whose craft is at true anomaly `nu_now`, against a current
+// primary whose sphere of influence is `soi_r` metres. Every field is written every
+// call — absent things are written as false/NONE rather than left stale — so a caller
+// cannot show last frame's apoapsis through this frame's hyperbola.
+//
+// THE CROSSING CHOICE. r(nu) = p/(1+e cos nu) = soi_r has two solutions per revolution,
+// ±acos(x). The craft travels toward INCREASING anomaly always (orbit.h's sign
+// convention), so "ahead" is the smallest positive delta over both candidates, wrapped
+// into one revolution for a closed conic and taken literally for an open one, where
+// each crossing happens at most once. A crossing behind an open orbit's asymptote does
+// not exist and is not reported.
+void trajMarkers(const Orbit *o, double nu_now, double soi_r, TrajMarkers *out);
