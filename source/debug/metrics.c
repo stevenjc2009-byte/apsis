@@ -55,9 +55,34 @@
 // dips come from the p99 frame, not the mean.
 #define BUDGET_MS  13.0f
 
-// Rows are flushed to the SD card at this interval so a killed run still leaves
-// usable data.
-#define LOG_FLUSH_FRAMES 60
+// ---------------------------------------------------------------------------
+// The CSV logger's buffering (why the render path only ever memcpy's a row).
+//
+// The first version of this logger wrote straight to the FILE from
+// metricsEndFrame and fflushed every LOG_FLUSH_FRAMES frames. Both calls ran on
+// the render thread, and periodically one of them landed on an SD-card
+// operation that takes hundreds of milliseconds (cluster allocation, or the
+// card's own internal garbage collection) — the frame loop simply stopped for
+// that time, nothing was submitted to the GPU, and the player saw the picture
+// glitch for about half a second. On the title screen it showed up as
+// "dropped 1 of 150": one wall-clock stall past DROP_MS every couple of
+// seconds, forever. Measured 2026-08-22; the fix below moves ALL of the file
+// work off the frame.
+//
+// Rows are formatted into a stack buffer and memcpy'd into a ring (bounded,
+// worst case ~210 bytes against LOG_ROW_MAX 256 — five %.3f fields and nine
+// %lu columns cannot reach it, and snprintf clamps regardless). A worker
+// thread — one per flush, the craftstore.c save-worker pattern, including its
+// documented zero-timeout-join pitfall — drains the ring to the FILE and
+// flushes. The ring holds LOG_RING_ROWS rows, comfortably over 30 s of frames
+// at full rate, so a slow flush never overtakes production.
+#define LOG_ROW_MAX      256
+#define LOG_RING_ROWS    2048  // 34 s at 59.83 Hz; the spec asked for >= 30 s
+#define LOG_FLUSH_ROWS   600   // flush roughly every 10 s of samples
+
+// stdio's FILE machinery, with room — the same budget craftstore.c's
+// IO_THREAD_STACK argues for.
+#define LOG_THREAD_STACK 8192
 
 // A GPU time that has not changed in this many refreshes is assumed to be an
 // emulator constant rather than a measurement.
@@ -157,6 +182,32 @@ static u32 s_dropped;
 
 static FILE *s_log;
 static u32   s_logRows;
+
+// The CSV row ring. One producer (the render thread, via logRingPush) and one
+// consumer (the flush worker, via logRingDrain), so head and tail are each
+// written by exactly one side — a volatile read plus __dsb() on publication is
+// the whole synchronisation, the same discipline as craftstore.c's s_done.
+//
+// The ring lives in .bss rather than the linear heap on purpose: the memory
+// audit this file performs watches linearSpaceFree(), which GPU assets share,
+// and half a megabyte of debug plumbing has no business perturbing the number
+// it sits next to. (~516 KiB: 2048 slots at 258 bytes.)
+typedef struct {
+	u16 len;                     // bytes of text[] that are real
+	char text[LOG_ROW_MAX];
+} LogRow;
+
+static LogRow        s_ring[LOG_RING_ROWS];
+static volatile u32  s_head;       // producer: next slot to write
+static volatile u32  s_tail;       // consumer: next slot to drain
+static u32           s_logDropped; // rows lost to a full ring (see push)
+
+// Flush-worker handoff. "A thread exists" and "a flush is in flight" are the
+// same fact, as in craftstore.c; s_flushHead is the head snapshot handed over,
+// drained up to while newer rows keep landing past it for the next flush.
+static Thread         s_flushThread;
+static volatile bool  s_flushDone; // raised LAST by the worker, behind __dsb()
+static u32            s_flushHead;
 
 // The per-layer overdraw CSV (9.3). This is verification apparatus for a single
 // audit pass, not something a shipping build should carry, so it only exists at all
@@ -398,6 +449,89 @@ static void overdrawLogWrite(void)
 }
 #endif
 
+// The render path's only logging work: copy one already-formatted row into the
+// ring. Full ring drops the row rather than block or overwrite — a stalled SD
+// card must never cost the frame time, and silently losing tail rows beats
+// corrupting earlier ones. s_logDropped turns the readout's "CSV" tag into
+// "CSV+LOST" so a soak that lost data says so without touching the CSV format.
+static void logRingPush(const char *text, u16 len)
+{
+	const u32 next = (s_head + 1) % LOG_RING_ROWS;
+	if (next == s_tail) {
+		s_logDropped++;
+		return;
+	}
+
+	LogRow *const slot = &s_ring[s_head];
+	slot->len = len;
+	memcpy(slot->text, text, len);
+
+	// Publish the bytes before the index that advertises them; without the
+	// barrier the worker could see an advanced head over not-yet-written text.
+	__dsb();
+	s_head = next;
+}
+
+// Drains rows up to `target` and flushes. Runs on the flush worker normally,
+// and on the CALLING thread exactly once — from metricsLogClose, which is the
+// last chance any buffered row has to exist on the SD card at all.
+static void logRingDrain(u32 target)
+{
+	while (s_tail != target) {
+		const LogRow *const slot = &s_ring[s_tail];
+		fwrite(slot->text, 1, slot->len, s_log);
+		__dsb();
+		s_tail = (s_tail + 1) % LOG_RING_ROWS;
+	}
+	fflush(s_log);
+}
+
+// Worker body: write everything handed to it, then raise the flag LAST so the
+// join that follows can never observe "done" ahead of the writes it certifies.
+static void flushEntry(void *arg)
+{
+	(void)arg;
+	logRingDrain(s_flushHead);
+	__dsb();
+	s_flushDone = true;
+}
+
+// Every LOG_FLUSH_ROWS frames: hand the ring's current contents to a fresh
+// flush thread. Same shape as craftstore.c's ioStart/poll pair — one thread per
+// operation, reaped by the next kick or by close. If the previous flush is
+// still running it is left alone and the ring simply absorbs more rows; if it
+// has raised s_flushDone it is reaped here, with a BLOCKING join that cannot
+// return early because there is nothing left to wait for (the zero-timeout
+// join test was measured lying in craftstore.c — do not "simplify" this back).
+static void logFlushKick(void)
+{
+	if (s_flushThread) {
+		if (!s_flushDone)
+			return;
+		threadJoin(s_flushThread, U64_MAX);
+		threadFree(s_flushThread);
+		s_flushThread = NULL;
+	}
+
+	if (s_tail == s_head)
+		return;
+
+	s_flushHead = s_head;
+	s_flushDone = false;
+	__dsb();   // snapshot + down-flag must be visible before the raiser exists
+
+	s32 prio = 0x30;
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	prio += 1;   // one step LOWER than the frame; see craftstore.c for why
+	if (prio > 0x3F)
+		prio = 0x3F;
+
+	s_flushThread = threadCreate(flushEntry, NULL, LOG_THREAD_STACK, prio, -2,
+	                             false);
+	// A failed create loses nothing: the rows stay ringed and the next kick
+	// retries. Not worth surfacing — the CSV is diagnostic apparatus.
+}
+
 void metricsEndFrame(void)
 {
 	const u64 now = svcGetSystemTick();
@@ -432,7 +566,13 @@ void metricsEndFrame(void)
 		// row the same shape so nothing that parses this file by column position
 		// breaks, and a spreadsheet can still plot memory against any other column
 		// without a join.
-		fprintf(s_log,
+		//
+		// The row is formatted HERE — same printf engine, same string, byte-identical
+		// to what the pre-worker fprintf wrote — but only COPIED into the ring; the
+		// file work itself lives on the flush worker (see logFlushKick). tools/
+		// frame_stats.py parses this line by column position; do not reorder it.
+		char row[LOG_ROW_MAX];
+		const int len = snprintf(row, sizeof row,
 		        "%lu,%.3f,%.3f,%.3f,%.3f,%.3f,%u,%u,%u,"
 		        "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
 		        (unsigned long)s_totalFrames, ms, workMs,
@@ -453,9 +593,13 @@ void metricsEndFrame(void)
 		        // was against instead of asking the reader to trust it.
 		        (unsigned long)s_linearBaselineFree,
 		        (unsigned long)s_vramBaselineFree);
-		if (++s_logRows >= LOG_FLUSH_FRAMES) {
+		if (len > 0)
+			logRingPush(row, (len < (int)sizeof row) ? (u16)len
+			                                         : (u16)(sizeof row - 1));
+
+		if (++s_logRows >= LOG_FLUSH_ROWS) {
 			s_logRows = 0;
-			fflush(s_log);
+			logFlushKick();
 		}
 	}
 
@@ -598,9 +742,12 @@ void metricsPrint(void)
 	       s_shownVerts, (unsigned long)(s_vramUsed / 1024u));
 	printf("\x1b[%d;2H overdraw %5.2f x top screen", r + 6,
 	       (double)s_overdraw);
+	// "CSV+LOST" replaces the plain tag only when the ring has dropped rows — a
+	// full ring means the SD card stopped taking writes for over 30 s of
+	// samples, and anyone reading that CSV deserves to know its tail has holes.
 	printf("\x1b[%d;2H dropped %5lu of %7lu %s", r + 7,
 	       (unsigned long)s_dropped, (unsigned long)s_totalFrames,
-	       s_log ? "CSV" : "   ");
+	       s_logDropped ? "CSV+LOST" : (s_log ? "CSV" : "   "));
 
 	drawSpark();
 }
@@ -641,7 +788,11 @@ bool metricsLogOpen(const char *path)
 	               "linear_used,linear_peak,vram_used,vram_peak,frag_block,"
 	               "linear_free,vram_free,lin_total,vram_total\n");
 	fflush(s_log);
-	s_logRows = 0;
+	s_logRows   = 0;
+	s_head      = 0;
+	s_tail      = 0;
+	s_logDropped = 0;
+	s_flushDone = true;
 	return true;
 }
 
@@ -653,6 +804,19 @@ bool metricsLogging(void)
 void metricsLogClose(void)
 {
 	if (s_log) {
+		// The tail guarantee, in two moves. First reap any in-flight flush: its
+		// rows are already on the card once s_flushDone is up (it is raised LAST,
+		// behind __dsb), and the blocking join after that flag cannot wait for
+		// work that no longer exists. Then drain whatever landed in the ring
+		// since that flush was kicked — this call is the last thing that will
+		// ever touch s_log, so it happens here, synchronously, on the caller.
+		// Nothing buffered can outlive the function.
+		if (s_flushThread) {
+			threadJoin(s_flushThread, U64_MAX);
+			threadFree(s_flushThread);
+			s_flushThread = NULL;
+		}
+		logRingDrain(s_head);
 		fclose(s_log);
 		s_log = NULL;
 	}

@@ -128,8 +128,13 @@ void metricsMemory(unsigned *linear_used, unsigned *linear_peak,
 // number instead of an opinion: a spreadsheet of every frame, not a on-screen
 // average that hides the tail.
 //
-// The file is flushed once a second rather than left to the C library, so a run that
-// ends by having the process killed still leaves at most one second of rows behind.
+// Rows never touch the SD card from the render path: each frame memcpy's one
+// formatted row into an in-memory ring, and a worker thread — created per
+// flush, craftstore.c's save-worker pattern — writes it out roughly every 10 s
+// of samples. A run killed outright therefore leaves at most ~10 s of rows
+// behind; metricsLogClose joins any in-flight flush and drains the ring before
+// closing, so a clean exit loses nothing. The CSV format is byte-identical to
+// the pre-worker logger's (tools/frame_stats.py parses it by column).
 bool metricsLogOpen(const char *path);
 void metricsLogClose(void);
 bool metricsLogging(void);
