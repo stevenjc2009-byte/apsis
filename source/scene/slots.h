@@ -32,6 +32,11 @@ void slotsName(int slot, char *out, size_t len);
 // made or the name not written.
 bool slotsCreate(int slot, const char *name);
 
+// Ensure sdmc:/apsis, its worlds/ parent and the ACTIVE slot's directory all exist
+// (mkdir on 3DS is single-level, so every level needs its own call). Slow-path only:
+// slot creation, legacy migration and the stores' fopen-failure retries.
+void slotsEnsureDir(int slot);
+
 // Remove everything the slot owns: craft, flight state, name. The directory itself is
 // left (an empty directory costs nothing and rmdir on 3DS is fussier than it is worth).
 bool slotsDelete(int slot);

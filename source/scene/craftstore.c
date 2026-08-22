@@ -104,7 +104,7 @@ static bool ioWrite(int len)
 	slotPath(path, sizeof path);
 	FILE *f = fopen(path, "wb");
 	if (!f) {
-		mkdir("sdmc:/apsis", 0777);
+		slotsEnsureDir(slotsActive());   // full parent chain, not just sdmc:/apsis
 		f = fopen(path, "wb");
 		if (!f)
 			return false;

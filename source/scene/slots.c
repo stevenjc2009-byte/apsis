@@ -28,6 +28,21 @@ static void slotDir(int slot, char *out, size_t len)
 	snprintf(out, len, "sdmc:/apsis/worlds/w%d", slot + 1);
 }
 
+// Make sure the slot's directory exists, parents included: 3DS mkdir has no recursive
+// form, and a single-level mkdir(".../worlds/wN") silently fails on any card where the
+// worlds/ parent was never made — which is exactly what left every save failing with
+// the amber toast on cards that predate the slot layout (and on fresh emulator SDs).
+// Only called on slow paths (slot creation, migration, write retries): three no-op
+// mkdir calls cost nothing next to the fopen that proved they were needed.
+void slotsEnsureDir(int slot)
+{
+	mkdir("sdmc:/apsis", 0777);
+	mkdir("sdmc:/apsis/worlds", 0777);
+	char dir[48];
+	slotDir(slot, dir, sizeof dir);
+	mkdir(dir, 0777);
+}
+
 bool slotsExists(int slot)
 {
 	char path[64];
@@ -63,10 +78,10 @@ void slotsName(int slot, char *out, size_t len)
 
 bool slotsCreate(int slot, const char *name)
 {
+	slotsEnsureDir(slot);
+
 	char dir[48];
 	slotDir(slot, dir, sizeof dir);
-	mkdir(dir, 0777);
-
 	char path[64];
 	snprintf(path, sizeof path, "%s/name.txt", dir);
 	FILE *f = fopen(path, "wb");
@@ -109,7 +124,7 @@ void slotsMigrateLegacy(void)
 
 		char dir[48];
 		slotDir(0, dir, sizeof dir);
-		mkdir(dir, 0777);
+		slotsEnsureDir(0);
 
 		char dest[64];
 		const char *base = (i == 0) ? "/craft.txt" : "/world.sav";
