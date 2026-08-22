@@ -4,6 +4,118 @@ All notable changes to APSIS. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [1.1.0] — 2026-08-22
+
+### Added
+
+- **The frame-time instrument is now an in-game toggle, and plumes are a
+  setting.** Flight's pause menu and the builder's SELECT menu both gain a
+  METRICS row that flips a new `metrics` key in `sdmc:/apsis/config.txt`
+  (default OFF). While on, a two-line fps / frame-ms / work-ms readout draws
+  over the flight scene in the tutorial line's slot — the same windowed means
+  debug/metrics.c latches for its console readout, exposed through three new
+  const getters. A second key, `particles` (default ON), gates exhaust-plume
+  quad emission at its call site in world.c: the first graphics switch that
+  trades visible detail for real fill rate.
+- **Config settings no longer overwrite each other.** With more than one
+  setting in `config.txt`, each setter rewrote the file with only its own
+  line, erasing the rest. Every setter now funnels through one writer that
+  emits all current settings.
+- **SELECT opens a menu in the builder and in flight.** In the builder it is a
+  touch panel over the canvas — RESUME, SOUND (tap left/right halves or use
+  LEFT/RIGHT), QUIT TO TITLE. In flight SELECT opens the existing pause menu,
+  which now carries an OPTIONS row with the same sound setting. Both scenes
+  share one volume: scene/config.c applies it to the mixer that frame and
+  persists it.
+- **Four named worlds.** PLAY opens the world list: four slots, each showing
+  its name or EMPTY. An occupied slot opens its rocket in the VAB; an empty
+  one opens a touch keyboard to name it, and CREATE makes it and goes straight
+  to the VAB. DELETE arms a single-use delete pass. Every save — craft and
+  flight state both — now reads and writes the active slot at
+  `sdmc:/apsis/worlds/w1..w4/`; a pre-slots install's lone `craft.txt` and
+  `world.sav` are moved into world 1 on first boot.
+- **A settings store, and real sound volume in OPTIONS.** The OPTIONS panel
+  now carries a SOUND row on the bottom screen: tap − or + and the mixer's
+  master volume changes that frame and is persisted to `sdmc:/apsis/config.txt`.
+  It is deliberately the only setting so far — video/graphics switches wired to
+  nothing would be worse than none.
+- **The title screen's screens swapped.** The TOP screen is now the title card —
+  the wordmark, the subtitle, and the credit: *created by Claude, and Steve*.
+  The BOTTOM screen is the menu: three touch buttons (PLAY, OPTIONS, QUIT)
+  that answer the stylus directly. The D-pad and A still drive the menu.
+- **The build editor's screens swapped.** The part picker moved to the TOP
+  screen as a proper browser — a slim category rail down the left edge and the
+  open category's parts in a grid beside it, driven entirely by the D-pad and A
+  (the top screen has no touch panel). The BOTTOM screen is now the build
+  canvas full time: what the stylus touches is what moves. The staging panel
+  rides the canvas's left edge and its rows are selected by tapping them.
+- **Part categories.** Parts declare a `category` in `data/parts.txt`
+  (`tanks`, `engines`, `utility`, ...; default `utility`), and the browser's
+  rail is built from what the table actually declares — a category with no
+  parts does not appear.
+- **The part library grew from five to eleven.** The tank family gained tiny
+  (2.0 × 1.0 m), medium (2.0 × 6.0 m) and the first wide body (4.0 × 4.0 m);
+  the engine ladder above the Kestrel gained the Saker (180 kN) and the Condor
+  (300 kN); and a nose cone caps the stack at last — BRANDING.md has named it
+  since Phase 4 and part.h's header has promised one as long. Every number is
+  derived rather than invented: all five tanks obey one stated law (50 kg of
+  structure and 450 kg of fuel per square metre of drawn area), and both new
+  engines are exact thrust multiples of the Kestrel with isp drifting up as
+  their bells grow and gimbal range falling as the nozzles get heavier.
+
+### Fixed
+
+- **A picked part stays picked only until it lands.** Placing used to leave
+  the pick armed forever, so every later tap on the canvas spawned another of
+  whatever was chosen. One pick now places exactly one part.
+
+### Changed
+
+- **Time warp moved off SELECT.** SELECT opens the pause menu in flight now, so
+  warp-up moved to **Y** (C-stick up also works on a New 3DS), and the RCS
+  toggle moved to the **SELECT+Y** chord. Warp-down is still B. The frame-driven
+  warp probe is unaffected — it never touched the keys.
+- **OPTIONS absorbs UPDATE.** The old menu row became the OPTIONS button; the
+  panel it opens carries the sound volume and the update panel kept whole —
+  version info and the check/install/restart controls.
+- **The staging D-pad moved.** Stage rows were selected with D-pad up/down;
+  those keys drive the browser rail now, and row selection is a stylus tap on
+  the row itself. A still links and unlinks whichever row is selected — when a
+  row is selected, A belongs to it, and B clears the selection to give A back
+  to the browser.
+- **The editor's C20 skip follows the canvas.** The bottom screen is the
+  interactive one now, so the unchanged-frame skip is keyed to everything the
+  canvas draws (craft, selection, ghost, staging, toast) instead of the old
+  palette state. An idle editor still skips; a drag never does.
+- **Free placement, SFS-style.** A part dropped away from any node pair is no
+  longer refused: it goes where the pen let go, as a detached piece — an
+  "island" that is its own welded group. Dragging a placed piece into empty
+  space detaches it the same way; snapping it back onto a node pair welds it
+  into the rocket again.
+- **Islands fly as their own bodies.** Each detached piece launches beside the
+  rocket as its own rigid body — it spawns where it was built and settles under
+  gravity exactly like a separated booster, using the same one-body-per-group
+  machinery staging has used since 5.2. Islands keep their own fuel, engines
+  and staging; nothing crosses between an island and the rocket. A craft may
+  hold up to seven islands (the flight scene's body budget), and the editor
+  refuses a drop past that rather than building a piece that could never fly.
+- **A half-height fuel tank.** `tank_half` — 2.0 × 2.0 m, 200 kg dry, 1,800 kg
+  of fuel: half of the small tank in every number, because halving the height
+  halves the volume and fuel is stored in the tank rather than along its
+  height. Same width as every other hull segment, so it stacks and snaps like
+  one; same drag coefficient and joint strength too. Its sprite is generated
+  from its own collision hull by `tools/gen_atlas.py` like every other part.
+
+### Changed (earlier)
+
+- **Craft files carry detached pieces.** A saved island is written with parent
+  `-1` and its own group id, and the parser accepts exactly that shape — while
+  still refusing a second parentless part inside group 0, which would be two
+  rockets welded into one body id at flight. Files written by older versions
+  load unchanged.
+
 ## [1.0.2] — 2026-08-19
 
 ### Added
@@ -224,5 +336,7 @@ checks (H1–H50) that a real console still has to answer.
 
 - The editor has one craft slot, not named slots.
 
+[1.0.2]: https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.0.2
 [1.0.1]: https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.0.1
 [1.0.0]: https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.0.0
+[1.1.0]: https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.1.0
