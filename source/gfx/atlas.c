@@ -298,7 +298,24 @@ bool atlasInit(void)
 	}
 
 	C3D_TexUpload(&s_tex, tiled);
-	C3D_TexSetFilter(&s_tex, GPU_LINEAR, GPU_LINEAR);
+
+	// MAGNIFICATION samples NEAREST, deliberately. The part sprites are flat-shaded
+	// pixel art at 16 texels/metre (gen_atlas.py, 2026-08-22 pass); bilinear smoothing
+	// was smearing them to mush at exactly the zooms players play at — editor close-ups,
+	// the pad, ascent. MAG covers every case where a sprite is bigger on screen than in
+	// the texture, which is where blur lived.
+	//
+	// MINIFICATION stays LINEAR. Zoomed out, nearest sampling drops texels whole and a
+	// distant craft shimmers and crawls as the camera pans; averaging is what keeps it
+	// legible. Blur was never the complaint at this end.
+	//
+	// The cost of ONE shared texture: anything else drawn magnified — ATMO's density
+	// column stretched across the sky, PLUME's radial falloff, fractional-scroll taps on
+	// the star tile — also point-samples now and bands slightly where it used to glide.
+	// That is accepted as part of the pixel-art look; the alternative is a second texture
+	// bind per frame, and breaking the zero-texture-changes invariant in atlas.h is a
+	// worse trade than banded haze.
+	C3D_TexSetFilter(&s_tex, GPU_NEAREST, GPU_LINEAR);
 	C3D_TexSetWrap(&s_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 
 	linearFree(tiled);

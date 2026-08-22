@@ -21,28 +21,28 @@
 
 // Rows actually used, rounded up to the PICA200's 8-texel tile height. Only these
 // rows are in data/parts_atlas.bin; the rest of the region is transparent.
-#define ATLAS_PARTS_BLOB_H 112
+#define ATLAS_PARTS_BLOB_H 232
 #define ATLAS_PARTS_BLOB_BYTES (ATLAS_PARTS_W * ATLAS_PARTS_BLOB_H * 4)
 
 // Art scale, from BRANDING.md: every sprite is exactly its part's size in metres
 // times this. Nothing needs a per-part scale fudge at draw time.
-#define ATLAS_TEXELS_PER_METRE 8
+#define ATLAS_TEXELS_PER_METRE 16
 
 enum {
-	ATLAS_SPRITE_DECOUPLER_SMALL,
-	ATLAS_SPRITE_DOCKING_PORT,
+	ATLAS_SPRITE_TANK_MED,
+	ATLAS_SPRITE_TANK_WIDE,
+	ATLAS_SPRITE_TANK_SMALL,
 	ATLAS_SPRITE_ENGINE_BIG,
 	ATLAS_SPRITE_ENGINE_MID,
-	ATLAS_SPRITE_ENGINE_SMALL,
-	ATLAS_SPRITE_LEGS_SMALL,
 	ATLAS_SPRITE_NOSE_CONE,
-	ATLAS_SPRITE_PARACHUTE_SMALL,
-	ATLAS_SPRITE_RCS_BLOCK,
 	ATLAS_SPRITE_TANK_HALF,
-	ATLAS_SPRITE_TANK_MED,
-	ATLAS_SPRITE_TANK_SMALL,
+	ATLAS_SPRITE_ENGINE_SMALL,
+	ATLAS_SPRITE_PARACHUTE_SMALL,
 	ATLAS_SPRITE_TANK_TINY,
-	ATLAS_SPRITE_TANK_WIDE,
+	ATLAS_SPRITE_DECOUPLER_SMALL,
+	ATLAS_SPRITE_LEGS_SMALL,
+	ATLAS_SPRITE_RCS_BLOCK,
+	ATLAS_SPRITE_DOCKING_PORT,
 	ATLAS_SPRITE_COUNT
 };
 
@@ -52,19 +52,19 @@ typedef struct {
 } AtlasSprite;
 
 static const AtlasSprite atlas_sprites[ATLAS_SPRITE_COUNT] = {
-	{ "decoupler_small", 128, 0, 16, 4 },
-	{ "docking_port", 145, 0, 8, 4 },
-	{ "engine_big", 154, 0, 32, 24 },
-	{ "engine_mid", 187, 0, 24, 16 },
-	{ "engine_small", 212, 0, 16, 12 },
-	{ "legs_small", 229, 0, 16, 4 },
-	{ "nose_cone", 128, 25, 16, 16 },
-	{ "parachute_small", 145, 25, 16, 8 },
-	{ "rcs_block", 162, 25, 16, 4 },
-	{ "tank_half", 179, 25, 16, 16 },
-	{ "tank_med", 196, 25, 16, 48 },
-	{ "tank_small", 213, 25, 16, 32 },
-	{ "tank_tiny", 230, 25, 16, 8 },
-	{ "tank_wide", 128, 74, 32, 32 },
+	{ "tank_med", 128, 0, 32, 96 },
+	{ "tank_wide", 161, 0, 64, 64 },
+	{ "tank_small", 128, 97, 32, 64 },
+	{ "engine_big", 161, 97, 64, 48 },
+	{ "engine_mid", 128, 162, 48, 32 },
+	{ "nose_cone", 177, 162, 32, 32 },
+	{ "tank_half", 210, 162, 32, 32 },
+	{ "engine_small", 128, 195, 32, 24 },
+	{ "parachute_small", 161, 195, 32, 16 },
+	{ "tank_tiny", 194, 195, 32, 16 },
+	{ "decoupler_small", 128, 220, 32, 8 },
+	{ "legs_small", 161, 220, 32, 8 },
+	{ "rcs_block", 194, 220, 32, 8 },
+	{ "docking_port", 226, 0, 16, 8 },
 };
 

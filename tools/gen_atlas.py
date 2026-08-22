@@ -73,9 +73,14 @@ PARTS_Y = 0
 PARTS_W = 128
 PARTS_H = 256
 
-# BRANDING.md, "Scale rule": 1 part-metre = 8 texels, for every part, so nothing needs a
-# per-part scale fudge at draw time.
-TEXELS_PER_METRE = 8
+# BRANDING.md's original scale rule was 1 part-metre = 8 texels. The 2026-08-22 art
+# pass DOUBLED it: at 8 texels/m the sprites sampled soft under any magnification and
+# there was no room to paint bell flares, rim rings or weld seams at all. Every consumer
+# reads this value back out of the emitted manifest (atlasSpriteSize divides by it, the
+# host test asserts against it), so doubling the texels doubles the rectangles and leaves
+# every world-space size exactly what it was — logical part sizes never moved. BRANDING.md
+# still says 8; it is owed an update, and this comment is where the discrepancy lives.
+TEXELS_PER_METRE = 16
 
 # The PICA200 tiles textures in 8x8 blocks. Rounding the emitted blob up to that keeps the
 # blit in source/gfx/atlas.c on whole tiles and keeps the file small.
@@ -126,6 +131,30 @@ def cylinder_colour(u, dark, mid, light):
     if t < 0.55:
         return lerp_rgb(dark, mid, t / 0.55)
     return lerp_rgb(mid, light, (t - 0.55) / 0.45)
+
+
+def scale_rgb(c, k):
+    """Multiply a colour by a brightness factor, clamped to full scale. Used by the
+    vertical gradient, which modulates rather than blends — blending toward a fixed
+    target would grey out whatever it touched."""
+    return tuple(min(255, int(round(ch * k))) for ch in c)
+
+
+# The vertical metal gradient, four stops of brightness from top to bottom. SFS tanks
+# are not lit uniformly down their length: the upper body catches light, the foot of
+# the tank falls into shadow. These multiply the horizontal cylinder ramp rather than
+# replace it, so a tank keeps its centre-left sheen AND gains the vertical falloff —
+# two cues, one flat-shaded sprite. Values are mild on purpose: at 2x resolution a
+# heavy ramp reads as dirt, not as shading.
+_VERT_STOPS = ((0.00, 1.06), (0.33, 1.00), (0.66, 0.95), (1.00, 0.88))
+
+
+def vertical_sheen(c, v):
+    """Apply _VERT_STOPS to colour c at vertical coordinate v (0 top .. 1 bottom)."""
+    for (v0, m0), (v1, m1) in zip(_VERT_STOPS, _VERT_STOPS[1:]):
+        if v <= v1:
+            return scale_rgb(c, m0 + (m1 - m0) * (v - v0) / (v1 - v0))
+    return scale_rgb(c, _VERT_STOPS[-1][1])
 
 
 # --------------------------------------------------------------------------------------
@@ -195,8 +224,9 @@ def read_parts(path):
 
 
 def sprite_size_texels(part):
-    """Exactly size * 8, or a hard stop. Rounding silently is how a sprite ends up half a
-    texel wider than the part it is drawn on, which then looks like a physics offset."""
+    """Exactly size * TEXELS_PER_METRE, or a hard stop. Rounding silently is how a
+    sprite ends up half a texel wider than the part it is drawn on, which then looks
+    like a physics offset."""
     out = []
     for i, axis in enumerate("wh"):
         exact = part["size"][i] * TEXELS_PER_METRE
@@ -236,32 +266,49 @@ def seg_dist(px, py, ax, ay, bx, by):
 def paint_sprite(part):
     """Returns (w, h, [RGBA bytes]) — one sprite, top row first.
 
-    The silhouette is the part's own collision hull, supersampled for coverage. The fill
-    is the cylinder ramp for anything that is not an engine, and a dark ribbed bell for
-    anything that is; BRANDING.md's rule 3 is two-tone functional colour — light hull,
-    dark mechanism — so the colour is carrying information, not decoration.
+    The silhouette is still the part's own collision hull, supersampled for coverage —
+    a part cannot be drawn as a shape it does not collide as. What the 2026-08-22 art
+    pass changed is what FILLS that silhouette. The old ramp-plus-nubs read as coloured
+    rectangles; these paint machined metal the way SFS parts do, per family:
 
-    A part that SEPARATES gets hazard yellow over the same cylinder ramp. BRANDING.md
-    rule 3 again: *"Hazard yellow appears only on things that separate or explode."* It is
-    the ramp underneath rather than flat yellow so a decoupler still reads as a cylinder,
-    and it is diagonal stripes rather than a band so it cannot be mistaken for a tank's
-    end cap at 4 texels tall.
+    TANKS stack three cues. Horizontal: cylinder_colour's off-centre highlight, which
+    alone turns a rectangle into a round hull. Vertical: vertical_sheen's faint
+    four-stop falloff toward the base, so light has a direction. Detail: a bright rim
+    ring two texels deep at top and bottom — SFS tanks end in lit end caps, and the
+    ring doubles as the seam that keeps two stacked tanks reading as two — plus one
+    weld seam at mid-height on anything tall enough to carry one.
 
-    An RCS BLOCK (5.5) keeps the cylinder ramp — it is a hull segment and should read as
-    one — and gets four dark nozzle nubs at its corners. Rule 3 once more: the mechanism is
-    the dark thing. Corners rather than a centred pair because the part's four nozzles fire
-    along its local +X, -X, +Y and -Y (source/sim/part.h), and a player who can see which
-    way the dark bits point can predict which way the craft will turn. NOT hazard yellow:
-    an RCS block neither separates nor explodes, and spending the game's one alarm colour
-    on a part that is safe to touch would make the colour mean nothing.
+    NOSE CONES share every tank layer except the weld and the TOP ring: the tip is an
+    aerodynamic edge, not a joint, and ringing it would draw a bright halo around air.
 
-    The two P6 arrival parts follow the same rule from the same docstring: cylinder ramp,
-    dark mechanism painted over it. A PARACHUTE is a stowed canopy, so the dark bit is an
-    ARC — one band of the circle the canopy will open into, drawn about the sprite's bottom
-    centre, which is where it hangs from the stack. A LANDING LEG is folded struts, so the
-    dark bit is the splayed strut triangle the deployed foot will trace: both struts run
-    from the top corners down to the middle of the bottom edge, which is exactly where
-    MECH_LEG_REACH puts the foot relative to this part.
+    ENGINES are painted as the hardware stack they are, top to bottom: mount plate flat
+    against whatever is above; a machinery deck carrying the turbopump DOME (its own
+    ellipse, lighter core where light lands); a pure-dark throat shadow under the deck;
+    then the bell — dark metal brighter down the centreline, cooling channels as light
+    grooves every few columns, an inner-exit shadow ellipse hinting at the hollow, and
+    a lit lip along the bottom rows. BRANDING.md rule 3 throughout: mechanism = dark.
+
+    DECOUPLERS keep hazard yellow (BRANDING.md rule 3 — things that separate) but wear
+    it as a DOUBLE ring flanking a dark centre seam. At 8 texels tall each band is one
+    row, which is exactly why it reads as rings rather than as a stripe.
+
+    RCS BLOCKS stay a hull segment in the ramp — structure first — with their four
+    nozzles back as dark stubs centred on each EDGE, not the corners: the nozzles fire
+    along local +X/-X/+Y/-Y (source/sim/part.h), and a stub sits honestly where thrust
+    leaves. NOT hazard yellow: an RCS block neither separates nor explodes, and spending
+    the game's one alarm colour on a safe part would make the colour mean nothing.
+
+    PARACHUTES are the STOWED state only: a metal canister whose packed canopy is a
+    dark domed cap, deepest mid-canister like a mound of folded fabric, on a mouth
+    ring above plain metal. The open canopy belongs to another draw path entirely.
+
+    LEGS stop pretending to be a rectangle: everything that is not structure goes fully
+    transparent even inside the hull. Two struts run from the top corners to the bottom
+    centre — the folded A-frame whose apex lands exactly where MECH_LEG_REACH puts the
+    deployed foot — into a foot pad with a lit bevel row. What remains reads as a leg.
+
+    DOCKING PORTS are concentric rings about the mid-height: outer capture ring,
+    shoulder, inner ring, bright seal — with dark alignment ticks at the seal's ends.
     """
     w, h = sprite_size_texels(part)
     hw = part["size"][0] * 0.5
@@ -281,11 +328,17 @@ def paint_sprite(part):
     hull_dark = PALETTE["HULL_DARK"]
     hazard = PALETTE["HAZARD"]
 
-    # Nub footprint, derived from the sprite rather than typed, so a bigger RCS block gets
-    # proportionally bigger nozzles instead of four specks. An eighth of the width each
-    # side is 2 texels on the 16-texel block, which is the narrowest thing that still reads
-    # as a nozzle and not as dirt.
-    nub_w = max(1, w // 8)
+    # Nozzle footprint, derived rather than typed so a bigger RCS block gets
+    # proportionally bigger nozzles: half-width of the up/down pair, half-height of the
+    # side pair. Four texels across on today's 32-texel block is the smallest thing that
+    # still reads as a nozzle instead of as dirt.
+    nub_x = max(2, w // 8)
+    nub_y = max(1, h // 4)
+
+    # Cooling-channel pitch on engine bells: a groove every p-th column. An eighth of the
+    # width gives eight channels on the Condor and still two visible ones on the Kestrel —
+    # fewer than that and the bell reads as plain black again.
+    rib_pitch = max(3, w // 8)
 
     px = bytearray(w * h * 4)
     for ty in range(h):
@@ -310,64 +363,148 @@ def paint_sprite(part):
             v = (ty + 0.5) / h
 
             if is_engine:
-                # A bell: dark metal, with vertical ribs picked out by alternating a
-                # slightly lighter shade every other texel column, and a lighter throat
-                # band across the top where it meets the tank above it.
-                base = lerp_rgb(hull_dark, hull_shade, 0.0 if (tx & 1) else 0.22)
-                if v < 0.28:
-                    base = lerp_rgb(base, hull_shade, 0.55)
-                r, g, b = base
+                # Painted top-down as the hardware stack an engine actually is.
+                if v < 0.10:
+                    # Mount plate: the flange bolted flat against whatever sits above.
+                    r, g, b = hull_dark
+                elif v < 0.34:
+                    # Machinery deck carrying the turbopump dome. The dome is its own
+                    # ellipse, lighter than the deck, with a lighter core still where
+                    # the light lands — three tones inside one shape, no outlines.
+                    e = ((u - 0.5) / 0.17) ** 2 + ((v - 0.30) / 0.13) ** 2
+                    if e < 1.0:
+                        r, g, b = lerp_rgb(hull_dark, hull_shade, 0.30)
+                        if e < 0.45:
+                            r, g, b = lerp_rgb(hull_dark, hull_shade, 0.48)
+                    else:
+                        r, g, b = hull_dark
+                elif v < 0.42:
+                    # Throat shadow: the darkest band on the sprite, pinching the bell
+                    # off from the machinery above it. The hull already draws narrow-
+                    # throat-wide-exit as a silhouette; this is where the flare starts.
+                    r, g, b = hull_dark
+                else:
+                    # The bell: dark metal brighter down the centreline, because the
+                    # expansion cone faces the viewer there and falls into shade at the
+                    # silhouette edges.
+                    t = 1.0 - abs(u - 0.5) * 1.7
+                    t = 0.0 if t < 0.0 else t
+                    r, g, b = lerp_rgb(hull_dark, hull_shade, 0.08 + 0.20 * t)
+                    # Cooling channels: a lighter groove every rib_pitch columns, so the
+                    # regenerative passages read without turning into stripes.
+                    if tx % rib_pitch == rib_pitch // 2:
+                        r, g, b = lerp_rgb((r, g, b), hull_shade, 0.14)
+                    # Inner-exit shadow: an ellipse straddling the bottom edge, dark as
+                    # the throat — the hollow you see looking INTO a nozzle.
+                    e = ((u - 0.5) / 0.40) ** 2 + ((v - 1.04) / 0.13) ** 2
+                    if e < 1.0:
+                        r, g, b = hull_dark
+                    # Exit lip: the last rows go light — SFS bells end on a thin bright
+                    # rim, and it doubles as the sprite's grounding edge against space.
+                    if ty >= h - 2:
+                        r, g, b = lerp_rgb((r, g, b), hull_light, 0.55)
+
+            elif is_leg:
+                # Structure only, and everything else goes FULLY TRANSPARENT even though
+                # the hull covers it — this is what makes the sprite read as a leg rather
+                # than as a striped rectangle. Two struts run top-corner to bottom-centre
+                # (the folded A-frame whose apex is where MECH_LEG_REACH puts the foot),
+                # meeting a foot pad two rows deep with one lit bevel row.
+                d1 = seg_dist(tx + 0.5, ty + 0.5, 0.5, 0.5, w / 2.0, float(h))
+                d2 = seg_dist(tx + 0.5, ty + 0.5, w - 0.5, 0.5, w / 2.0, float(h))
+                pad = ty >= h - 2 and abs((tx + 0.5) - w / 2.0) <= w // 8
+                if not (d1 < 1.1 or d2 < 1.1 or pad):
+                    continue
+                if pad and ty == h - 2:
+                    r, g, b = lerp_rgb(hull_dark, hull_light, 0.30)
+                else:
+                    r, g, b = hull_dark
+
             else:
-                r, g, b = cylinder_colour(u, hull_shade, hull_mid, hull_light)
-                # End caps: one darker texel row top and bottom, so two stacked tanks read
-                # as two tanks rather than as one long tube.
-                if ty == 0 or ty == h - 1:
-                    r, g, b = lerp_rgb((r, g, b), hull_shade, 0.75)
-                # Hazard stripes, over the ramp so the cylinder survives. The diagonal is
-                # (tx + ty) so it runs the same way on every sprite regardless of size, and
-                # the period is 4 texels — two on, two off — which is the coarsest stripe
-                # that still reads as a stripe on a 16-texel-wide part.
-                elif separates and ((tx + ty) & 3) < 2:
-                    r, g, b = lerp_rgb((r, g, b), hazard, 0.85)
+                # Everything that is hull-metal shares the same two shading cues: the
+                # horizontal cylinder ramp plus the vertical sheen on top of it.
+                ramp = vertical_sheen(
+                    cylinder_colour(u, hull_shade, hull_mid, hull_light), v)
 
-                # RCS nozzles. Painted AFTER the end caps and at full HULL_DARK rather
-                # than blended, because a nub that is half hull colour on a 4-texel-tall
-                # sprite is a smudge. Top and bottom rows only: those are the rows that
-                # touch open space, which is where a thruster can actually point.
-                if is_rcs and (ty == 0 or ty == h - 1) and (tx < nub_w or tx >= w - nub_w):
-                    r, g, b = hull_dark
+                if separates:
+                    # Decoupler: double hazard ring flanking a dark centre seam. One
+                    # texel per band at today's heights is exactly why it reads as
+                    # rings; hazard stays blended OVER the ramp so the part is still a
+                    # cylinder first and a warning second (BRANDING.md rule 3).
+                    seam = ty == h // 2
+                    band = ((h // 2 - 3) <= ty <= (h // 2 - 2)) or \
+                           ((h // 2 + 1) <= ty <= (h // 2 + 2))
+                    rim = ty < 2 or ty >= h - 2
+                    if seam:
+                        r, g, b = lerp_rgb(ramp, hull_dark, 0.75)
+                    elif band:
+                        r, g, b = lerp_rgb(ramp, hazard, 0.85)
+                    elif rim:
+                        r, g, b = lerp_rgb(ramp, hull_light, 0.60)
+                    else:
+                        r, g, b = ramp
 
-                # DOCKING PORT collars (P7). Same rule as the RCS nubs: full HULL_DARK,
-                # after the end caps, because a half-blended ring on an 8x4 sprite would
-                # read as dirt. The WHOLE top and bottom rows go dark rather than just the
-                # corners — the port's mechanism is two capture rings facing up and down
-                # (it docks through either face), so the dark bands are the rings
-                # themselves and the light two-row middle is the seal between them.
-                if is_dock and (ty == 0 or ty == h - 1):
-                    r, g, b = hull_dark
-
-                # P6. The chute's canopy arc: one band of the circle about the sprite's
-                # BOTTOM CENTRE — the hinge the canopy hangs from. Radii 0.58..0.86 of the
-                # half-width put the band across the middle of the canister at every size
-                # this part family is likely to come in, and full HULL_DARK like every
-                # other mechanism here.
-                if is_chute:
-                    nx = ((tx + 0.5) / w) * 2.0 - 1.0        # -1..1 across the sprite
-                    ry = (h - ty - 0.5) / h                  # 0 bottom row, 1 top row
-                    e = math.sqrt(nx * nx + ry * ry)
-                    if abs(e - 0.72) < 0.14:
+                elif is_rcs:
+                    # Nozzle stubs centred on each EDGE, full HULL_DARK and unblended —
+                    # a half-hull smudge on an 8-texel-tall block reads as dirt. Top and
+                    # bottom carry the +Y/-Y pair, the short ends carry +X/-X, matching
+                    # sim/part.h's four-nozzle convention.
+                    r, g, b = ramp
+                    if (ty == 0 or ty == h - 1) and abs(tx - w // 2) < nub_x:
+                        r, g, b = hull_dark
+                    if (tx == 0 or tx == w - 1) and abs(ty - (h - 1) // 2) < nub_y:
                         r, g, b = hull_dark
 
-                # P6. The leg's splayed struts: from each top corner down to the middle of
-                # the bottom edge, one texel either side of each line. That triangle is the
-                # shadow of the deployed geometry — the foot lands exactly at its apex.
-                if is_leg:
-                    px_ = tx + 0.5
-                    py_ = ty + 0.5                          # 0 at the TOP row
-                    d1 = seg_dist(px_, py_, 0.0, 0.0, w / 2.0, float(h))
-                    d2 = seg_dist(px_, py_, float(w), 0.0, w / 2.0, float(h))
-                    if d1 < 1.0 or d2 < 1.0:
+                elif is_chute:
+                    # Stowed state only: packed canopy as a dark domed cap, deepest mid-
+                    # canister (a parabola in nx), on a mouth ring, above plain metal.
+                    # The open canopy is another draw path's problem entirely.
+                    nx = u * 2.0 - 1.0                     # -1..1 across the canister
+                    cap_d = 0.26 + 0.18 * (1.0 - nx * nx)  # cap depth, fraction of h
+                    if v < cap_d:
                         r, g, b = hull_dark
+                        if v > cap_d - 1.5 / h:            # pack-door retaining band
+                            r, g, b = lerp_rgb(hull_dark, hull_shade, 0.45)
+                    elif v < cap_d + 1.5 / h:
+                        r, g, b = lerp_rgb(hull_dark, hull_light, 0.50)   # mouth ring
+                    else:
+                        r, g, b = ramp
+                        if ty >= h - 2:
+                            r, g, b = lerp_rgb(ramp, hull_light, 0.55)
+
+                elif is_dock:
+                    # Ringed collar built symmetrically about the mid-height — outer
+                    # capture ring, shoulder, inner ring, seal — with alignment ticks
+                    # at the seal's ends so rotation is visible at a glance. Measuring
+                    # distance from the middle in ROWS keeps it symmetric for free at
+                    # any height this family ever grows to.
+                    mid = abs(ty - (h - 1) / 2.0)
+                    if mid > 2.5:
+                        r, g, b = hull_dark
+                    elif mid > 1.5:
+                        r, g, b = lerp_rgb(hull_dark, hull_light, 0.35)
+                    elif mid > 0.5:
+                        r, g, b = hull_dark
+                    elif tx < w // 8 or tx >= w - w // 8:
+                        r, g, b = hull_dark
+                    else:
+                        r, g, b = hull_light
+
+                else:
+                    # Tank, and nose_cone. Both get the same three layers; only the tip
+                    # and the weld differ, keyed off the id because neither belongs in
+                    # parts.txt as data. Bottom rim always (that joint meets the stack);
+                    # top rim and weld only on true cylinders — ringing a tapering tip
+                    # would halo thin air.
+                    is_nose = part["id"] == "nose_cone"
+                    r, g, b = ramp
+                    if ty >= h - 2:
+                        r, g, b = lerp_rgb(ramp, hull_light, 0.65)
+                    if not is_nose:
+                        if ty < 2:
+                            r, g, b = lerp_rgb(ramp, hull_light, 0.65)
+                        elif h >= 12 and ty == h // 2:
+                            r, g, b = lerp_rgb(ramp, hull_shade, 0.20)
 
             a = (hits * 255) // (SS * SS)
             o = (ty * w + tx) * 4
@@ -380,29 +517,43 @@ def paint_sprite(part):
 
 
 def pack(sprites):
-    """A plain shelf packer: sprites are already sorted by id, they are laid left to right
-    until the row is full, then a new shelf starts below the tallest so far.
+    """A first-fit-decreasing shelf packer: TALLEST sprite first, each into the FIRST
+    existing shelf it still fits, a new shelf below the rest when none does.
 
-    Not the tightest packing there is, and deliberately so — a smarter packer whose output
-    depends on the input order would make every rectangle in the manifest move whenever a
-    part was renamed, and the whole point of this file is that the layout is reproducible.
+    History: this was a plain left-to-right walk over the id-sorted list, which fit the
+    128 x 256 parts region at 8 texels/metre. At 16 it needed 276 rows and overflowed —
+    and the region cannot grow, because tests/test_atlas_uv.c pins HOST_ATLAS_H 256 and
+    HOST_ATLAS_STAR_X 256, capping this strip at 128 wide forever. The single-shelf walk
+    also strands whole rows whenever a wide sprite cannot follow a narrow one onto an
+    otherwise empty shelf. First-fit over ALL open shelves keeps those gaps working;
+    these fourteen sprites land in 232 rows instead of not fitting at all.
+
+    Still nowhere near tightest-possible packing, and still exactly reproducible, which
+    is the property PLAN.md 4.2 actually demands: the order is a stable sort on
+    (-height, -width, name), shelves are scanned in creation order, and no step consults
+    anything but the rectangles themselves. Identical input, identical atlas.
     """
     placed = []
-    x = y = shelf_h = 0
-    for name, w, h, px in sprites:
-        # A 1-texel gap, so a bilinear tap at a sprite's edge cannot reach its neighbour.
-        # atlasSpriteUV also insets by half a texel; the gap is what makes that enough.
-        if x + w > PARTS_W:
-            x = 0
-            y += shelf_h + 1
-            shelf_h = 0
-        if y + h > PARTS_H:
-            raise SystemExit(
-                "gen_atlas: the parts region (%dx%d) is full — atlas.h needs a bigger one"
-                % (PARTS_W, PARTS_H))
-        placed.append((name, x, y, w, h, px))
-        x += w + 1
-        shelf_h = max(shelf_h, h)
+    shelves = []                       # [y, height, x_next], in creation order
+    for name, w, h, px in sorted(sprites, key=lambda s: (-s[2], -s[1], s[0])):
+        for sh in shelves:
+            # A 1-texel gap after every sprite, so a magnified bilinear tap at a
+            # sprite's edge cannot reach its neighbour. atlasSpriteUV also insets by
+            # half a texel; the gap is what makes that enough.
+            if sh[2] + w <= PARTS_W:
+                placed.append((name, sh[2], sh[0], w, h, px))
+                sh[2] += w + 1
+                break
+        else:
+            # New shelf. Sprites arrive height-descending, so the newest shelf is
+            # always the lowest one and stacking under shelves[-1] is exact.
+            y = shelves[-1][0] + shelves[-1][1] + 1 if shelves else 0
+            if y + h > PARTS_H:
+                raise SystemExit(
+                    "gen_atlas: the parts region (%dx%d) is full — atlas.h needs a "
+                    "bigger one" % (PARTS_W, PARTS_H))
+            shelves.append([y, h, w + 1])
+            placed.append((name, 0, y, w, h, px))
     return placed
 
 
