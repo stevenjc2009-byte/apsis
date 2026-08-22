@@ -145,6 +145,33 @@ bool screenInitBottomTarget(void)
 	return true;
 }
 
+// The mirror of screenInitBottomTarget, in reverse order: target first, then format,
+// then buffering, then the console — because consoleInit must run LAST to cache the
+// framebuffer that is current once everything else has stood down. Measured parent of
+// the flight-bottom noise: with the editor's target still live, C3D_FrameEnd kept
+// transferring its last frame (editor remnants on the right half) while printf wrote
+// telemetry into a buffer no panel ever showed (the confetti on the left half).
+void screenExitBottomTarget(void)
+{
+	if (!s_bottom)
+		return;
+
+	C3D_RenderTargetDelete(s_bottom);
+	s_bottom = NULL;
+
+	// consoleInit left the bottom in RGB565 (see screenInitBottomTarget's comment about
+	// putting BGR8 back); that is the format the console expects, so it goes back too.
+	gfxSetScreenFormat(GFX_BOTTOM, GSP_RGB565_OES);
+	gfxSetDoubleBuffering(GFX_BOTTOM, false);
+
+	// Re-cache the framebuffer pointer and reset cursor/colour state. Single-buffered
+	// again, there is exactly one bottom buffer, so this pointer cannot go stale until
+	// some future scene takes the screen over once more.
+	consoleInit(GFX_BOTTOM, &s_console);
+	printf("\x1b[2J");   // the target's last frame may still be in the buffer
+	gfxFlushBuffers();
+}
+
 void screenDrawOnTop(void) { C3D_FrameDrawOn(s_top); }
 
 // C20. False here is what makes the skip a skip: the target is never selected, so citro3d

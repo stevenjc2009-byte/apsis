@@ -82,6 +82,14 @@ shaderProgram_s *screenShader(void);
 // exactly as it was and the caller should fail its init rather than draw blind.
 bool screenInitBottomTarget(void);
 
+// The symmetric undo: give the bottom screen back to the text console before a scene
+// whose bottom IS a console (flight telemetry) takes over. Deletes the render target,
+// single-buffers again, restores the console's pixel format and re-runs consoleInit so
+// its cached framebuffer pointer matches reality — without that re-cache every printf
+// lands in memory nobody scans out, which is the noise/garbage class of glitch.
+// Idempotent: with no bottom target it does nothing, so callers may call it freely.
+void screenExitBottomTarget(void);
+
 // NULL until screenInitBottomTarget has succeeded.
 C3D_RenderTarget *screenBottom(void);
 
