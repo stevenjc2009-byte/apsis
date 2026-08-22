@@ -6,6 +6,57 @@ All notable changes to APSIS. Format loosely follows
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-08-22
+
+### Added
+
+- **Part-sheet art pass 2 — sprites rebuilt from a drawing toolkit, not one ramp.**
+  `tools/gen_atlas.py` no longer fills every family from the same horizontal gradient;
+  it now composes four primitives per family the way the hardware itself is assembled.
+  `sheen_band()` draws metal as one strong off-centre highlight band whose falloff
+  sinks all the way to HULL_DARK at the silhouette edges; `vertical_gradient()` keeps
+  the four-stop top-lit falloff multiplied over it; `ellipse_cap()` ends every
+  pressurised cylinder in a shallow domed face plus a crisp one-texel seam arc;
+  `ribbed_bell()` paints nozzles with centre-line glow, circumferential stiffener
+  rings and cooling channels that radiate WITH the flare instead of staying vertical
+  columns. Engines are drawn as the three-segment assembly they are — bolted mount
+  plate with a row of bolt dots, machinery deck carrying turbopump dome plus offset
+  pump hump, dark throat, then the bell finished with an inner-exit shadow and lit
+  exit lip — with per-tier proportions in `ENGINE_TIERS`, so bigger engines spend
+  proportionally less height on plate and more on bell: a longer-winded Condor, not a
+  scaled-up Kestrel. Silhouettes gained curvature without breaking the sprite-subset-
+  of-collision-hull invariant: `engine_profile()` bends each bell's outline inside its
+  hull trapezoid (late flare), and `nose_profile()` closes the cone with an ogive over
+  a straight stacking skirt, both enforced per supersample during rasterisation.
+  tank_wide reads as two stacked drums via its mid-height weld bead (groove plus lit
+  bead, on any cylinder ≥ 24 rows); tank_tiny stays a clean single band. The decoupler,
+  RCS block, parachute, legs and docking port keep their geometry but wear the same
+  material treatment through the shared palette. Atlas dimensions are unchanged
+  (512×256 atlas, 232-row parts blob) and output remains byte-reproducible under
+  `--check`; device build is warning-free and the host suite stays at 2724 passed /
+  0 failed.
+
+### Fixed
+
+- **Main-menu bottom screen glitched for ~0.5 s every few seconds.**
+  The instrument's own console readout was painting into the live LCD.
+  `consoleInit` caches its framebuffer as a plain pointer while the bottom
+  screen is still single-buffered (screen.c); when the title scene takes that
+  screen as its C3D render target via `screenInitBottomTarget`, bottom double
+  buffering comes back on and the cached pointer silently becomes one of the
+  two LCD buffers citro3d's display transfers alternate between. The recurring
+  `metricsPrint` (every ~0.5 s) then wrote changed digits straight into it:
+  whenever that buffer happened to be the one being scanned out, console
+  glyph cells flashed over the menu for a frame or two until the buffer's next
+  transfer wiped them. Bottom screen ONLY (the top never receives console
+  output), periodic, and unaffected by the earlier CSV-worker fix because it
+  was never an SD-write problem at all. It does not reproduce under Azahar,
+  which snapshots each framebuffer at swap time - only real scanout catches
+  mid-scan writes, which is why steve saw it and the automated bursts did not.
+  Fix: main.c gates the one recurring print on `!title`, exactly like the
+  world-readout block already did; measurement itself is unchanged and
+  frames.csv keeps flowing. Full RCA: wiki/apsis/agents/menu-glitch-rca.md.
+
 ## [1.3.0] - 2026-08-22
 
 ### Added
