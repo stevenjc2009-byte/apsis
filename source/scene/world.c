@@ -161,6 +161,14 @@
 // with two styles, and a reader tracing the budget should be able to see both.
 #define NODE_MAX_VERTS TRAJ_MAX_VERTS
 
+// LAUNCHPAD (P3). The home pad and its service tower: ten flat quads, six vertices
+// each, enumerated in the LAUNCHPAD block above worldDraw. Emitted only after ONE
+// viewportAccepts test accepts the whole structure, so the common case — anywhere
+// else on the planet — spends none of this. Counted separately from the terrain's
+// 2 * MAX_RUNGS beside it because it is GPU_TRIANGLES submitted as its own span, not
+// part of the ground's strip.
+#define PAD_MAX_VERTS (10 * 6)
+
 // 10.7. The tutorial's one line, in the 10.5 font: at most TUT_TEXT_MAX glyphs, six
 // vertices each. A separate term rather than folded into the +6 because it is drawn from a
 // DIFFERENT texture (gfx/text.h) and therefore in its own span — a reader working out why
@@ -271,6 +279,7 @@
 
 #define MAX_VERTS (2 * MAX_RUNGS + STAR_MAX_VERTS + PART_MAX_VERTS + PLUME_MAX_VERTS \
                    + TRAJ_MAX_VERTS + NODE_MAX_VERTS + MAP_MAX_VERTS \
+                   + PAD_MAX_VERTS \
                    + TUT_MAX_VERTS + MARKER_LABEL_MAX_VERTS \
                    + TUT_PANEL_VERTS + PAUSE_MAX_VERTS + 6)
 
@@ -4150,6 +4159,207 @@ void worldUpdate(float dt)
 	s_prevAngle = a;
 }
 
+// ---------------------------------------------------------------------------
+// LAUNCHPAD (P3) — the home pad and its service tower.
+//
+// Flight until now spawned the rocket onto anonymous regolith: the place every
+// flight begins had no identity on screen. Two structures fix that, both flat
+// ATLAS_WHITE quads — no new texture, because BRANDING.md's greys exist as
+// vertex colours already and concrete has no texels worth a second sheet of
+// VRAM:
+//
+//   * a CONCRETE SLAB under the spawn point — top face at h = 0, exactly the
+//     surface physFrameSet plants the craft on (phys/craftbody.c), so a landed
+//     rocket reads as standing ON concrete rather than behind its outline;
+//     a lighter deck lip catching the top edge; a dark centre marking under
+//     the stack; and a skirt reaching PAD_SLAB_BURY metres below the surface,
+//     so no terrain pixel ever gaps the join;
+//   * a LATTICE SERVICE TOWER beside it — mast, shorter back rail, three
+//     cross-braces zig-zagging between them, a maintenance arm reaching over
+//     the deck, and a Burn-coloured beacon on top.
+//
+// THE FRAME. Geometry is authored in (s, h): arc offset s in metres SCREEN-
+// RIGHT of the datum and height h in metres above the LOCAL surface, turned
+// into a planet-frame point by walking theta BACK along the arc (screen-right
+// is DECREASING theta — camera.h) and adding h to the terrain radius AT THAT
+// LONGITUDE. Sampling terrainRadiusAt per corner is what seats the slab on the
+// actual ground instead of on a chord across it: over 28 m of deck the
+// curvature is under two millimetres, but the noise terms are free to spend
+// those millimetres, so four extra height calls is the difference between
+// seated and floating.
+//
+// WHY IT DRAWS WHEREVER IT IS VISIBLE rather than only while landed: "landed
+// at the home pad" is Box2D contact state spread across every body, and a pad
+// that pops in when the last wheel settles would be a worse lie than permanent
+// scenery. The pad belongs to the spawn longitude of whatever primary is
+// loaded — PAD_ANGLE, riding adoptPrimary exactly like the terrain under it —
+// and C1 does the gating instead: ONE viewportAccepts circle round the whole
+// structure, rejected before a single vertex exists. A frame flown anywhere
+// else spends two trig calls and a compare.
+//
+// CLEARANCE, DOCUMENTED AS REQUIRED. The widest stock stack is 4 m (tank_wide)
+// and lifts off straight up the radial from s = 0. The mast's inner face is at
+// s = PAD_TOWER_OFFSET = 18 m — sixteen metres of lateral air on the ascent
+// line — and the tower tops out at PAD_TOWER_H = 15 m, below where any
+// plausible gravity turn has begun to bank. The maintenance arm reaches
+// inboard to s = 15.5 m, still eleven-plus metres clear of the stack.
+//
+// LIGHT AND OVERDRAW ACCOUNTING. One dayNightLightAtAngle evaluation at the
+// pad longitude per emitted frame, multiplied into every colour the way the
+// terrain multiplies its per-rung light — the concrete goes down with its
+// ground instead of glowing alone on the night side. Each quad banked its true
+// shoelace pixel area into s_padPx as it was pushed, and the submit charges
+// that to MET_LAYER_TERRAIN rather than borrowing a screen: this layer exists
+// precisely so the meter can see it.
+//
+// BUDGET. Ten quads against PAD_MAX_VERTS's ten; every emitter funnels through
+// padPushQuad, so an eleventh quad cannot arrive without being counted there.
+// ---------------------------------------------------------------------------
+
+#define PAD_SLAB_HALF_W  14.0f   // metres of deck either side of the datum
+#define PAD_SLAB_BURY     1.6f   // skirt depth below the surface, metres
+#define PAD_DECK_LIP      0.45f  // lighter deck strip's thickness, metres
+#define PAD_MARK_HALF     1.5f   // centre marking half-width, metres
+#define PAD_TOWER_OFFSET 18.0f   // mast inner face's arc offset, metres screen-right
+#define PAD_TOWER_H      15.0f   // mast top above the surface, metres
+#define PAD_BRACE_W       0.22f  // cross-brace half-thickness, metres
+#define PAD_CULL_R_M     22.0f   // bounding circle round the whole structure, metres
+
+// The light level the pad was last emitted with, and the pixels it spent. File-scope
+// for the same reason s_plumeVerts is: the submit that spends them is not the code
+// that counted them.
+static float    s_padLight = 1.0f;
+static unsigned s_padPx;
+
+// A pad-frame point (see THE FRAME above) to renderer screen pixels.
+static void padProject(float s, float h, float *sx, float *sy)
+{
+	const double th = (double)PAD_ANGLE - (double)s / PRIMARY_R;
+	const double r  = terrainRadiusAt(&s_terrain, th) + (double)h;
+	const vec2  rel = v2((float)(r * cos(th) - s_cam.pos.x),
+	                     (float)(r * sin(th) - s_cam.pos.y));
+	const vec2  c   = cameraProject(&s_cam, rel);
+	*sx = toScreenX(c.x);
+	*sy = toScreenY(c.y);
+}
+
+// Four projected corners onto the buffer as one white-cell quad, lit by the pad's
+// light, with its pixel area banked for the overdraw meter. Every emitter below
+// funnels through here, so winding order and area accounting exist in one place —
+// the same argument uidraw.c's quad() makes.
+static void padPushQuad(const float x[4], const float y[4],
+                        float cr, float cg, float cb)
+{
+	float u0, v0, u1, v1;
+	atlasCellUV(ATLAS_WHITE, &u0, &v0, &u1, &v1);
+
+	const float r = cr * s_padLight;
+	const float g = cg * s_padLight;
+	const float b = cb * s_padLight;
+
+	push(x[0], y[0], u0, v1, r, g, b, 1.0f);
+	push(x[1], y[1], u1, v1, r, g, b, 1.0f);
+	push(x[2], y[2], u1, v0, r, g, b, 1.0f);
+
+	push(x[0], y[0], u0, v1, r, g, b, 1.0f);
+	push(x[2], y[2], u1, v0, r, g, b, 1.0f);
+	push(x[3], y[3], u0, v0, r, g, b, 1.0f);
+
+	// Shoelace half-area, absolute. fabsf because clockwise-vs-anticlockwise
+	// depends on things nobody editing geometry should have to remember.
+	const float area = 0.5f * fabsf((x[0] - x[1]) * (y[2] - y[1])
+	                                + (x[2] - x[1]) * (y[0] - y[1]));
+	s_padPx += (unsigned)(area < 0.0f ? 0.0f : area);
+}
+
+// An axis-aligned pad-frame rectangle, corners (s0,h0)..(s1,h1).
+static void padQuad(float s0, float h0, float s1, float h1,
+                    float cr, float cg, float cb)
+{
+	float x[4], y[4];
+	padProject(s0, h0, &x[0], &y[0]);
+	padProject(s1, h0, &x[1], &y[1]);
+	padProject(s1, h1, &x[2], &y[2]);
+	padProject(s0, h1, &x[3], &y[3]);
+	padPushQuad(x, y, cr, cg, cb);
+}
+
+// A bar of half-thickness t between two pad-frame points — what a cross-brace is,
+// given that the PICA200 has no line primitive (gfx/screen.h) and a brace is a line
+// that grew up.
+static void padBar(float s0, float h0, float s1, float h1, float t,
+                   float cr, float cg, float cb)
+{
+	const float ds  = s1 - s0;
+	const float dh  = h1 - h0;
+	const float len = sqrtf(ds * ds + dh * dh);
+	if (len <= 0.0f)
+		return;   // a zero-length brace is a point, and no primitive draws points
+
+	const float ns = -dh / len * t;
+	const float nh =  ds / len * t;
+
+	float x[4], y[4];
+	padProject(s0 + ns, h0 + nh, &x[0], &y[0]);
+	padProject(s1 + ns, h1 + nh, &x[1], &y[1]);
+	padProject(s1 - ns, h1 - nh, &x[2], &y[2]);
+	padProject(s0 - ns, h0 - nh, &x[3], &y[3]);
+	padPushQuad(x, y, cr, cg, cb);
+}
+
+static void padEmit(void)
+{
+	// C1, whole-structure edition: one circle round everything the pad could
+	// draw, tested before anything is built. The radius converts to pixels here
+	// because the cull speaks pixels and the pad speaks architecture.
+	float cx, cy;
+	padProject((PAD_TOWER_OFFSET - PAD_SLAB_HALF_W) * 0.5f,
+	           (PAD_TOWER_H - PAD_SLAB_BURY) * 0.5f, &cx, &cy);
+	if (!viewportAccepts(v2(cx, cy),
+	                     (float)((double)PAD_CULL_R_M / s_cam.mpp),
+	                     APSIS_TOP_W, APSIS_TOP_H))
+		return;
+
+	s_padPx    = 0;
+	s_padLight = dayNightLightAtAngle(&s_day, (double)PAD_ANGLE);
+
+	// The slab: body, then the deck lip that catches light along its top edge,
+	// then the centre marking the stack parks over. Drawn back-to-front within
+	// the group for the usual no-depth-buffer reason.
+	padQuad(-PAD_SLAB_HALF_W, -PAD_SLAB_BURY, PAD_SLAB_HALF_W, 0.0f,
+	        0.36f, 0.37f, 0.39f);
+	padQuad(-PAD_SLAB_HALF_W, -PAD_DECK_LIP, PAD_SLAB_HALF_W, 0.0f,
+	        0.52f, 0.53f, 0.55f);
+	padQuad(-PAD_MARK_HALF, -PAD_DECK_LIP, PAD_MARK_HALF, 0.0f,
+	        0.16f, 0.17f, 0.19f);
+
+	// The tower. Every offset is metres from the datum; the mast's inner face
+	// lands exactly on PAD_TOWER_OFFSET, which CLEARANCE above promises. The
+	// back rail stops three metres short of the mast so the silhouette reads as
+	// lattice rather than as two parallel slabs, and the braces alternate their
+	// lean between the two — the classic zig-zag that says "structure".
+	const float tx = PAD_TOWER_OFFSET;
+	padQuad(tx,        0.0f, tx + 1.2f, PAD_TOWER_H,
+	        0.227f, 0.251f, 0.286f);   // Hull dark, BRANDING.md
+	padQuad(tx + 2.0f, 0.0f, tx + 2.6f, PAD_TOWER_H - 3.0f,
+	        0.32f, 0.35f, 0.39f);
+	padBar(tx + 1.2f, 1.0f,  tx + 2.0f, 4.5f,
+	       PAD_BRACE_W, 0.42f, 0.45f, 0.49f);
+	padBar(tx + 2.6f, 4.5f,  tx + 2.0f, 8.0f,
+	       PAD_BRACE_W, 0.42f, 0.45f, 0.49f);
+	padBar(tx + 1.2f, 8.0f,  tx + 2.0f, 11.5f,
+	       PAD_BRACE_W, 0.42f, 0.45f, 0.49f);
+
+	// The maintenance arm reaching over the deck toward the rocket, and the
+	// beacon on the mast top. Burn orange (BRANDING.md), read as a LIGHT — not
+	// hazard amber, which this palette reserves for things that separate or
+	// explode, and a service tower does neither on its own.
+	padQuad(tx - 2.5f, PAD_TOWER_H - 1.0f, tx + 2.6f, PAD_TOWER_H - 0.4f,
+	        0.541f, 0.573f, 0.620f);   // Hull shade, BRANDING.md
+	padQuad(tx + 0.3f, PAD_TOWER_H, tx + 0.9f, PAD_TOWER_H + 0.6f,
+	        1.0f, 0.604f, 0.235f);
+}
+
 void worldDraw(void)
 {
 	C3D_BindProgram(screenShader());
@@ -4341,6 +4551,14 @@ void worldDraw(void)
 		}
 	}
 	const unsigned terrCount = s_used - terrFirst;
+
+	// -- layer 3b: the launchpad (LAUNCHPAD (P3)) ---------------------------------
+	// Immediately after the ground it stands on and before anything that can move:
+	// scenery sits under scenery's movers. padEmit culls itself against the
+	// viewport first, so a frame flown away from the pad adds zero here.
+	const unsigned padFirst = s_used;
+	padEmit();
+	const unsigned padCount = s_used - padFirst;
 
 	// -- layer 4: the map (6.3, C13 + the SOI rings) ---------------------------------
 	// Above the terrain and below the trajectory. A body drawn here is one this layer has
@@ -4588,6 +4806,13 @@ void worldDraw(void)
 		C3D_DrawArrays(GPU_TRIANGLE_STRIP, terrFirst, terrCount);
 		metricsCountDrawLayer(MET_LAYER_TERRAIN, terrCount,
 		                      (unsigned)(APSIS_TOP_W * APSIS_TOP_H / 2));
+	}
+	if (padCount) {
+		C3D_DrawArrays(GPU_TRIANGLES, padFirst, padCount);
+		// Filed under TERRAIN because it is the ground's own furniture; the pixel
+		// charge is the quads' shoelace area banked during emission, not a screen
+		// — the same honesty MET_LAYER_ATMO's band-width charge insists on.
+		metricsCountDrawLayer(MET_LAYER_TERRAIN, padCount, s_padPx);
 	}
 	if (mapCount) {
 		C3D_DrawArrays(GPU_TRIANGLES, mapFirst, mapCount);
