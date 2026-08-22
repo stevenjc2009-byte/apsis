@@ -39,8 +39,28 @@
 # `bodies 2  grp 0  brk 1` with `m 8700/8400` on a craft still sitting on the pad.
 # 4 MN puts the spawn impact at 0.42 of the limit instead of 1.11 of it.
 
+# tank_half is tank_small at half the HEIGHT: 2.0 x 2.0 m, so half the volume. Mass
+# follows volume — 200 kg dry and 1800 kg of fuel are exactly tank_small's figures
+# divided by two — because fuel is stored in the tank, not along its height. Same cd and
+# strength as every other hull segment; whole texels (16 x 16) as tools/gen_atlas.py
+# demands.
+part tank_half
+	label   Half Tank
+	category tanks
+	sprite  tank_half
+	size    2.0 2.0
+	mass    200
+	fuel    1800
+	drag    0.30
+	strength 4000000
+	hull    -1.0 -1.0   1.0 -1.0   1.0 1.0   -1.0 1.0
+	node    top     0.0  1.0
+	node    bottom  0.0 -1.0
+end
+
 part tank_small
 	label   Small Tank
+	category tanks
 	sprite  tank_small
 	size    2.0 4.0
 	mass    400
@@ -52,12 +72,98 @@ part tank_small
 	node    bottom  0.0 -2.0
 end
 
+# THE TANK LAW, now that five tanks obey it and it can be written down once instead of
+# re-derived per part: a tank holds 50 kg of structure and 450 kg of fuel per SQUARE
+# METRE of drawn size, because this simulator is two-dimensional and a part's drawn area
+# is its volume. Height alone gives the 2.0 m family its ladder (tiny 1 m, half 2 m,
+# small 4 m, med 6 m — mass linear in each); width gives tank_wide its step up (same
+# height as small, twice the area, twice both masses). Check any entry below against the
+# law and it lands exactly; a future tank that misses it needs a reason written down.
+
+# tank_tiny is tank_small at a quarter of the height: 2.0 x 1.0 m. A quarter of the
+# area, so a quarter of both figures — 100 kg dry, 900 kg of fuel. It tops stacks and
+# fills gaps where a half tank is still too much tube. Whole texels (16 x 8) as
+# tools/gen_atlas.py demands.
+part tank_tiny
+	label   Tiny Tank
+	category tanks
+	sprite  tank_tiny
+	size    2.0 1.0
+	mass    100
+	fuel    900
+	drag    0.30
+	strength 4000000
+	hull    -1.0 -0.5   1.0 -0.5   1.0 0.5   -1.0 0.5
+	node    top     0.0  0.5
+	node    bottom  0.0 -0.5
+end
+
+# tank_med is tank_small at one and a half times the height: 2.0 x 6.0 m, one and a half
+# times the area — 600 kg dry and 5400 kg of fuel. It is the core-stage tank: one join
+# instead of the two that stacking a small on a small would need, and joins are what
+# break. Whole texels (16 x 48) as tools/gen_atlas.py demands.
+part tank_med
+	label   Medium Tank
+	category tanks
+	sprite  tank_med
+	size    2.0 6.0
+	mass    600
+	fuel    5400
+	drag    0.30
+	strength 4000000
+	hull    -1.0 -3.0   1.0 -3.0   1.0 3.0   -1.0 3.0
+	node    top     0.0  3.0
+	node    bottom  0.0 -3.0
+end
+
+# tank_wide is the first part broader than 2.0 m: 4.0 x 4.0 m beside tank_small's
+# 2.0 x 4.0. Same height, twice the area, so exactly twice both figures — 800 kg dry and
+# 7200 kg of fuel, the tank law surviving its first change of axis. Whole texels
+# (32 x 32) as tools/gen_atlas.py demands.
+part tank_wide
+	label   Wide Tank
+	category tanks
+	sprite  tank_wide
+	size    4.0 4.0
+	mass    800
+	fuel    7200
+	drag    0.30
+	strength 4000000
+	hull    -2.0 -2.0   2.0 -2.0   2.0 2.0   -2.0 2.0
+	node    top     0.0  2.0
+	node    bottom  0.0 -2.0
+end
+
+# nose_cone caps a stack, and honesty first about what it does NOT do: the drag model
+# (4.5) takes the craft's maximum part width as its cross-section, so a tapered cap
+# changes nothing about drag — it is here so a finished rocket reads as one, and so a
+# payload fairing has something to be when Phase 9 comes for it. BRANDING.md names nose
+# cones twice as anticipated art ("engine bells, greebles, nose cones"), and the atlas
+# pipeline note says the cylinder ramp is reused by every tank, nose cone and fairing —
+# which is why gen_atlas.py needed no extension for it. The hull tapers to a 0.5 m flat
+# tip, CCW and convex like every other. 100 kg is the decoupler's mass: it is a shell,
+# mostly air inside. Filed under utility because it neither stores nor burns anything.
+# Whole texels (16 x 16).
+part nose_cone
+	label   Nose Cone
+	category utility
+	sprite  nose_cone
+	size    2.0 2.0
+	mass    100
+	drag    0.30
+	strength 4000000
+	hull    -1.0 -1.0   1.0 -1.0   0.25 1.0   -0.25 1.0
+	node    top     0.0  1.0
+	node    bottom  0.0 -1.0
+end
+
 # Thrust is quoted in vacuum and scaled down by ambient pressure at the point of use
 # (4.4), the same way the two ISP figures are — so `thrust` here is the vacuum figure,
 # never the sea-level one. Getting that backwards makes a rocket that gets weaker as it
 # climbs, which looks like a drag bug and is not one.
 part engine_small
 	label   Kestrel
+	category engines
 	sprite  engine_small
 	size    2.0 1.5
 	mass    300
@@ -72,6 +178,56 @@ part engine_small
 	engine  bottom
 end
 
+# The rest of the thrust ladder engine_small started, both anchored on it in vacuum
+# newtons so the tiers are exact: mid is 1.5 x 120 kN = 180 kN, big is 2.5 x = 300 kN.
+#
+# ISP DOES NOT SCALE BY THE TIER. 1.5 x Kestrel's figures would put a mid engine at
+# 375 s sea level — above every real first-stage engine and strictly better than the
+# small in every column, which turns a ladder into a single rung with two decorations.
+# What bell length actually buys is expansion ratio, and that pays in VACUUM, so isp
+# drifts up modestly as the bells grow (260/305 mid, 270/315 big) while every other cost
+# climbs faster than thrust does: dry mass scales like the metal it is made of (1.5 x and
+# 2.33 x Kestrel's), and gimbal range falls as nozzles get heavier to swing — 5, then 4,
+# then 3 degrees.
+#
+# Sizes grow in width AND height because a bigger throat wants a longer bell, and the
+# sprite IS the hull, so the art cannot disagree with the numbers. engine_big's 4.0 m
+# footprint is chosen to match tank_wide's girth exactly, so the wide tank has an engine
+# that fits under it without overhang. All whole texels: 24 x 16 and 32 x 24.
+part engine_mid
+	label   Saker
+	category engines
+	sprite  engine_mid
+	size    3.0 2.0
+	mass    450
+	thrust  180000
+	isp     260 305
+	drag    0.40
+	strength 4000000
+	gimbal  4
+	hull    -1.5 -1.0   1.5 -1.0   1.05 1.0   -1.05 1.0
+	node    top     0.0  1.0
+	node    bottom  0.0 -1.0
+	engine  bottom
+end
+
+part engine_big
+	label   Condor
+	category engines
+	sprite  engine_big
+	size    4.0 3.0
+	mass    700
+	thrust  300000
+	isp     270 315
+	drag    0.40
+	strength 4000000
+	gimbal  3
+	hull    -2.0 -1.5   2.0 -1.5   1.4 1.5   -1.4 1.5
+	node    top     0.0  1.5
+	node    bottom  0.0 -1.5
+	engine  bottom
+end
+
 # 5.2. `separate` is both the impulse and the fact that this is a decoupler — there is no
 # `kind` field, and source/sim/part.h says why. It is in NEWTON-SECONDS, applied equal and
 # opposite to the two stages at the instant the join is cut, so the number to reason about
@@ -83,6 +239,7 @@ end
 # is 4 texels, and 2.0 x 0.5 lands on whole texels as tools/gen_atlas.py demands.
 part decoupler_small
 	label   Separator
+	category utility
 	sprite  decoupler_small
 	size    2.0 0.5
 	mass    100
@@ -111,6 +268,7 @@ end
 # light hull and dark mechanism, so the thing that does the work is the thing that is dark.
 part rcs_block
 	label   RCS Block
+	category utility
 	sprite  rcs_block
 	size    2.0 0.5
 	mass    80

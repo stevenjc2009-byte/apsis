@@ -95,6 +95,8 @@ typedef struct {
 	char id[PART_ID_MAX];       // unique key, referenced by saves and by the editor
 	char label[PART_LABEL_MAX]; // what a player sees
 	char sprite[PART_ID_MAX];   // name in the 4.2 atlas manifest, NOT a texel rect
+	char category[PART_ID_MAX]; // which browser rail entry the editor files it under:
+	                            // "tanks", "engines", "utility", ... Default "utility".
 
 	float width, height;   // metres. Drawing size, and the drag cross-section (4.5).
 	float dry_mass;        // kg, empty

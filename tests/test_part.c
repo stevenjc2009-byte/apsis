@@ -102,25 +102,44 @@ void test_part(void)
 
 			if (ok) {
 				// Two at Phase 4, three since 5.2 added the decoupler, four since
-				// 5.5 added the RCS block. Pinned to an exact count on purpose: a
-				// part that appears in this file without a test is a part nothing
-				// checks the numbers of.
-				CHECK_EQ_INT("it defines four parts", t.count, 4);
+				// 5.5 added the RCS block, five since the half-size tank arrived,
+				// eleven since the v0.4 library grew the tank family out to tiny,
+				// medium and wide, extended the engine ladder with the Saker and
+				// the Condor, and finally shipped the nose cone part.h promised.
+				// Pinned to an exact count on purpose: a part that appears in this
+				// file without a test is a part nothing checks the numbers of.
+				CHECK_EQ_INT("it defines eleven parts", t.count, 11);
 
 				const Part *tank = partFind(&t, "tank_small");
 				const Part *eng  = partFind(&t, "engine_small");
 				const Part *dec  = partFind(&t, "decoupler_small");
 				const Part *rcs  = partFind(&t, "rcs_block");
+				const Part *half = partFind(&t, "tank_half");
+				const Part *tiny = partFind(&t, "tank_tiny");
+				const Part *med  = partFind(&t, "tank_med");
+				const Part *wide = partFind(&t, "tank_wide");
+				const Part *nose = partFind(&t, "nose_cone");
+				const Part *mid  = partFind(&t, "engine_mid");
+				const Part *big  = partFind(&t, "engine_big");
 				CHECK_TRUE("tank_small is there", tank != NULL);
 				CHECK_TRUE("engine_small is there", eng != NULL);
 				CHECK_TRUE("decoupler_small is there", dec != NULL);
 				CHECK_TRUE("rcs_block is there", rcs != NULL);
+				CHECK_TRUE("tank_half is there", half != NULL);
+				CHECK_TRUE("tank_tiny is there", tiny != NULL);
+				CHECK_TRUE("tank_med is there", med != NULL);
+				CHECK_TRUE("tank_wide is there", wide != NULL);
+				CHECK_TRUE("nose_cone is there", nose != NULL);
+				CHECK_TRUE("engine_mid is there", mid != NULL);
+				CHECK_TRUE("engine_big is there", big != NULL);
 				CHECK_TRUE("a part that does not exist is not there",
 				           partFind(&t, "nope") == NULL);
 
 				if (dec) {
 					// 4000 N s under a 4300 kg upper stage is 0.93 m/s of
 					// separation - the figure data/parts.txt reasons about.
+					CHECK_TRUE("the decoupler is filed under utility",
+					           strcmp(dec->category, "utility") == 0);
 					CHECK_NEAR_F("the decoupler carries 4000 N s",
 					             dec->sep_impulse, 4000.0f, 0.001f);
 					CHECK_TRUE("the decoupler is a decoupler", partIsDecoupler(dec));
@@ -155,12 +174,140 @@ void test_part(void)
 					CHECK_NEAR_F("the tank's top node is at the top of the hull",
 					             tank->node[partNodeIndex(tank, "top")].pos.y,
 					             tank->height * 0.5f, 0.001f);
+					CHECK_TRUE("the tank is filed under tanks",
+					           strcmp(tank->category, "tanks") == 0);
+				}
+
+				if (half) {
+					// The half-size tank: half of tank_small's volume in height
+					// alone, so half of both masses. Everything else matches the
+					// rest of the hull segments.
+					CHECK_TRUE("the half tank's label kept its space",
+					           strcmp(half->label, "Half Tank") == 0);
+					CHECK_TRUE("the half tank is filed under tanks",
+					           strcmp(half->category, "tanks") == 0);
+					CHECK_NEAR_F("the half tank is 2.0 m wide",
+					             half->width, 2.0f, 0.001f);
+					CHECK_NEAR_F("the half tank is 2.0 m tall",
+					             half->height, 2.0f, 0.001f);
+					CHECK_NEAR_F("the half tank is 200 kg dry",
+					             half->dry_mass, 200.0f, 0.001f);
+					CHECK_NEAR_F("the half tank is 1800 kg of fuel",
+					             half->fuel_mass, 1800.0f, 0.001f);
+					CHECK_NEAR_F("the half tank's wet mass is dry plus fuel",
+					             partWetMass(half), 2000.0f, 0.001f);
+					CHECK_TRUE("the half tank is a tank", partIsTank(half));
+					CHECK_TRUE("the half tank is not an engine", !partIsEngine(half));
+					CHECK_TRUE("the half tank does not separate", !partIsDecoupler(half));
+					CHECK_EQ_INT("the half tank has no engine node", half->engine_node, -1);
+					CHECK_EQ_INT("the half tank's hull is a quad", half->hull_count, 4);
+					CHECK_EQ_INT("the half tank has two nodes", half->node_count, 2);
+					// 8 texels per metre (BRANDING.md), so both sides must be whole
+					// texels or tools/gen_atlas.py stops rather than rounding.
+					CHECK_NEAR_F("its width is whole texels",
+					             half->width * 8.0f, 16.0f, 0.0001f);
+					CHECK_NEAR_F("its height is whole texels",
+					             half->height * 8.0f, 16.0f, 0.0001f);
+				}
+
+				// The v0.4 tank family. Each is checked against the tank law
+				// data/parts.txt states once for all five: 50 kg of structure
+				// and 450 kg of fuel per square metre of drawn area — so the
+				// masses below are not four more magic numbers, they are the
+				// same two numbers divided out again.
+				if (tiny) {
+					CHECK_TRUE("the tiny tank is filed under tanks",
+					           strcmp(tiny->category, "tanks") == 0);
+					CHECK_NEAR_F("the tiny tank is 2.0 m wide", tiny->width, 2.0f, 0.001f);
+					CHECK_NEAR_F("the tiny tank is 1.0 m tall", tiny->height, 1.0f, 0.001f);
+					CHECK_NEAR_F("the tiny tank is 100 kg dry", tiny->dry_mass, 100.0f, 0.001f);
+					CHECK_NEAR_F("the tiny tank is 900 kg of fuel",
+					             tiny->fuel_mass, 900.0f, 0.001f);
+					CHECK_NEAR_F("the tiny tank's wet mass is dry plus fuel",
+					             partWetMass(tiny), 1000.0f, 0.001f);
+					CHECK_TRUE("the tiny tank is a tank", partIsTank(tiny));
+					CHECK_TRUE("the tiny tank is nothing else",
+					           !partIsEngine(tiny) && !partIsDecoupler(tiny));
+					CHECK_EQ_INT("the tiny tank's hull is a quad", tiny->hull_count, 4);
+					CHECK_EQ_INT("the tiny tank has two nodes", tiny->node_count, 2);
+					CHECK_NEAR_F("its width is whole texels",
+					             tiny->width * 8.0f, 16.0f, 0.0001f);
+					CHECK_NEAR_F("its height is whole texels",
+					             tiny->height * 8.0f, 8.0f, 0.0001f);
+				}
+
+				if (med) {
+					CHECK_TRUE("the medium tank is filed under tanks",
+					           strcmp(med->category, "tanks") == 0);
+					CHECK_NEAR_F("the medium tank is 2.0 m wide", med->width, 2.0f, 0.001f);
+					CHECK_NEAR_F("the medium tank is 6.0 m tall", med->height, 6.0f, 0.001f);
+					CHECK_NEAR_F("the medium tank is 600 kg dry", med->dry_mass, 600.0f, 0.001f);
+					CHECK_NEAR_F("the medium tank is 5400 kg of fuel",
+					             med->fuel_mass, 5400.0f, 0.001f);
+					CHECK_NEAR_F("the medium tank's wet mass is dry plus fuel",
+					             partWetMass(med), 6000.0f, 0.001f);
+					CHECK_TRUE("the medium tank is a tank", partIsTank(med));
+					CHECK_TRUE("the medium tank is nothing else",
+					           !partIsEngine(med) && !partIsDecoupler(med));
+					CHECK_EQ_INT("the medium tank's hull is a quad", med->hull_count, 4);
+					CHECK_EQ_INT("the medium tank has two nodes", med->node_count, 2);
+					CHECK_NEAR_F("its width is whole texels",
+					             med->width * 8.0f, 16.0f, 0.0001f);
+					CHECK_NEAR_F("its height is whole texels",
+					             med->height * 8.0f, 48.0f, 0.0001f);
+				}
+
+				if (wide) {
+					// The first break from the 2.0 m girth: twice the diameter at
+					// tank_small's height, so by the area law exactly twice both
+					// of its figures.
+					CHECK_TRUE("the wide tank is filed under tanks",
+					           strcmp(wide->category, "tanks") == 0);
+					CHECK_NEAR_F("the wide tank is 4.0 m wide", wide->width, 4.0f, 0.001f);
+					CHECK_NEAR_F("the wide tank is 4.0 m tall", wide->height, 4.0f, 0.001f);
+					CHECK_NEAR_F("the wide tank is 800 kg dry", wide->dry_mass, 800.0f, 0.001f);
+					CHECK_NEAR_F("the wide tank is 7200 kg of fuel",
+					             wide->fuel_mass, 7200.0f, 0.001f);
+					CHECK_NEAR_F("the wide tank's wet mass is dry plus fuel",
+					             partWetMass(wide), 8000.0f, 0.001f);
+					CHECK_TRUE("the wide tank is a tank", partIsTank(wide));
+					CHECK_TRUE("the wide tank is nothing else",
+					           !partIsEngine(wide) && !partIsDecoupler(wide));
+					CHECK_EQ_INT("the wide tank's hull is a quad", wide->hull_count, 4);
+					CHECK_EQ_INT("the wide tank has two nodes", wide->node_count, 2);
+					CHECK_NEAR_F("its width is whole texels",
+					             wide->width * 8.0f, 32.0f, 0.0001f);
+					CHECK_NEAR_F("its height is whole texels",
+					             wide->height * 8.0f, 32.0f, 0.0001f);
+				}
+
+				if (nose) {
+					// The cap. Inert by construction — no thrust, no fuel, no
+					// impulse, no nozzles — so every derived flag must read
+					// false, and the join it carries is the only live number.
+					CHECK_TRUE("the nose cone is filed under utility",
+					           strcmp(nose->category, "utility") == 0);
+					CHECK_NEAR_F("the nose cone is 2.0 m wide", nose->width, 2.0f, 0.001f);
+					CHECK_NEAR_F("the nose cone is 2.0 m tall", nose->height, 2.0f, 0.001f);
+					CHECK_NEAR_F("the nose cone is 100 kg dry", nose->dry_mass, 100.0f, 0.001f);
+					CHECK_TRUE("the nose cone carries no fuel", !partIsTank(nose));
+					CHECK_TRUE("the nose cone is none of engine, decoupler or RCS",
+					           !partIsEngine(nose) && !partIsDecoupler(nose) &&
+					           !partIsRcs(nose));
+					CHECK_EQ_INT("the nose cone's hull is a quad", nose->hull_count, 4);
+					CHECK_EQ_INT("the nose cone has two nodes", nose->node_count, 2);
+					CHECK_NEAR_F("its width is whole texels",
+					             nose->width * 8.0f, 16.0f, 0.0001f);
+					CHECK_NEAR_F("its height is whole texels",
+					             nose->height * 8.0f, 16.0f, 0.0001f);
 				}
 
 				if (eng) {
 					// A label given in the file wins; the id is only the fallback.
 					CHECK_TRUE("the engine's label is not its id",
 					           strcmp(eng->label, "Kestrel") == 0);
+					CHECK_TRUE("the engine is filed under engines",
+					           strcmp(eng->category, "engines") == 0);
 					CHECK_TRUE("the engine is an engine", partIsEngine(eng));
 					CHECK_TRUE("the engine carries no fuel of its own",
 					           !partIsTank(eng));
@@ -175,6 +322,40 @@ void test_part(void)
 					           eng->node[eng->engine_node].pos.y < 0.0f);
 					CHECK_EQ_INT("a node name that is not there is -1",
 					             partNodeIndex(eng, "side"), -1);
+				}
+
+				// v0.4. The ladder above the Kestrel, pinned at its anchors:
+				// thrust tiers are EXACT multiples of the Kestrel's 120 kN, isp
+				// drifts up with bell size rather than with the tier (a 1.5x isp
+				// scaling would make the mid strictly better in every column),
+				// and gimbal range falls as the nozzles get heavier to swing.
+				if (mid && big) {
+					CHECK_TRUE("both new engines are filed under engines",
+					           strcmp(mid->category, "engines") == 0 &&
+					           strcmp(big->category, "engines") == 0);
+					CHECK_NEAR_F("the Saker is 180 kN in vacuum — exactly 1.5 Kestrels",
+					             mid->thrust_vac, 180000.0f, 0.1f);
+					CHECK_NEAR_F("the Condor is 300 kN in vacuum — exactly 2.5 Kestrels",
+					             big->thrust_vac, 300000.0f, 0.1f);
+					CHECK_TRUE("both new engines prefer vacuum isp",
+					           mid->isp_vac > mid->isp_sl && big->isp_vac > big->isp_sl);
+					CHECK_TRUE("neither new engine carries fuel",
+					           !partIsTank(mid) && !partIsTank(big));
+					CHECK_TRUE("both fire from a node below centre",
+					           mid->engine_node >= 0 &&
+					           mid->node[mid->engine_node].pos.y < 0.0f &&
+					           big->engine_node >= 0 &&
+					           big->node[big->engine_node].pos.y < 0.0f);
+					CHECK_NEAR_F("4 degrees reached the table as radians",
+					             mid->gimbal_range, 0.0698132f, 1e-5f);
+					CHECK_NEAR_F("3 degrees reached the table as radians",
+					             big->gimbal_range, 0.0523599f, 1e-5f);
+					CHECK_NEAR_F("both new joins are rated 4 MN too",
+					             mid->joint_strength, 4000000.0f, 1.0f);
+					CHECK_NEAR_F("the Saker is whole texels",
+					             mid->width * 8.0f, 24.0f, 0.0001f);
+					CHECK_NEAR_F("the Condor is whole texels",
+					             big->width * 8.0f, 32.0f, 0.0001f);
 				}
 
 				// 5.3. `strength` is the axial force the join ABOVE a part carries

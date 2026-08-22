@@ -259,6 +259,10 @@ bool partTableParse(PartTable *table, const char *text, size_t len, PartParseErr
 				return false;
 			if (cur.label[0] == '\0')
 				memcpy(cur.label, cur.id, strlen(cur.id) + 1);
+			// The editor's part browser groups by this. A part that does not say
+			// is a utility part — the honest default for the structural bits.
+			if (cur.category[0] == '\0')
+				memcpy(cur.category, "utility", sizeof "utility");
 
 			table->part[table->count++] = cur;
 			in_part = false;
@@ -271,6 +275,12 @@ bool partTableParse(PartTable *table, const char *text, size_t len, PartParseErr
 		if (strcmp(key, "label") == 0) {
 			if (n < 2 || !joinWords(cur.label, sizeof cur.label, tok, 1, n))
 				return fail(err, line, "label is empty or too long");
+			continue;
+		}
+
+		if (strcmp(key, "category") == 0) {
+			if (n != 2 || !copyId(cur.category, sizeof cur.category, tok[1]))
+				return fail(err, line, "category needs one name");
 			continue;
 		}
 
