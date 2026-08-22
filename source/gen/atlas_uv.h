@@ -21,7 +21,7 @@
 
 // Rows actually used, rounded up to the PICA200's 8-texel tile height. Only these
 // rows are in data/parts_atlas.bin; the rest of the region is transparent.
-#define ATLAS_PARTS_BLOB_H 80
+#define ATLAS_PARTS_BLOB_H 112
 #define ATLAS_PARTS_BLOB_BYTES (ATLAS_PARTS_W * ATLAS_PARTS_BLOB_H * 4)
 
 // Art scale, from BRANDING.md: every sprite is exactly its part's size in metres
@@ -30,10 +30,13 @@
 
 enum {
 	ATLAS_SPRITE_DECOUPLER_SMALL,
+	ATLAS_SPRITE_DOCKING_PORT,
 	ATLAS_SPRITE_ENGINE_BIG,
 	ATLAS_SPRITE_ENGINE_MID,
 	ATLAS_SPRITE_ENGINE_SMALL,
+	ATLAS_SPRITE_LEGS_SMALL,
 	ATLAS_SPRITE_NOSE_CONE,
+	ATLAS_SPRITE_PARACHUTE_SMALL,
 	ATLAS_SPRITE_RCS_BLOCK,
 	ATLAS_SPRITE_TANK_HALF,
 	ATLAS_SPRITE_TANK_MED,
@@ -50,15 +53,18 @@ typedef struct {
 
 static const AtlasSprite atlas_sprites[ATLAS_SPRITE_COUNT] = {
 	{ "decoupler_small", 128, 0, 16, 4 },
-	{ "engine_big", 145, 0, 32, 24 },
-	{ "engine_mid", 178, 0, 24, 16 },
-	{ "engine_small", 203, 0, 16, 12 },
-	{ "nose_cone", 220, 0, 16, 16 },
-	{ "rcs_block", 237, 0, 16, 4 },
-	{ "tank_half", 128, 25, 16, 16 },
-	{ "tank_med", 145, 25, 16, 48 },
-	{ "tank_small", 162, 25, 16, 32 },
-	{ "tank_tiny", 179, 25, 16, 8 },
-	{ "tank_wide", 196, 25, 32, 32 },
+	{ "docking_port", 145, 0, 8, 4 },
+	{ "engine_big", 154, 0, 32, 24 },
+	{ "engine_mid", 187, 0, 24, 16 },
+	{ "engine_small", 212, 0, 16, 12 },
+	{ "legs_small", 229, 0, 16, 4 },
+	{ "nose_cone", 128, 25, 16, 16 },
+	{ "parachute_small", 145, 25, 16, 8 },
+	{ "rcs_block", 162, 25, 16, 4 },
+	{ "tank_half", 179, 25, 16, 16 },
+	{ "tank_med", 196, 25, 16, 48 },
+	{ "tank_small", 213, 25, 16, 32 },
+	{ "tank_tiny", 230, 25, 16, 8 },
+	{ "tank_wide", 128, 74, 32, 32 },
 };
 

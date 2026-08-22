@@ -279,3 +279,102 @@ part rcs_block
 	node    top     0.0  0.25
 	node    bottom  0.0 -0.25
 end
+
+# 6. Parachutes and landing legs — the arrival gear. Both declare themselves the way every
+# other kind here does, by carrying THE number that makes them what they are (`chute`,
+# `legs`), because sim/part.h's "no kind field" rule has held since there were two parts
+# and a fourth kind is not the thing that breaks it. What the numbers DO is fixed physics,
+# not data: the drogue/canopy ladder lives in sim/mechanics.h behind one declared area,
+# and the leg's spring-damper lives there behind one declared reach. This file says how
+# big each actuator is, nothing more.
+#
+# DEPLOYMENT IS GATED, AND THE GATES ARE NOT DATA EITHER: below MECH_CHUTE_MAX_ALTITUDE
+# (300 km, above every atmosphere in bodies.c) and slower than MECH_CHUTE_SAFE_SPEED
+# (250 m/s, derived from heating.h's glow-onset power budget — see mechanics.h for the
+# cube-root arithmetic). A chute command pressed too fast or too high is refused, not
+# queued, so ascent staging can never shred a canopy by accident.
+
+# parachute_small caps a stack: BOTTOM NODE ONLY, so nothing can be built above it, which
+# is both what a chute is and what keeps the editor honest about where one goes. 60 kg is
+# fabric and a pack door — lighter than the nose cone's 100 kg shell, which is metal
+# shaped like a fairing rather than cloth folded into one. Whole texels (16 x 8).
+#
+# THE AREA NUMBER, CHECKED: `chute` is the FULL canopy in m^2. 150 m^2 at MECH_CHUTE_CD
+# 1.4 brings a ~600 kg return capsule (chute + nose cone + half-dry tank_half +
+# decoupler) down at sqrt(2 * 600 * 9.81 / (1.225 * 1.4 * 150)) = ~6.8 m/s — just under
+# the ~7 m/s touchdown the strength notes at the top of this file call survivable. That
+# is the whole design brief: the canopy's job ends where the joins' begins. The DROGUE
+# phase flies at a quarter of this (37.5 m^2), enough to pull a tumbling stack straight
+# without snatching, then the full canopy opens 2.5 s later.
+part parachute_small
+	label   Small Chute
+	category utility
+	sprite  parachute_small
+	size    2.0 1.0
+	mass    60
+	drag    0.30
+	chute   150
+	strength 4000000
+	hull    -1.0 -0.5   1.0 -0.5   1.0 0.5   -1.0 0.5
+	node    bottom  0.0 -0.5
+end
+
+# legs_small mounts INLINE like the decoupler and the RCS block (same 2.0 x 0.5 body),
+# but its working geometry hangs BELOW itself: deployed, each foot reaches
+# MECH_LEG_REACH = 0.8 m under THIS PART's hull bottom, wherever the builder put it —
+# at the tail of a lander is the sensible place, and anywhere else is the builder's
+# sentence to finish. 120 kg is two steel struts and the hinges that fold them: heavier
+# than the RCS block's nozzles because struts carry the landing, not gas. Whole texels
+# (16 x 4).
+#
+# The spring under each foot is sized in sim/mechanics.h against the shipping upper
+# assembly arriving at 7 m/s on two legs (~0.57 m of the 0.8 m travel); this entry only
+# states the reach, because reach is geometry and stiffness is physics.
+part legs_small
+	label   Small Legs
+	category utility
+	sprite  legs_small
+	size    2.0 0.5
+	mass    120
+	drag    0.30
+	legs    0.8
+	strength 4000000
+	hull    -1.0 -0.25   1.0 -0.25   1.0 0.25   -1.0 0.25
+	node    top     0.0  0.25
+	node    bottom  0.0 -0.25
+end
+
+# P7. The docking port: a magnetic capture ring that lets two bodies become one craft
+# in flight, which is staging run backwards. 1.0 x 0.5 m so it stacks inline like the
+# separator and the RCS block, and lands on whole texels at 8 per metre (8 x 4).
+#
+# `dock` is METRES of capture reach per face, and it is the number the master spec
+# fixes at 3.0: two ports facing each other inside that radius, closing slower than
+# sim/docking.h's DOCK_CAPTURE_SPEED, join. The speed limit and the weld timing are NOT
+# stated here for the reason part.h gives - they are rules about how any two bodies
+# join, not about this ring's hardware.
+#
+# Deliberately NO `separate`: the port is not a decoupler, because making it one would
+# put it in the staging queue ahead of the real separator under it (staging.h fires the
+# DEEPEST decoupler first), and pressing stage at a docked pair would start by ejecting
+# the port rings themselves instead of re-opening the dock. Undock is the master spec's
+# sentence taken literally - firing the decoupler chain that separates the two halves
+# re-splits them exactly as staging always did, because the weld grafts the incoming
+# section's root onto the port join and the original separators are still in the graph.
+# A pair joined WITHOUT any decoupler between them (two lone port-and-tank islands) has
+# nothing to fire and stays docked; sim/docking.h records that limitation where the weld
+# that causes it lives. 60 kg: half the separator's shell at half the width - a ring and
+# a latch, mostly air.
+part docking_port
+	label   Docking Port
+	category utility
+	sprite  docking_port
+	size    1.0 0.5
+	mass    60
+	drag    0.30
+	dock    3.0
+	strength 4000000
+	hull    -0.5 -0.25   0.5 -0.25   0.5 0.25   -0.5 0.25
+	node    top     0.0  0.25
+	node    bottom  0.0 -0.25
+end

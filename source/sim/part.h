@@ -158,6 +158,28 @@ typedef struct {
 	// already correct after a stage separates and the centre of mass moves.
 	float rcs_force;
 
+	// 6. FULL CANOPY AREA in m^2 for a parachute, and 0 for a part that is not one. This IS
+	// the chute flag — same rule as `separate`, `rcs` and everything else here; see the note
+	// on `kind` at the top of this file. One number, not two: the DEPLOYED phase flies at
+	// MECH_CHUTE_DROGUE_FRACTION of it and FULL at all of it, so the drogue/canopy ladder is
+	// fixed physics (sim/mechanics.h) rather than per-part data that could disagree.
+	float chute_area;
+
+	// 6. Metres of strut BELOW this part's own hull bottom when deployed, and 0 for a part
+	// that is not a leg. Also its flag, same rule. The reach is measured from the LEG part,
+	// wherever the builder mounts it, because that is the only geometry the part itself can
+	// promise; sim/mechanics.h holds the spring-damper that turns the reach into force.
+	float leg_reach;
+
+	// P7. METRES of magnetic capture reach around each face of a docking port, and 0 for
+	// a part that is not one. This IS the docking-port flag - same rule as `separate`,
+	// `rcs` and every other number here. The closing-speed limit and the weld timing are
+	// NOT per-part data: they live in sim/docking.h as named constants, because they are
+	// rules about how any two bodies join and not about this port's hardware, and the
+	// first place two copies of "1.0 m/s" could disagree would be a capture that one
+	// module allows and the other refuses.
+	float dock_range;
+
 	// Collision polygon, part-local metres, COUNTER-CLOCKWISE and CONVEX. Both are
 	// checked at parse time rather than trusted — see the note on PART_HULL_MAX.
 	vec2 hull[PART_HULL_MAX];
@@ -216,6 +238,18 @@ static inline bool partCanBreak(const Part *p) { return p->joint_strength > 0.0f
 // written before 5.5, so an old craft flies exactly as it did.
 static inline bool partCanGimbal(const Part *p) { return p->gimbal_range > 0.0f; }
 static inline bool partIsRcs(const Part *p)     { return p->rcs_force    > 0.0f; }
+
+// 6. Whether this part is a parachute or a landing leg, derived from their numbers like
+// every other predicate in this file. A part can be both, as far as this file is concerned;
+// nothing today would want to be, but staging did not care either and that aged well.
+static inline bool partIsChute(const Part *p) { return p->chute_area > 0.0f; }
+static inline bool partIsLeg(const Part *p)   { return p->leg_reach  > 0.0f; }
+
+// P7. Whether this part can capture another craft, derived from the range like every other
+// flag here. Deliberately NOT also a decoupler — a port in the staging queue would fire
+// ahead of the real separator beneath it and eject itself first (see data/parts.txt);
+// undock belongs to the decoupler chain the pair was built with.
+static inline bool partIsDockingPort(const Part *p) { return p->dock_range > 0.0f; }
 
 // Fully-fuelled mass, kg. The number the solver wants; kept here so no caller has to
 // remember that `mass` in the data file is the DRY mass.

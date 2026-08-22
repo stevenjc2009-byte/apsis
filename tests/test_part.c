@@ -106,9 +106,10 @@ void test_part(void)
 				// eleven since the v0.4 library grew the tank family out to tiny,
 				// medium and wide, extended the engine ladder with the Saker and
 				// the Condor, and finally shipped the nose cone part.h promised.
-				// Pinned to an exact count on purpose: a part that appears in this
-				// file without a test is a part nothing checks the numbers of.
-				CHECK_EQ_INT("it defines eleven parts", t.count, 11);
+				// Fourteen since P6's parachute and legs and P7's docking port
+				// arrived. Pinned to an exact count on purpose: a part that appears
+				// in this file without a test is a part nothing checks the numbers of.
+				CHECK_EQ_INT("it defines fourteen parts", t.count, 14);
 
 				const Part *tank = partFind(&t, "tank_small");
 				const Part *eng  = partFind(&t, "engine_small");

@@ -51,6 +51,7 @@ a fixed zlib level. Every colour is an integer computed from integers.
 
 import argparse
 import hashlib
+import math
 import os
 import struct
 import sys
@@ -130,7 +131,8 @@ def cylinder_colour(u, dark, mid, light):
 # --------------------------------------------------------------------------------------
 # A very small reader for data/parts.txt.
 #
-# It reads ONLY what the art needs — id, sprite, size, hull, thrust, separate, rcs — and
+# It reads ONLY what the art needs — id, sprite, size, hull, thrust, separate, rcs,
+# chute, legs — and
 # validates nothing else: source/sim/part.c is the parser of record, the host suite runs
 # it over this same file, and a second full validator here would be a second thing to keep
 # correct. What it does do is fail loudly rather than guess.
@@ -148,7 +150,8 @@ def read_parts(path):
 
             if key == "part":
                 cur = {"id": tok[1], "sprite": None, "size": None,
-                       "hull": [], "thrust": 0.0, "separate": 0.0, "rcs": 0.0}
+                       "hull": [], "thrust": 0.0, "separate": 0.0, "rcs": 0.0,
+                       "chute": 0.0, "legs": 0.0, "dock": 0.0}
                 continue
             if cur is None:
                 continue
@@ -176,6 +179,12 @@ def read_parts(path):
                 cur["separate"] = float(tok[1])
             elif key == "rcs":
                 cur["rcs"] = float(tok[1])
+            elif key == "chute":
+                cur["chute"] = float(tok[1])
+            elif key == "legs":
+                cur["legs"] = float(tok[1])
+            elif key == "dock":
+                cur["dock"] = float(tok[1])
             elif key == "hull":
                 vals = [float(v) for v in tok[1:]]
                 cur["hull"] = [(vals[i], vals[i + 1]) for i in range(0, len(vals), 2)]
@@ -215,6 +224,15 @@ def inside_hull(hull, px, py):
     return True
 
 
+def seg_dist(px, py, ax, ay, bx, by):
+    """Distance from a point to a line segment, in whatever units the arguments are in.
+    Used by the leg sprite to test texels against its struts; nothing else."""
+    vx, vy = bx - ax, by - ay
+    t = ((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy)
+    t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+    return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+
+
 def paint_sprite(part):
     """Returns (w, h, [RGBA bytes]) — one sprite, top row first.
 
@@ -236,6 +254,14 @@ def paint_sprite(part):
     way the dark bits point can predict which way the craft will turn. NOT hazard yellow:
     an RCS block neither separates nor explodes, and spending the game's one alarm colour
     on a part that is safe to touch would make the colour mean nothing.
+
+    The two P6 arrival parts follow the same rule from the same docstring: cylinder ramp,
+    dark mechanism painted over it. A PARACHUTE is a stowed canopy, so the dark bit is an
+    ARC — one band of the circle the canopy will open into, drawn about the sprite's bottom
+    centre, which is where it hangs from the stack. A LANDING LEG is folded struts, so the
+    dark bit is the splayed strut triangle the deployed foot will trace: both struts run
+    from the top corners down to the middle of the bottom edge, which is exactly where
+    MECH_LEG_REACH puts the foot relative to this part.
     """
     w, h = sprite_size_texels(part)
     hw = part["size"][0] * 0.5
@@ -243,6 +269,9 @@ def paint_sprite(part):
     is_engine = part["thrust"] > 0.0
     separates = part["separate"] > 0.0
     is_rcs = part["rcs"] > 0.0
+    is_dock = part["dock"] > 0.0
+    is_chute = part["chute"] > 0.0
+    is_leg = part["legs"] > 0.0
 
     # Pulled once from PALETTE, the single source of truth, rather than each call site
     # spelling out a dict key.
@@ -307,6 +336,38 @@ def paint_sprite(part):
                 # touch open space, which is where a thruster can actually point.
                 if is_rcs and (ty == 0 or ty == h - 1) and (tx < nub_w or tx >= w - nub_w):
                     r, g, b = hull_dark
+
+                # DOCKING PORT collars (P7). Same rule as the RCS nubs: full HULL_DARK,
+                # after the end caps, because a half-blended ring on an 8x4 sprite would
+                # read as dirt. The WHOLE top and bottom rows go dark rather than just the
+                # corners — the port's mechanism is two capture rings facing up and down
+                # (it docks through either face), so the dark bands are the rings
+                # themselves and the light two-row middle is the seal between them.
+                if is_dock and (ty == 0 or ty == h - 1):
+                    r, g, b = hull_dark
+
+                # P6. The chute's canopy arc: one band of the circle about the sprite's
+                # BOTTOM CENTRE — the hinge the canopy hangs from. Radii 0.58..0.86 of the
+                # half-width put the band across the middle of the canister at every size
+                # this part family is likely to come in, and full HULL_DARK like every
+                # other mechanism here.
+                if is_chute:
+                    nx = ((tx + 0.5) / w) * 2.0 - 1.0        # -1..1 across the sprite
+                    ry = (h - ty - 0.5) / h                  # 0 bottom row, 1 top row
+                    e = math.sqrt(nx * nx + ry * ry)
+                    if abs(e - 0.72) < 0.14:
+                        r, g, b = hull_dark
+
+                # P6. The leg's splayed struts: from each top corner down to the middle of
+                # the bottom edge, one texel either side of each line. That triangle is the
+                # shadow of the deployed geometry — the foot lands exactly at its apex.
+                if is_leg:
+                    px_ = tx + 0.5
+                    py_ = ty + 0.5                          # 0 at the TOP row
+                    d1 = seg_dist(px_, py_, 0.0, 0.0, w / 2.0, float(h))
+                    d2 = seg_dist(px_, py_, float(w), 0.0, w / 2.0, float(h))
+                    if d1 < 1.0 or d2 < 1.0:
+                        r, g, b = hull_dark
 
             a = (hits * 255) // (SS * SS)
             o = (ty * w + tx) * 4

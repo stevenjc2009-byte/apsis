@@ -157,6 +157,17 @@ static bool partValidate(const Part *p, PartParseError *err, int line)
 		return fail(err, line, "part '%s' has negative gimbal range", p->id);
 	if (p->rcs_force < 0.0f)
 		return fail(err, line, "part '%s' has negative rcs force", p->id);
+	// 6. A negative canopy area or strut reach would read as a chute that sucks or a leg
+	// that pulls — same treatment as every other negative physical quantity above.
+	if (p->chute_area < 0.0f)
+		return fail(err, line, "part '%s' has negative chute area", p->id);
+	if (p->leg_reach < 0.0f)
+		return fail(err, line, "part '%s' has negative leg reach", p->id);
+	// P7. A negative capture range would read as a port that repels — and worse, a NEGATIVE
+	// range passes every `> 0` flag test nowhere while still reaching the capture maths, so
+	// it is refused here rather than trusted to be meaningless downstream.
+	if (p->dock_range < 0.0f)
+		return fail(err, line, "part '%s' has negative docking range", p->id);
 
 	if (p->hull_count < 3)
 		return fail(err, line, "part '%s' has no hull", p->id);
@@ -354,11 +365,37 @@ bool partTableParse(PartTable *table, const char *text, size_t len, PartParseErr
 			continue;
 		}
 
-		// 5.5. Newtons PER NOZZLE, and the flag that says this part is an RCS block at all.
+	// 5.5. Newtons PER NOZZLE, and the flag that says this part is an RCS block at all.
 		// The four-nozzle layout is a convention; see sim/part.h.
 		if (strcmp(key, "rcs") == 0) {
 			if (n != 2 || !tokFloat(tok[1], &cur.rcs_force))
 				return fail(err, line, "rcs needs one force per nozzle in newtons");
+			continue;
+		}
+
+		// 6. FULL canopy area in m^2 — the flag that says this part is a parachute. The
+		// drogue fraction of it is fixed in sim/mechanics.h rather than stated here, so
+		// a chute cannot quietly disagree with the state machine about its own ladder.
+		if (strcmp(key, "chute") == 0) {
+			if (n != 2 || !tokFloat(tok[1], &cur.chute_area))
+				return fail(err, line, "chute needs one area in m^2");
+			continue;
+		}
+
+		// 6. Metres below the part's own hull bottom the deployed foot reaches — the flag
+		// that says this part is a landing leg.
+		if (strcmp(key, "legs") == 0) {
+			if (n != 2 || !tokFloat(tok[1], &cur.leg_reach))
+				return fail(err, line, "legs needs one reach in metres");
+			continue;
+		}
+
+		// P7. Metres of magnetic capture reach per face — the flag that says this part is a
+		// docking port at all. The closing-speed and weld-timing rules are constants in
+		// sim/docking.h, not data: see the field note in sim/part.h.
+		if (strcmp(key, "dock") == 0) {
+			if (n != 2 || !tokFloat(tok[1], &cur.dock_range))
+				return fail(err, line, "dock needs one range in metres");
 			continue;
 		}
 
