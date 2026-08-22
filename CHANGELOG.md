@@ -6,6 +6,98 @@ All notable changes to APSIS. Format loosely follows
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-08-22
+
+### Added
+
+- **Landing legs look like landing legs — and are seen to deploy (P14).** The
+  SELECT+X chord used to flip a bool no renderer ever read: a "deployed" lander was
+  pixel-for-pixel identical to a packed one, and `MECH_LEG_REACH` existed only inside
+  the solver. Legs now carry a continuous extension fraction, advanced once per frame
+  by new pure `mechLegStep` in `sim/mechanics.{c,h}` toward whatever `legs_out`
+  commands: cruise at 1.5 fractions/s outside the last quarter of travel, uniform
+  deceleration to zero speed exactly at the end stop inside it (springs do not stop
+  instantly, so neither does the actuator winding them), total trip `(1 +
+  MECH_LEG_EASE) / MECH_LEG_RATE = 0.833 s` either way. Arrival is a branch rather
+  than an asymptote — the step that would cross an end stop returns the stop itself,
+  so callers compare against literal 0/1 — and a non-positive dt moves nothing, so a
+  paused frame cannot animate. One fraction per body, not per leg part, for the same
+  reason `legs_out` is one switch (`phys/craftbody.h`); it lives on the stepped body,
+  so rails bodies hold their pose and a split half starts packed like it starts its
+  chute. In flight (`scene/world.c`, banner LEG DEPLOY (P14)) every extended leg part
+  grows real geometry in the parts' span — two struts from its hull-bottom corners to
+  splayed feet plus one pad per foot, flat ATLAS_WHITE quads in BRANDING.md's Hull
+  shade/dark mechanism tones — culled by one viewport circle per leg and budgeted as
+  `LEG_DEPLOY_MAX_VERTS`. The feet sit at
+  `±MECH_LEG_SPREAD · half_w · f, hull bottom − MECH_LEG_REACH · f` part-local, and
+  the physics contact point rides the SAME fraction: `craftbody.c` slides its cached
+  fully-deployed foot back to the hinge and out again by `leg_frac`, so at any moment
+  the spring-damper pushes exactly where the pads on screen touch. One contact per leg
+  part, unchanged — the central point is the exact resultant of the symmetric drawn
+  pair, so the tuned 320 kN/m + 18 kN·s/m landing behaviour is untouched. The editor
+  (`scene/editor.c`, banner LEG PREVIEW (P14)) draws the identical full-extension pose
+  ghosted at 35% alpha beside every placed leg part, from the same two constants and
+  the same hull scan, so builders see where the feet will reach before committing;
+  the worst all-legs editor frame re-counted to 6,222 vertices and
+  `MAX_VERTS_ATLAS` moves 4,096 → **8,192** rather than pretend the old budget stood.
+  Pinned by 13 new assertions in tests/test_mechanics.c: cruise rate both directions,
+  the ease profile hand-computed at remain 0.10, strictly shrinking deltas near the
+  stop, exact arrival inside the expected 45–53 substep window for deploy AND retract,
+  [0..1] held across five dt scales from warp frames to slow motion, and exact holds
+  at both stops.
+
+- **Part sprites redrawn at double resolution (16 texels/metre).** Every generated
+  part sprite in `tools/gen_atlas.py` was repainted from flat ramp-plus-nubs into
+  SFS-style machined metal, and the whole parts atlas now rasterises at 16 texels
+  per metre instead of 8 — sprite rectangles and `ATLAS_TEXELS_PER_METRE` move
+  together out of the generator, so every world-space part size is exactly what it
+  was; only the pixels doubled. Per family: tanks carry the cylinder ramp plus a
+  faint four-stop vertical sheen, bright two-texel rim rings top and bottom and a
+  weld seam at mid-height; engines are painted as hardware — mount plate, turbopump
+  dome on its machinery deck, throat shadow, centreline-lit bell with cooling-
+  channel grooves, inner-exit shadow ellipse and a lit exit lip; decouplers wear
+  hazard yellow as a double ring flanking a dark centre seam; RCS nozzles moved to
+  the edge centres they actually fire from; the parachute canister gained a domed
+  packed-canopy cap; landing legs went structure-only (everything off the struts
+  and foot pad is transparent) so they read as an A-frame instead of a rectangle;
+  docking ports became concentric capture rings with alignment ticks. The parts
+  region could not grow to fit the bigger rectangles — the host test pins the atlas
+  at 512×256 with the star tile fixed at x=256 — so the packer changed from one
+  id-ordered shelf to first-fit-decreasing (tallest sprite first, scanned against
+  all open shelves); still fully deterministic, still byte-identical on re-run
+  (`--check`), packing all fourteen sprites into 232 rows where plain id order
+  needed 276. The blob grows 57,344 → 118,784 bytes of .rodata. Sampling: the atlas
+  texture now magnifies NEAREST while keeping LINEAR minification — bilinear
+  smoothing was what made zoomed-in parts mushy; zoomed-out craft keep anti-aliased
+  edges, at the accepted cost of slight banding on the shared atmosphere column and
+  plume falloff when they too are magnified.
+
+### Fixed
+
+- **Periodic ~0.5 s screen glitch on every scene, worst on the title menu.**
+  The frames.csv logger wrote to the SD card from inside `metricsEndFrame` —
+  an `fprintf` every frame and an `fflush` every 60 rows (metrics.c's old
+  `LOG_FLUSH_FRAMES`) — all on the render thread, which main.c calls right
+  after `screenEndFrame`. When one of those writes landed on an expensive
+  card operation (cluster allocation or the SD controller's internal garbage
+  collection) the frame loop stalled for hundreds of milliseconds, GPU
+  submission stopped, and the panel showed stale content: a glitch every few
+  seconds, matching the title console's "dropped 1 of 150" signature of one
+  wall-clock stall past 25 ms per ~150 frames. The logger now buffers rows in
+  a 2,048-row ring (~34 s of frames at full rate; ~516 KiB of .bss, kept out
+  of the linear heap so the memory audit does not measure its own plumbing)
+  that the render path only ever memcpy's into, and flushes from a worker
+  thread — one thread per flush, craftstore.c's save-worker pattern including
+  its documented zero-timeout-join pitfall — roughly every 10 s of samples.
+  `metricsLogClose` joins any in-flight flush and drains the ring before
+  `fclose`, so nothing buffered can be lost at exit; if the SD open fails,
+  logging degrades to disabled exactly as before ("CSV FAILED" on the
+  console). CSV output is byte-identical to the old logger's — same printf
+  engine, same column order, tools/frame_stats.py unaffected. The readout's
+  "CSV" tag grows into "CSV+LOST" only if the ring ever drops rows (SD dead
+  for over 30 s of samples), so lost data announces itself without changing
+  the file format.
+
 ## [1.2.0] - 2026-08-22
 
 ### Added
@@ -515,5 +607,6 @@ checks (H1–H50) that a real console still has to answer.
 [1.0.1]: https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.0.1
 [1.0.0]: https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.0.0
 [1.1.0]: https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.1.0
+[1.3.0]: https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.3.0
 [1.2.0]: https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.2.0
-[Unreleased]: https://github.com/stevenjc2009-byte/apsis/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/stevenjc2009-byte/apsis/compare/v1.3.0...HEAD
