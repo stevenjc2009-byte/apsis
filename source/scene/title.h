@@ -1,14 +1,23 @@
-// APSIS — the title screen (Phase 10.3).
+// APSIS — the title screen (Phase 10.3, reworked 13.x).
 //
 // WHAT IT IS
 //
-// The first thing the game shows: the wordmark, the subtitle, and four choices —
-// FLY, BUILD, UPDATE, QUIT. It owns the TOP screen only. That is deliberate and it is the
-// whole reason this scene is cheap to add: gfx/screen.h says a C3D render target and
-// the text console cannot share the bottom framebuffer, and scene/editor.c pays for
-// that by having no console at all. The title has nothing to put on the bottom screen
-// that is worth losing the console for, so it does not take it, and main.c keeps
-// printing exactly as it does for the world scene.
+// The TOP screen is the title card: the wordmark, the subtitle, and the credit —
+// created by Claude, and Steve. The BOTTOM screen is the menu: three touch buttons —
+// PLAY, OPTIONS, QUIT — on the screen that has the touch panel. The D-pad and A still
+// drive the menu for a hand already holding the console, and because the desktop
+// harness can press buttons but cannot hold a stylus (H20).
+//
+// OPTIONS opens the panel (the old UPDATE panel, kept whole): version info and the
+// updater's check/install/restart controls. PLAY goes to the VAB; it becomes the
+// world-slot flow — pick or name one of four worlds, then into the VAB — as its own
+// step. Until then FLY is not on the menu and the flight scene is reached only through
+// the boot chords or sdmc:/apsis/scene.txt, exactly as every measurement harness uses.
+//
+// Taking the bottom target costs the console: main.c's debug printout has nowhere to
+// sit from the title onward, which scene/editor.c already accepted as the price of its
+// own UI. gfx/screen.h's screenInitBottomTarget is idempotent, so a title that follows
+// an editor visit reuses the target that visit created.
 //
 // WHY IT REPLACES A CHORD AND NOT THE OVERRIDE FILE
 //

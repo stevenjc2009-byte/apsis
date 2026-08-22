@@ -71,6 +71,16 @@ static ndspWaveBuf s_engine_buf;
 static ndspWaveBuf s_oneshot_buf[CHN_ONESHOT_COUNT];
 static int         s_oneshot_next;   // round-robin cursor into CHN_ONESHOT_FIRST..
 
+// Master volume, 0..1, multiplied into every channel mix (scene/config.c drives it).
+static float s_master = 1.0f;
+
+void audioSetMaster(float m)
+{
+	if (m < 0.0f) m = 0.0f;
+	if (m > 1.0f) m = 1.0f;
+	s_master = m;
+}
+
 typedef struct {
 	const s16 *src;    // the embedded .rodata blob, signed PCM16 LE, mono
 	unsigned   bytes;
@@ -168,7 +178,7 @@ bool audioInit(void)
 	for (int c = 0; c < CHN_ONESHOT_COUNT; c++) {
 		configChannel(CHN_ONESHOT_FIRST + c);
 		float full_mix[12] = { 0 };
-		full_mix[0] = full_mix[1] = 1.0f;
+		full_mix[0] = full_mix[1] = s_master;
 		ndspChnSetMix(CHN_ONESHOT_FIRST + c, full_mix);
 		memset(&s_oneshot_buf[c], 0, sizeof(s_oneshot_buf[c]));
 	}
@@ -327,7 +337,7 @@ void audioEngine(bool on, float throttle, float pressure_ratio)
 	const float gain = throttle_gain * pressure_gain;
 
 	float mix[12] = { 0 };
-	mix[0] = mix[1] = gain;
+	mix[0] = mix[1] = gain * s_master;
 	ndspChnSetMix(CHN_ENGINE, mix);
 
 	s_engine_on = true;

@@ -70,6 +70,10 @@ bool audioAvailable(void);
 // see audio.c for why silently rather than asserting.
 void audioPlay(AudioSound id);
 
+// Master volume, 0..1, multiplying every channel's mix. The settings store drives it;
+// default 1.0 until something says otherwise.
+void audioSetMaster(float m);
+
 // Drives the looping engine voice for one frame. BRANDING.md: "Engine: a low looping
 // rumble, pitch and volume driven by throttle and ambient pressure. Cuts to
 // near-silence outside atmosphere."

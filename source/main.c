@@ -60,6 +60,7 @@
 #include "scene/spike.h"
 #include "scene/title.h"
 #include "scene/world.h"
+#include "system/n3ds.h"
 
 #define BURN_MS      8.0f
 #define OVER_BURN_MS 25.0f   // deliberately past 16.71 — this one must drop a frame
@@ -198,6 +199,14 @@ int main(void)
 	                             : SCENE_TITLE;
 	bool fromTitle = false;
 
+	// So does the New 3DS probe, first of the process-wide inits: on a New 3DS it asks
+	// for the 804 MHz clock + L2 cache, so everything brought up after it runs under
+	// whichever clock this console will actually give. It prints nothing — there may be
+	// no console yet, and the editor takes even that away later — the answer travels as
+	// n3dsLabel() for UI use instead. Headroom only: see system/n3ds.h for why nothing
+	// in APSIS is allowed to depend on the boost.
+	n3dsInit();
+
 	// Audio comes up ONCE for the process, not per scene: ndspInit is a service call
 	// and the six sounds are a 132 KB linear allocation, so re-doing both on every menu
 	// bounce would be pure waste. It never fails in a way that stops the game — see
@@ -274,7 +283,7 @@ int main(void)
 			// cannot either: in flight it opens the pause menu, everywhere else it still
 			// leaves the scene and closes the CSV.
 			if (!title && !editor && !spike)
-				printf("\x1b[18;2H START pauses (save / quit)");
+				printf("\x1b[18;2H START/SELECT pauses (save/opt/quit)");
 			else
 				printf("\x1b[18;2H START exits (closes CSV)");
 		}
@@ -326,6 +335,18 @@ int main(void)
 			}
 			if (flight && worldWantsExit())
 				break;
+
+			// 13.x. Same contract in the builder: QUIT TO TITLE on the SELECT menu is a
+			// request the scene raises and the loop honours here, one frame later, for
+			// the same reason titleChoice is tested below.
+			if (editor && editorWantsTitle())
+				break;
+
+			// 13.x. SELECT opens the pause menu in flight too — it is the same menu START
+			// opens, offered on a second key because START's legend ("pauses") is not
+			// discoverable and a player looking for settings should not have to know it.
+			if (flight && (down & KEY_SELECT) && !worldPaused())
+				worldPauseOpen();
 
 			// 10.3. A menu choice made on the previous frame. Tested HERE, at the top of
 			// the next frame, rather than immediately after titleUpdate — so the frame on

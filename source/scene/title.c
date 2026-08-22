@@ -13,6 +13,8 @@
 #include "gfx/text.h"
 #include "gfx/vertex.h"
 #include "net/updater.h"
+#include "scene/config.h"
+#include "scene/slots.h"
 #include "sim/version.h"
 
 #include <stdio.h>
@@ -53,8 +55,13 @@
 #define HAZARD_G    0.706f
 #define HAZARD_B    0.161f
 
-// The four rows, in the order they are drawn and selected.
-#define MENU_COUNT  4
+// The three rows, in the order they are drawn and selected. The menu lives on the BOTTOM
+// screen now — touch buttons, because that is the screen with the touch panel — and the
+// TOP screen carries the name and the credit.
+//
+// PLAY goes to the VAB (the build editor) until the world-slot flow lands; FLY went away
+// with the old menu and comes back as "open a saved world" when the slots do.
+#define MENU_COUNT  3
 
 // Layout. Pixels, top-left origin, +y DOWN — gfx/text.h's convention, which it shares
 // with sim/uilayout and gfx/uidraw, so nothing on this screen needs a second frame of
@@ -66,14 +73,31 @@
 #define WORDMARK_SCALE 3.0f
 #define SUBTITLE_Y     70.0f
 #define SUBTITLE_SCALE 1.0f
-// A fourth row did not fit under the old 116/30 ladder: the last row would have started
-// at 206 and, at scale 2, run to 222 — through the hint line at 220. Tightened to
-// 108/27, which puts the rows at 108/135/162/189 and the last one's baseline at 205.
-#define MENU_TOP_Y     108.0f
-#define MENU_STEP_Y    27.0f
+
+// THE CREDIT — who made this, on the screen where a title screen traditionally puts it.
+// Two lines under the subtitle: the machine that wrote the game, and the person it was
+// written for.
+#define CREDIT_1_Y     92.0f
+#define CREDIT_2_Y     106.0f
+#define CREDIT_SCALE   1.0f
+
+// The menu buttons, on the BOTTOM screen (320x240). Stacked and centred; wide enough
+// that "OPTIONS" at scale 2 (7 glyphs * 12 = 84 px) sits inside with room for the
+// selection bar's padding, tall enough (44 px) to be a comfortable touch target —
+// the same reasoning that fixed the editor's cells at 66 px.
+#define BTN_X      60.0f
+#define BTN_W     200.0f
+#define BTN_H      44.0f
+#define BTN_TOP_Y  40.0f
+#define BTN_STEP   64.0f
+#define BTN_PAD_X  10.0f
+#define BTN_PAD_Y  3.0f
+#define BTN_HINT_Y 226.0f
+
+// Text scales shared by the button labels and the hint lines on both screens.
 #define MENU_SCALE     2.0f
-#define HINT_Y         220.0f
 #define HINT_SCALE     1.0f
+#define HINT_Y       220.0f   // the update panel's hint line, top screen
 
 // The selection bar. Full width of the text plus this much breathing room each side,
 // so a 3-letter row and a 6-letter row look like the same control.
@@ -109,16 +133,17 @@
 #define PANEL_BAR_H    6.0f
 #define PANEL_BAR_INSET 14.0f
 
-static const char *const s_menu[MENU_COUNT] = { "FLY", "BUILD", "UPDATE", "QUIT" };
+static const char *const s_menu[MENU_COUNT] = { "PLAY", "OPTIONS", "QUIT" };
 
-// UPDATE has no TitleChoice of its own: choosing it opens the panel here instead of
+// OPTIONS has no TitleChoice of its own: choosing it opens the panel here instead of
 // handing control back to main.c, so its entry is TITLE_NONE and the row is special-
-// cased in titleUpdate. TITLE_RELAUNCH is reached from inside the panel, not from a row.
+// cased in titleUpdate. PLAY goes to the VAB until world slots exist. TITLE_RELAUNCH is
+// reached from inside the panel, not from a row.
 static const TitleChoice s_menuChoice[MENU_COUNT] = {
-	TITLE_FLY, TITLE_BUILD, TITLE_NONE, TITLE_QUIT
+	TITLE_BUILD, TITLE_NONE, TITLE_QUIT
 };
 
-#define MENU_ROW_UPDATE 2
+#define MENU_ROW_OPTIONS 1
 
 static int             s_locProjection;
 
@@ -131,6 +156,40 @@ static TitleChoice s_choice;
 // True while the update panel is open. Cleared by titleInit, so re-entering the title
 // after a flight always comes back to the menu.
 static bool s_panel;
+
+// ---------------------------------------------------------------------------
+// 13.x — THE WORLD SCREENS
+//
+// PLAY opens the world list: four slots, each showing its name or EMPTY. An occupied
+// slot opens (and becomes the slot every save reads and writes); an empty one opens the
+// naming keyboard, and CREATE makes it and goes to the VAB. DELETE arms a delete pass —
+// the next occupied slot tapped is erased, and the arm clears, so two worlds can never
+// be lost to one mis-tap.
+//
+// The keyboard is uppercase-only because the font is (gfx/text.h), 26 letters plus
+// backspace on a 7-column grid. Touch only; B backs out.
+// ---------------------------------------------------------------------------
+enum { VIEW_MENU = 0, VIEW_WORLDS, VIEW_KEYBOARD };
+static int s_view = VIEW_MENU;
+
+static int  s_slotEdit;       // the slot being named in VIEW_KEYBOARD
+static char s_name[16];       // the name being typed; font has no lowercase
+static bool s_deleteArmed;
+
+#define SLOT_ROW_X    BTN_X
+#define SLOT_ROW_W    BTN_W
+#define SLOT_ROW_H    38.0f
+#define SLOT_ROW_TOP  22.0f
+#define SLOT_ROW_STEP 46.0f
+
+#define KB_COLS     7
+#define KB_CELL_W   42.0f
+#define KB_CELL_H   34.0f
+#define KB_TOP_Y    64.0f
+#define KB_LEFT_X   10.0f
+
+#define NAME_BOX_Y  12.0f
+#define NAME_BOX_H  36.0f
 
 // The star field is generated once, at init, from a fixed seed — same reasoning as
 // scene/spike.c's: a title screen whose stars move between runs cannot be compared
@@ -232,6 +291,14 @@ bool titleInit(void)
 	if (!s_vbo)
 		return false;
 
+	// 13.x. THE MENU LIVES ON THE BOTTOM SCREEN, so the title now takes the bottom
+	// render target it deliberately refused in 10.3. Idempotent — after any visit to the
+	// editor it is already up. The cost is the console: main.c's debug printout has no
+	// framebuffer to sit on from here on, which the editor already accepted as the price
+	// of its own UI.
+	if (!screenInitBottomTarget())
+		return false;
+
 	unsigned seed = 0xA9515u;
 	for (int i = 0; i < STAR_COUNT; i++) {
 		seed = seed * 1103515245u + 12345u;
@@ -246,6 +313,12 @@ bool titleInit(void)
 	s_choice = TITLE_NONE;
 	s_panel  = false;
 	s_used   = 0;
+
+	// 13.x. The settings and the worlds. Migration first, so a pre-slots rocket shows up
+	// in slot 1 rather than vanishing behind the new layout; config second, so the
+	// volume the player chose is what the mixer is running.
+	slotsMigrateLegacy();
+	configLoad();
 	return true;
 }
 
@@ -278,6 +351,29 @@ static bool panelActionAvailable(void)
 static void panelUpdate(u32 down)
 {
 	const UpdateState state = updaterState();
+
+	// THE SOUND CONTROLS, on the bottom screen while the panel is open. Real settings:
+	// configSetVolume applies to the mixer on this frame and writes the config file.
+	if (down & KEY_TOUCH) {
+		touchPosition tp;
+		hidTouchRead(&tp);
+		const float fx = (float)tp.px;
+		const float fy = (float)tp.py;
+		const float by = BTN_TOP_Y + BTN_STEP;
+		if (tp.px != 0 && tp.py != 0 && fx < (float)APSIS_BOT_W && fy < (float)APSIS_BOT_H &&
+		    fy >= by && fy <= by + BTN_H) {
+			if (fx >= BTN_X - 52.0f && fx <= BTN_X - 8.0f) {
+				configSetVolume(configVolume() - 0.1f);
+				audioPlay(AUDIO_SND_UI_TICK);
+				return;
+			}
+			if (fx >= BTN_X + BTN_W + 8.0f && fx <= BTN_X + BTN_W + 52.0f) {
+				configSetVolume(configVolume() + 0.1f);
+				audioPlay(AUDIO_SND_UI_TICK);
+				return;
+			}
+		}
+	}
 
 	// B leaves — except while the worker owns the job. A download cancelled halfway
 	// leaves a half-written title on the SD card that the player then has to find and
@@ -321,6 +417,110 @@ bool titleUpdatePanelOpen(void)
 	return s_panel;
 }
 
+// One frame of the world list. `tp` is already validated by the caller.
+static void worldsUpdate(u32 down, const touchPosition *tp)
+{
+	// B backs out to the menu, and disarms a delete on the way.
+	if (down & KEY_B) {
+		s_view = VIEW_MENU;
+		s_deleteArmed = false;
+		audioPlay(AUDIO_SND_UI_TICK);
+		return;
+	}
+
+	if (!(down & KEY_TOUCH))
+		return;
+
+	const float fx = (float)tp->px;
+	const float fy = (float)tp->py;
+
+	for (int i = 0; i < SLOT_COUNT; i++) {
+		const float y0 = SLOT_ROW_TOP + SLOT_ROW_STEP * (float)i;
+		if (fy < y0 || fy > y0 + SLOT_ROW_H || fx < SLOT_ROW_X || fx > SLOT_ROW_X + SLOT_ROW_W)
+			continue;
+
+		if (s_deleteArmed && slotsExists(i)) {
+			slotsDelete(i);
+			s_deleteArmed = false;
+			audioPlay(AUDIO_SND_UI_OK);
+		} else if (slotsExists(i)) {
+			slotsSetActive(i);
+			s_choice = TITLE_BUILD;   // open the world's rocket in the VAB
+			audioPlay(AUDIO_SND_UI_OK);
+		} else {
+			s_view     = VIEW_KEYBOARD;
+			s_slotEdit = i;
+			s_name[0]  = '\0';
+			audioPlay(AUDIO_SND_UI_TICK);
+		}
+		return;
+	}
+
+	// DELETE arms (or disarms) below the rows.
+	const float dy = SLOT_ROW_TOP + SLOT_ROW_STEP * (float)SLOT_COUNT + 8.0f;
+	if (fy >= dy && fy <= dy + BTN_H && fx >= SLOT_ROW_X && fx <= SLOT_ROW_X + 92.0f) {
+		s_deleteArmed = !s_deleteArmed;
+		audioPlay(AUDIO_SND_UI_TICK);
+	}
+}
+
+// True if the tap landed on keyboard key `k`'s cell.
+static bool kbHit(const touchPosition *tp, int k)
+{
+	const float x0 = KB_LEFT_X + (float)(k % KB_COLS) * KB_CELL_W;
+	const float y0 = KB_TOP_Y + (float)(k / KB_COLS) * KB_CELL_H;
+	const float fx = (float)tp->px;
+	const float fy = (float)tp->py;
+	return fx >= x0 && fx <= x0 + KB_CELL_W && fy >= y0 && fy <= y0 + KB_CELL_H;
+}
+
+// One frame of the naming keyboard. 26 letters at indices 0..25, backspace at 26.
+static void keyboardUpdate(u32 down, const touchPosition *tp)
+{
+	// B backs out without keeping anything typed.
+	if (down & KEY_B) {
+		s_view = VIEW_WORLDS;
+		audioPlay(AUDIO_SND_UI_TICK);
+		return;
+	}
+
+	if (!(down & KEY_TOUCH))
+		return;
+
+	for (int k = 0; k <= 26; k++) {
+		if (!kbHit(tp, k))
+			continue;
+
+		if (k == 26) {
+			if (s_name[0] != '\0')
+				s_name[strlen(s_name) - 1] = '\0';
+			audioPlay(AUDIO_SND_UI_TICK);
+			return;
+		}
+
+		const size_t n = strlen(s_name);
+		if (n < sizeof s_name - 1) {
+			s_name[n]     = (char)('A' + k);
+			s_name[n + 1] = '\0';
+			audioPlay(AUDIO_SND_UI_TICK);
+		}
+		return;
+	}
+
+	// CREATE, centred under the grid. An empty name is not a name; it does nothing
+	// rather than inventing "WORLD 1" for a player who may not want it.
+	const float cy = KB_TOP_Y + (float)((26 / KB_COLS) + 1) * KB_CELL_H + 10.0f;
+	const float fy = (float)tp->py;
+	const float fx = (float)tp->px;
+	if (fy >= cy && fy <= cy + BTN_H &&
+	    fx >= BTN_X && fx <= BTN_X + BTN_W && s_name[0] != '\0') {
+		slotsCreate(s_slotEdit, s_name);
+		slotsSetActive(s_slotEdit);
+		s_choice = TITLE_BUILD;   // straight into the VAB with the new world
+		audioPlay(AUDIO_SND_UI_OK);
+	}
+}
+
 void titleUpdate(float dt)
 {
 	(void)dt;
@@ -328,10 +528,44 @@ void titleUpdate(float dt)
 	if (s_choice != TITLE_NONE)
 		return;
 
-	const u32 down = hidKeysDown();
+	// Not const, for exactly one writer: a touch on a button feeds KEY_A back into the
+	// handler below, so a tap is select-and-commit — what a button is.
+	u32 down = hidKeysDown();
 
 	if (s_panel) {
 		panelUpdate(down);
+		return;
+	}
+
+	// The bottom screen has no skip of its own here (C20 is the editor's optimisation,
+	// keyed to state the editor owns), so every title frame owes the target a redraw.
+	screenMarkBottomDirty();
+
+	// START is QUIT wherever you are standing. main.c's loop already treats START as
+	// "leave this scene"; on the title there is nothing to leave to.
+	if ((down & KEY_START) && s_view == VIEW_MENU) {
+		s_choice = TITLE_QUIT;
+		audioPlay(AUDIO_SND_UI_OK);
+		return;
+	}
+
+	touchPosition tp;
+	hidTouchRead(&tp);
+	const bool tvalid = (tp.px != 0 && tp.py != 0 &&
+	                     tp.px < APSIS_BOT_W && tp.py < APSIS_BOT_H);
+
+	if (s_view == VIEW_WORLDS) {
+		if (tvalid)
+			worldsUpdate(down, &tp);
+		else if (down & KEY_B)
+			worldsUpdate(KEY_B, &tp);
+		return;
+	}
+	if (s_view == VIEW_KEYBOARD) {
+		if (tvalid)
+			keyboardUpdate(down, &tp);
+		else if (down & KEY_B)
+			keyboardUpdate(KEY_B, &tp);
 		return;
 	}
 
@@ -343,29 +577,49 @@ void titleUpdate(float dt)
 	                 ((down & (KEY_UP   | KEY_CSTICK_UP   | KEY_CPAD_UP))   ? 1 : 0);
 
 	if (step) {
-		// Wraps, because four rows on a screen with no scrollbar read as a ring, and
-		// a player holding down at QUIT expecting FLY is not making a mistake.
+		// Wraps, because three buttons on a screen with no scrollbar read as a ring,
+		// and a player holding down at QUIT expecting PLAY is not making a mistake.
 		s_sel = (s_sel + step + MENU_COUNT) % MENU_COUNT;
 		audioPlay(AUDIO_SND_UI_TICK);
 	}
 
+	// THE BUTTONS ARE TOUCHED. The bottom screen is the touch panel, so the menu reacts
+	// to the stylus directly: a tap activates the button it landed on — select AND
+	// commit in one press, which is what a button is. The D-pad and A remain for a hand
+	// already holding the console, and because the desktop harness can drive buttons but
+	// not a stylus (H20).
+	if (down & KEY_TOUCH) {
+		touchPosition tp;
+		hidTouchRead(&tp);
+		if (tp.px != 0 && tp.py != 0 && tp.px < APSIS_BOT_W && tp.py < APSIS_BOT_H) {
+			const float fy = (float)tp.py;
+			for (int i = 0; i < MENU_COUNT; i++) {
+				const float y0 = BTN_TOP_Y + BTN_STEP * (float)i;
+				if (fy >= y0 && fy <= y0 + BTN_H &&
+				    (float)tp.px >= BTN_X && (float)tp.px <= BTN_X + BTN_W) {
+					s_sel = i;
+					down |= KEY_A;   // fall through to the A handler below
+					break;
+				}
+			}
+		}
+	}
+
 	if (down & KEY_A) {
-		if (s_sel == MENU_ROW_UPDATE) {
+		if (s_sel == MENU_ROW_OPTIONS) {
 			// Opening the panel starts the check. The player asked the question by
-			// choosing UPDATE; making them press A a second time to actually ask it
+			// choosing OPTIONS; making them press A a second time to actually ask it
 			// would be a step that exists only because the code is in two parts.
 			s_panel = true;
 			updaterStartCheck();
+		} else if (s_menuChoice[s_sel] == TITLE_BUILD) {
+			// PLAY opens the world list, not the VAB directly: pick a world or name
+			// a new one, and THAT is what the VAB opens.
+			s_view = VIEW_WORLDS;
+			s_deleteArmed = false;
 		} else {
 			s_choice = s_menuChoice[s_sel];
 		}
-		audioPlay(AUDIO_SND_UI_OK);
-	}
-
-	// START is QUIT wherever you are standing. main.c's loop already treats START as
-	// "leave this scene"; on the title there is nothing to leave to.
-	if (down & KEY_START) {
-		s_choice = TITLE_QUIT;
 		audioPlay(AUDIO_SND_UI_OK);
 	}
 }
@@ -521,17 +775,10 @@ void titleDraw(void)
 				pushRect(bx, PANEL_BAR_Y, bw * pct, PANEL_BAR_H,
 				         ORBIT_R, ORBIT_G, ORBIT_B, 0.90f);
 		}
-	} else {
-		// The selection bar, behind the row it belongs to. Orbit teal at low alpha rather
-		// than an outline: an outline at this size is one pixel wide and disappears on a
-		// 3-inch panel, which is the same reason gfx/uidraw.c fills its selected cells.
-		const float y = MENU_TOP_Y + MENU_STEP_Y * (float)s_sel;
-		const float w = textWidth(s_menu[s_sel], MENU_SCALE);
-		const float h = (float)textHeight(MENU_SCALE);
-		pushRect(((float)APSIS_TOP_W - w) * 0.5f - BAR_PAD_X, y - BAR_PAD_Y,
-		         w + BAR_PAD_X * 2.0f, h + BAR_PAD_Y * 2.0f,
-		         ORBIT_R, ORBIT_G, ORBIT_B, 0.22f);
 	}
+	// The MENU GEOMETRY IS NOT ON THIS SCREEN ANY MORE — the buttons live on the bottom
+	// one, drawn in the bottom pass below. The top screen keeps the backdrop, the stars
+	// and the update panel's body.
 
 	const int atlasCount = s_used - atlasFirst;
 
@@ -543,7 +790,6 @@ void titleDraw(void)
 	{
 		const char *const title = "APSIS";
 		const char *const sub   = "ORBITAL FLIGHT SIMULATOR";
-		const char *const hint  = "A SELECT   START QUIT";
 
 		s_used += textDraw(title,
 		                   ((float)APSIS_TOP_W - textWidth(title, WORDMARK_SCALE)) * 0.5f,
@@ -555,6 +801,21 @@ void titleDraw(void)
 		                   ((float)APSIS_TOP_W - textWidth(sub, SUBTITLE_SCALE)) * 0.5f,
 		                   SUBTITLE_Y, SUBTITLE_SCALE, APSIS_TOP_H,
 		                   ORBIT_R, ORBIT_G, ORBIT_B, 1.0f,
+		                   &s_vbo[s_used], MAX_VERTS - s_used);
+
+		// THE CREDIT. The machine that wrote the game, then the person it was written
+		// for — the order a title card reads.
+		const char *const credit1 = "CREATED BY CLAUDE";
+		const char *const credit2 = "AND STEVE";
+		s_used += textDraw(credit1,
+		                   ((float)APSIS_TOP_W - textWidth(credit1, CREDIT_SCALE)) * 0.5f,
+		                   CREDIT_1_Y, CREDIT_SCALE, APSIS_TOP_H,
+		                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
+		                   &s_vbo[s_used], MAX_VERTS - s_used);
+		s_used += textDraw(credit2,
+		                   ((float)APSIS_TOP_W - textWidth(credit2, CREDIT_SCALE)) * 0.5f,
+		                   CREDIT_2_Y, CREDIT_SCALE, APSIS_TOP_H,
+		                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
 		                   &s_vbo[s_used], MAX_VERTS - s_used);
 
 		if (s_panel) {
@@ -639,34 +900,8 @@ void titleDraw(void)
 			                   HINT_Y, HINT_SCALE, APSIS_TOP_H,
 			                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
 			                   &s_vbo[s_used], MAX_VERTS - s_used);
-		} else {
-			for (int i = 0; i < MENU_COUNT; i++) {
-				const bool on = (i == s_sel);
-
-				// UPDATE greys out when the updater could not bring its services up —
-				// the .3dsx case, where installing a title is not something the
-				// process has the rights to do. It is still selectable, because the
-				// panel is where the reason is explained.
-				const bool dim = (i == MENU_ROW_UPDATE) && !updaterAvailable();
-
-				s_used += textDraw(s_menu[i],
-				                   ((float)APSIS_TOP_W -
-				                    textWidth(s_menu[i], MENU_SCALE)) * 0.5f,
-				                   MENU_TOP_Y + MENU_STEP_Y * (float)i, MENU_SCALE,
-				                   APSIS_TOP_H,
-				                   on ? STAR_R : SHADE_R,
-				                   on ? STAR_G : SHADE_G,
-				                   on ? STAR_B : SHADE_B,
-				                   dim ? 0.45f : 1.0f,
-				                   &s_vbo[s_used], MAX_VERTS - s_used);
-			}
-
-			s_used += textDraw(hint,
-			                   ((float)APSIS_TOP_W - textWidth(hint, HINT_SCALE)) * 0.5f,
-			                   HINT_Y, HINT_SCALE, APSIS_TOP_H,
-			                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
-			                   &s_vbo[s_used], MAX_VERTS - s_used);
 		}
+		// The MENU TEXT IS NOT ON THIS SCREEN ANY MORE — see the bottom pass below.
 	}
 	const int fontCount = s_used - fontFirst;
 
@@ -693,5 +928,216 @@ void titleDraw(void)
 		// honest floor beats a precise-looking guess.
 		metricsCountDrawLayer(MET_LAYER_PARTS, (unsigned)fontCount,
 		                      (unsigned)(fontCount / 6) * (FONT_CELL_W * FONT_CELL_H));
+	}
+
+	// -- the BOTTOM screen: the menu, the worlds, or the keyboard --------------------
+	//
+	// The title took the bottom render target in 13.x so the menu could live on the
+	// touch panel. Which of the three views draws is the one titleUpdate is in; while
+	// the OPTIONS panel is open the pad is the panel's, and the sound controls are what
+	// the bottom screen shows instead.
+	if (screenDrawOnBottom()) {
+		C3D_Mtx bproj;
+		Mtx_OrthoTilt(&bproj, 0.0f, (float)APSIS_BOT_W, 0.0f, (float)APSIS_BOT_H,
+		              0.0f, 1.0f, true);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_locProjection, &bproj);
+
+		const int bAtlasFirst = s_used;
+
+		if (s_panel) {
+			// THE SOUND CONTROLS. A bar for the level, minus and plus either side.
+			// These are real: configSetVolume applies to the mixer immediately and
+			// writes the config file, so a change here survives the power cycle.
+			const float by = BTN_TOP_Y + BTN_STEP;
+			pushRect(BTN_X, by, BTN_W, BTN_H, VOID_R, VOID_G, VOID_B, 0.55f);
+			pushRect(BTN_X - 52.0f, by, 44.0f, BTN_H, VOID_R, VOID_G, VOID_B, 0.55f);
+			pushRect(BTN_X + BTN_W + 8.0f, by, 44.0f, BTN_H, VOID_R, VOID_G, VOID_B, 0.55f);
+
+			const float v = configVolume();
+			pushRect(BTN_X + 6.0f, by + BTN_H * 0.5f - 4.0f,
+			         (BTN_W - 12.0f), 8.0f, SHADE_R, SHADE_G, SHADE_B, 0.30f);
+			if (v > 0.0f)
+				pushRect(BTN_X + 6.0f, by + BTN_H * 0.5f - 4.0f,
+				         (BTN_W - 12.0f) * v, 8.0f, ORBIT_R, ORBIT_G, ORBIT_B, 0.90f);
+		} else if (s_view == VIEW_MENU) {
+			for (int i = 0; i < MENU_COUNT; i++) {
+				const float y = BTN_TOP_Y + BTN_STEP * (float)i;
+				pushRect(BTN_X, y, BTN_W, BTN_H,
+				         VOID_R, VOID_G, VOID_B, i == s_sel ? 0.92f : 0.55f);
+			}
+			// The selection bar: orbit teal at low alpha over the highlighted button,
+			// the same control the top-screen menu used since 10.3, moved with it.
+			const float y = BTN_TOP_Y + BTN_STEP * (float)s_sel;
+			pushRect(BTN_X - BAR_PAD_X, y - BAR_PAD_Y,
+			         BTN_W + BAR_PAD_X * 2.0f, BTN_H + BAR_PAD_Y * 2.0f,
+			         ORBIT_R, ORBIT_G, ORBIT_B, 0.22f);
+		} else if (s_view == VIEW_WORLDS) {
+			for (int i = 0; i < SLOT_COUNT; i++) {
+				const float y = SLOT_ROW_TOP + SLOT_ROW_STEP * (float)i;
+				pushRect(SLOT_ROW_X, y, SLOT_ROW_W, SLOT_ROW_H,
+				         VOID_R, VOID_G, VOID_B, 0.75f);
+				if (s_deleteArmed && slotsExists(i))
+					pushRect(SLOT_ROW_X, y, SLOT_ROW_W, SLOT_ROW_H,
+					         HAZARD_R, HAZARD_G, HAZARD_B, 0.18f);
+			}
+			const float dy = SLOT_ROW_TOP + SLOT_ROW_STEP * (float)SLOT_COUNT + 8.0f;
+			pushRect(SLOT_ROW_X, dy, 92.0f, BTN_H,
+			         VOID_R, VOID_G, VOID_B, s_deleteArmed ? 0.92f : 0.55f);
+			pushRect(SLOT_ROW_X + 104.0f, dy, 92.0f, BTN_H,
+			         VOID_R, VOID_G, VOID_B, 0.55f);
+		} else {
+			// VIEW_KEYBOARD: the name box, the letter grid, backspace, CREATE.
+			pushRect(KB_LEFT_X, NAME_BOX_Y,
+			         (float)APSIS_BOT_W - KB_LEFT_X * 2.0f, NAME_BOX_H,
+			         VOID_R, VOID_G, VOID_B, 0.85f);
+			for (int k = 0; k <= 26; k++) {
+				const float x0 = KB_LEFT_X + (float)(k % KB_COLS) * KB_CELL_W;
+				const float y0 = KB_TOP_Y + (float)(k / KB_COLS) * KB_CELL_H;
+				pushRect(x0, y0, KB_CELL_W - 3.0f, KB_CELL_H - 3.0f,
+				         VOID_R, VOID_G, VOID_B, 0.65f);
+			}
+			const float cy = KB_TOP_Y + (float)((26 / KB_COLS) + 1) * KB_CELL_H + 10.0f;
+			pushRect(BTN_X, cy, BTN_W, BTN_H,
+			         VOID_R, VOID_G, VOID_B, s_name[0] != '\0' ? 0.92f : 0.35f);
+		}
+
+		const int bAtlasCount = s_used - bAtlasFirst;
+		if (bAtlasCount > 0) {
+			atlasBind();
+			C3D_DrawArrays(GPU_TRIANGLES, bAtlasFirst, bAtlasCount);
+			metricsCountDrawLayer(MET_LAYER_STARS, (unsigned)bAtlasCount,
+			                      APSIS_BOT_W * APSIS_BOT_H);
+		}
+
+		const int bFontFirst = s_used;
+		if (s_panel) {
+			const float by = BTN_TOP_Y + BTN_STEP;
+			s_used += textDraw("SOUND",
+			                   BTN_X + 6.0f, by + 4.0f, HINT_SCALE, APSIS_BOT_H,
+			                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+			char pct[8];
+			snprintf(pct, sizeof pct, "%d%%", (int)(configVolume() * 100.0f + 0.5f));
+			s_used += textDraw(pct,
+			                   BTN_X + BTN_W - 6.0f - textWidth(pct, HINT_SCALE),
+			                   by + 4.0f, HINT_SCALE, APSIS_BOT_H,
+			                   STAR_R, STAR_G, STAR_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+			s_used += textDraw("-", BTN_X - 52.0f + 16.0f,
+			                   by + (BTN_H - textHeight(MENU_SCALE)) * 0.5f,
+			                   MENU_SCALE, APSIS_BOT_H,
+			                   STAR_R, STAR_G, STAR_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+			s_used += textDraw("+", BTN_X + BTN_W + 8.0f + 14.0f,
+			                   by + (BTN_H - textHeight(MENU_SCALE)) * 0.5f,
+			                   MENU_SCALE, APSIS_BOT_H,
+			                   STAR_R, STAR_G, STAR_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+			const char *const shint = "TAP - OR +   B BACK";
+			s_used += textDraw(shint,
+			                   ((float)APSIS_BOT_W - textWidth(shint, HINT_SCALE)) * 0.5f,
+			                   BTN_HINT_Y, HINT_SCALE, APSIS_BOT_H,
+			                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+		} else if (s_view == VIEW_MENU) {
+			for (int i = 0; i < MENU_COUNT; i++) {
+				const char *const label = s_menu[i];
+				s_used += textDraw(label,
+				                   ((float)APSIS_BOT_W -
+				                    textWidth(label, MENU_SCALE)) * 0.5f,
+				                   BTN_TOP_Y + BTN_STEP * (float)i +
+				                       (BTN_H - textHeight(MENU_SCALE)) * 0.5f,
+				                   MENU_SCALE, APSIS_BOT_H,
+				                   i == s_sel ? STAR_R : SHADE_R,
+				                   i == s_sel ? STAR_G : SHADE_G,
+				                   i == s_sel ? STAR_B : SHADE_B, 1.0f,
+				                   &s_vbo[s_used], MAX_VERTS - s_used);
+			}
+			const char *const hint = "A SELECT   START QUIT";
+			s_used += textDraw(hint,
+			                   ((float)APSIS_BOT_W - textWidth(hint, HINT_SCALE)) * 0.5f,
+			                   BTN_HINT_Y, HINT_SCALE, APSIS_BOT_H,
+			                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+		} else if (s_view == VIEW_WORLDS) {
+			const char *const head = "SELECT WORLD";
+			s_used += textDraw(head, SLOT_ROW_X, 6.0f, HINT_SCALE, APSIS_BOT_H,
+			                   ORBIT_R, ORBIT_G, ORBIT_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+			for (int i = 0; i < SLOT_COUNT; i++) {
+				char row[24];
+				if (slotsExists(i)) {
+					char nm[20];
+					slotsName(i, nm, sizeof nm);
+					snprintf(row, sizeof row, "%d %s", i + 1, nm);
+				} else {
+					snprintf(row, sizeof row, "%d EMPTY", i + 1);
+				}
+				s_used += textDraw(row, SLOT_ROW_X + 10.0f,
+				                   SLOT_ROW_TOP + SLOT_ROW_STEP * (float)i +
+				                       (SLOT_ROW_H - textHeight(HINT_SCALE)) * 0.5f,
+				                   HINT_SCALE, APSIS_BOT_H,
+				                   STAR_R, STAR_G, STAR_B, 1.0f,
+				                   &s_vbo[s_used], MAX_VERTS - s_used);
+			}
+			const float dy = SLOT_ROW_TOP + SLOT_ROW_STEP * (float)SLOT_COUNT + 8.0f;
+			s_used += textDraw(s_deleteArmed ? "SURE?" : "DELETE",
+			                   SLOT_ROW_X + (92.0f - textWidth("DELETE", MENU_SCALE)) * 0.5f,
+			                   dy + (BTN_H - textHeight(MENU_SCALE)) * 0.5f,
+			                   MENU_SCALE, APSIS_BOT_H,
+			                   s_deleteArmed ? HAZARD_R : SHADE_R,
+			                   s_deleteArmed ? HAZARD_G : SHADE_G,
+			                   s_deleteArmed ? HAZARD_B : SHADE_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+			s_used += textDraw("BACK",
+			                   SLOT_ROW_X + 104.0f +
+			                       (92.0f - textWidth("BACK", MENU_SCALE)) * 0.5f,
+			                   dy + (BTN_H - textHeight(MENU_SCALE)) * 0.5f,
+			                   MENU_SCALE, APSIS_BOT_H,
+			                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+		} else {
+			// The name being typed, one box behind a cursor so typing is visible.
+			char shown[sizeof s_name + 2];
+			snprintf(shown, sizeof shown, "%s_", s_name);
+			s_used += textDraw(shown, KB_LEFT_X + 8.0f,
+			                   NAME_BOX_Y + (NAME_BOX_H - textHeight(HINT_SCALE)) * 0.5f,
+			                   HINT_SCALE, APSIS_BOT_H,
+			                   STAR_R, STAR_G, STAR_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+			for (int k = 0; k <= 26; k++) {
+				const char glyph[2] = { k == 26 ? '<' : (char)('A' + k), '\0' };
+				const float x0 = KB_LEFT_X + (float)(k % KB_COLS) * KB_CELL_W;
+				const float y0 = KB_TOP_Y + (float)(k / KB_COLS) * KB_CELL_H;
+				s_used += textDraw(glyph,
+				                   x0 + (KB_CELL_W - 3.0f -
+				                         textWidth(glyph, HINT_SCALE)) * 0.5f,
+				                   y0 + (KB_CELL_H - 3.0f -
+				                         textHeight(HINT_SCALE)) * 0.5f,
+				                   HINT_SCALE, APSIS_BOT_H,
+				                   STAR_R, STAR_G, STAR_B, 1.0f,
+				                   &s_vbo[s_used], MAX_VERTS - s_used);
+			}
+			const char *const clabel = "CREATE";
+			const float cy = KB_TOP_Y + (float)((26 / KB_COLS) + 1) * KB_CELL_H + 10.0f;
+			s_used += textDraw(clabel,
+			                   ((float)APSIS_BOT_W -
+			                    textWidth(clabel, MENU_SCALE)) * 0.5f,
+			                   cy + (BTN_H - textHeight(MENU_SCALE)) * 0.5f,
+			                   MENU_SCALE, APSIS_BOT_H,
+			                   s_name[0] != '\0' ? STAR_R : SHADE_R,
+			                   s_name[0] != '\0' ? STAR_G : SHADE_G,
+			                   s_name[0] != '\0' ? STAR_B : SHADE_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+		}
+
+		const int bFontCount = s_used - bFontFirst;
+		if (bFontCount > 0) {
+			textBind();
+			C3D_DrawArrays(GPU_TRIANGLES, bFontFirst, bFontCount);
+			metricsCountDrawLayer(MET_LAYER_PARTS, (unsigned)bFontCount,
+			                      (unsigned)(bFontCount / 6) *
+			                          (FONT_CELL_W * FONT_CELL_H));
+		}
 	}
 }
