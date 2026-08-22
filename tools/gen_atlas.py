@@ -113,26 +113,6 @@ def lerp_rgb(a, b, t):
     return tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
 
 
-def cylinder_colour(u, dark, mid, light):
-    """The defining SFS trick: a flat shape reads as a cylinder because of a horizontal
-    five-band ramp baked into the texture — shade, mid, light, mid, shade. `u` is 0 at the
-    left edge of the part and 1 at the right.
-
-    The highlight sits at 36% rather than 50% so the light reads as coming from one side.
-    That offset is the difference between "a cylinder" and "a tube with a stripe on it".
-    """
-    peak = 0.36
-    if u <= peak:
-        t = u / peak                       # left edge -> highlight
-    else:
-        t = (1.0 - u) / (1.0 - peak)       # highlight -> right edge
-    # t is 0 at the silhouette edges and 1 at the highlight. Two segments so the mid tone
-    # gets real width instead of being a single texel on the way past.
-    if t < 0.55:
-        return lerp_rgb(dark, mid, t / 0.55)
-    return lerp_rgb(mid, light, (t - 0.55) / 0.45)
-
-
 def scale_rgb(c, k):
     """Multiply a colour by a brightness factor, clamped to full scale. Used by the
     vertical gradient, which modulates rather than blends — blending toward a fixed
@@ -140,21 +120,195 @@ def scale_rgb(c, k):
     return tuple(min(255, int(round(ch * k))) for ch in c)
 
 
+# --------------------------------------------------------------------------------------
+# Drawing toolkit.
+#
+# The first art pass filled every family from ONE horizontal ramp plus decoration, and
+# the result read as coloured rectangles wearing stickers. This pass composes instead:
+# four small primitives, each carrying exactly one shading cue, assembled per family
+# the way the hardware itself is assembled —
+#
+#     sheen_band         the horizontal metal ramp: one strong off-centre highlight
+#                        band whose falloff sinks all the way to HULL_DARK at the
+#                        silhouette edges. Alone it is what turns a flat rectangle
+#                        into a round hull.
+#     vertical_gradient  a four-stop brightness falloff MULTIPLIED onto another cue,
+#                        so light has a direction (upper body lit, foot in shadow).
+#     ellipse_cap        the domed rim that ends a pressurised cylinder: a shallow
+#                        elliptical face plus a crisp one-texel seam arc.
+#     ribbed_bell        the expansion bell: centre-line glow, circumferential
+#                        stiffener rings, and cooling-channel ribs that radiate WITH
+#                        the flare instead of staying vertical columns.
+#
+# Two more helpers shape SILHOUETTES rather than fills. The collision hull is still the
+# contract — a part cannot be drawn as a shape it does not collide as — but a hull is a
+# straight-sided trapezoid, and real bells flare late while real nose cones are ogives.
+# engine_profile() and nose_profile() curve the drawn outline INSIDE the hull polygon
+# (every tested subsample must satisfy both), so the sprite is strictly a subset of
+# what it collides as and the invariant survives the curvature.
+#
+# Everything here is a pure function of its coordinates and the shared PALETTE, which
+# is what keeps --check byte-reproducible by construction.
+# --------------------------------------------------------------------------------------
+
+# Where the highlight band peaks, as a fraction of sprite width from the left edge.
+# Off-centre on purpose: dead-centre light reads as "tube with a stripe", 36% reads as
+# a cylinder lit from one side.
+_SHEEN_PEAK = 0.36
+
 # The vertical metal gradient, four stops of brightness from top to bottom. SFS tanks
 # are not lit uniformly down their length: the upper body catches light, the foot of
-# the tank falls into shadow. These multiply the horizontal cylinder ramp rather than
-# replace it, so a tank keeps its centre-left sheen AND gains the vertical falloff —
-# two cues, one flat-shaded sprite. Values are mild on purpose: at 2x resolution a
-# heavy ramp reads as dirt, not as shading.
+# the tank falls into shadow. These multiply other cues rather than replacing them, so
+# a tank keeps its centre-left sheen AND gains the vertical falloff — two cues, one
+# flat-shaded sprite. Mild on purpose: at 16 texels/metre a heavy ramp reads as dirt.
 _VERT_STOPS = ((0.00, 1.06), (0.33, 1.00), (0.66, 0.95), (1.00, 0.88))
 
 
-def vertical_sheen(c, v):
+def sheen_band(u, dark, shade, mid, light):
+    """Horizontal cylinder shading for one texel at horizontal coordinate u (0..1).
+
+    Four zones walking outward from the highlight: light core, light-to-mid, mid-
+    to-shade, then shade sinking into dark at the very edge. The old ramp stopped
+    at HULL_SHADE, which left every silhouette edge the same value and flattened
+    the hull; letting the outer zone reach HULL_DARK is what draws the rounding.
+    """
+    # Distance from the highlight, normalised per side so BOTH silhouette edges
+    # reach the same darkness despite the off-centre peak.
+    dn = ((_SHEEN_PEAK - u) / _SHEEN_PEAK if u <= _SHEEN_PEAK
+          else (u - _SHEEN_PEAK) / (1.0 - _SHEEN_PEAK))
+    if dn < 0.14:
+        return light
+    if dn < 0.45:
+        return lerp_rgb(light, mid, (dn - 0.14) / 0.31)
+    if dn < 0.82:
+        return lerp_rgb(mid, shade, (dn - 0.45) / 0.37)
+    return lerp_rgb(shade, dark, (dn - 0.82) / 0.18)
+
+
+def vertical_gradient(c, v):
     """Apply _VERT_STOPS to colour c at vertical coordinate v (0 top .. 1 bottom)."""
     for (v0, m0), (v1, m1) in zip(_VERT_STOPS, _VERT_STOPS[1:]):
         if v <= v1:
             return scale_rgb(c, m0 + (m1 - m0) * (v - v0) / (v1 - v0))
     return scale_rgb(c, _VERT_STOPS[-1][1])
+
+
+def ellipse_cap(tx, ty, w, h, cap_rows, top=True):
+    """Classify one texel against a cylinder sprite's elliptical end cap.
+
+    The cap is a half-ellipse whose depth is cap_rows at the centre column and 0 at
+    the corners, so its edge traces a smooth arc across the sprite. Returns "face"
+    for texels inside the dome, "seam" for the one-texel arc where dome meets body
+    (the crisp joint that keeps two stacked tanks reading as two), or None for body.
+    """
+    d = ty if top else (h - 1 - ty)
+    nx = (tx + 0.5) * 2.0 / w - 1.0                 # -1 .. 1 across the sprite
+    depth = int(round(cap_rows * math.sqrt(max(0.0, 1.0 - nx * nx))))
+    if depth <= 0:
+        return None
+    if d < depth:
+        return "face"
+    if d == depth:
+        return "seam"
+    return None
+
+
+# How sharply an engine bell flares. 1.0 would be the hull's straight cone; anything
+# above it hugs the throat and saves the flare for the last stretch of bell — the
+# proportions real expansion nozzles have, and what the straight trapezoid hull lacked.
+_BELL_FLARE = 1.8
+
+
+def engine_profile(mx, my, hw, hh, throat_ratio):
+    """True if part-space point (mx, my) is inside the late-flaring bell outline.
+
+    u runs 0 at the exit plane (sprite bottom) to 1 at the mount (top). The outline
+    shares the hull's throat width at the top and its exit width at the bottom, and
+    bends INSIDE the hull's straight taper everywhere between — (1-u)**_BELL_FLARE
+    is never wider than the hull's linear (1-u), so subset-of-hull holds by algebra,
+    not by hope.
+    """
+    u = (my + hh) / (2.0 * hh)
+    limit = hw * (throat_ratio + (1.0 - throat_ratio) * (1.0 - u) ** _BELL_FLARE)
+    return abs(mx) <= limit
+
+
+# Nose cone silhouette: a cylindrical skirt for the first _NOSE_SKIRT of its height
+# (where it stacks against a tank, the straight taper IS the hull), then an ogive
+# that pulls away from the taper and closes to a point. Exponent > 1 keeps the ogive
+# strictly under the hull line, so the drawn cone never outruns its collision hull.
+_NOSE_SKIRT = 0.40
+_NOSE_OGIVE = 1.35
+
+
+def nose_profile(mx, my, hw, hh, tip_ratio):
+    """True if part-space point (mx, my) is inside the ogive nose outline."""
+    t = (my + hh) / (2.0 * hh)                      # 0 at the base, 1 at the tip
+    if t <= _NOSE_SKIRT:
+        limit = hw * (1.0 - (1.0 - tip_ratio) * t)
+    else:
+        shoulder = hw * (1.0 - (1.0 - tip_ratio) * _NOSE_SKIRT)
+        limit = shoulder * ((1.0 - t) / (1.0 - _NOSE_SKIRT)) ** _NOSE_OGIVE
+    return abs(mx) <= limit
+
+
+def ribbed_bell(mount_w, throat_w, exit_w, len_px, ribs):
+    """Build the painter for one engine's expansion bell, from the assembly's own
+    geometry in texels: the widths the bell hangs between (mount plate, throat,
+    exit) and its length in rows. The exit/throat ratio sets how much of the bell
+    still reads as lit throat metal near the top; the length sets how many
+    circumferential stiffener rings a bell this tall carries.
+
+    Returns paint(bx, t, hw_row) -> rgb. bx is the texel's -1..1 position across
+    ITS OWN ROW, which is why the ribs radiate with the flare instead of staying
+    vertical columns; t is 0 at the throat and 1 at the exit; hw_row is that row's
+    half-width in texels, converting rib offsets back to absolute texels so a
+    cooling channel stays one texel wide instead of stretching with the bell.
+    """
+    flare = float(throat_w) / float(exit_w)
+    rings = max(1, min(3, len_px // 14))
+    bell_dark = PALETTE["HULL_DARK"]
+    bell_shade = PALETTE["HULL_SHADE"]
+
+    def paint(bx, t, hw_row):
+        # Centre-line glow: the cone faces the viewer down its axis and falls into
+        # shade at the silhouette edges, and the lit share grows toward the exit
+        # where the mouth opens toward the camera.
+        glow = max(0.0, 1.0 - abs(bx) * 1.15) ** 1.4
+        c = lerp_rgb(bell_dark, bell_shade,
+                     0.08 + 0.30 * glow * (0.50 + 0.50 * t) * flare)
+        # Stiffener rings: one row each, spaced evenly down the bell. One per ~14
+        # rows, clamped to 1..3, keeps them structural on the Condor and absent on
+        # the Kestrel, whose bell is too short to carry even one honestly.
+        for i in range(rings):
+            rt = (i + 1.0) / (rings + 1.0)
+            if abs(t - rt) < 0.5 / max(1, len_px):
+                c = lerp_rgb(c, bell_dark, 0.35)
+        # Cooling channels: `ribs` grooves at even fractions of the local width,
+        # each kept under 1.5 texels wide in ABSOLUTE terms. Regenerative passages
+        # catch light — lighter than the metal around them, never outlined.
+        for i in range(1, ribs + 1):
+            rbx = -1.0 + 2.0 * i / (ribs + 1.0)
+            if abs(bx - rbx) * hw_row < 0.75:
+                c = lerp_rgb(c, bell_shade, 0.45)
+        return c
+
+    return paint
+
+
+# Engine assembly proportions per tier: (mount, deck, throat) as fractions of sprite
+# height, plus cooling-channel rib count. Keyed by sprite id because tier is art
+# intent, not sim data — parts.txt carries thrust, and mapping through that would
+# break the day a part's balance numbers are retuned without wanting its looks to
+# move. Bigger tiers spend a SMALLER share of their height on plate and machinery
+# and a bigger share on bell: the Condor is a longer-winded nozzle than the Kestrel,
+# not a scaled-up one, which is what "bigger engines" means on the reference sheet.
+ENGINE_TIERS = {
+    # sprite           mount   deck   throat  ribs
+    "engine_small": (0.12, 0.26, 0.09, 6),
+    "engine_mid":   (0.09, 0.20, 0.06, 8),
+    "engine_big":   (0.07, 0.16, 0.05, 10),
+}
 
 
 # --------------------------------------------------------------------------------------
@@ -266,35 +420,45 @@ def seg_dist(px, py, ax, ay, bx, by):
 def paint_sprite(part):
     """Returns (w, h, [RGBA bytes]) — one sprite, top row first.
 
-    The silhouette is still the part's own collision hull, supersampled for coverage —
-    a part cannot be drawn as a shape it does not collide as. What the 2026-08-22 art
-    pass changed is what FILLS that silhouette. The old ramp-plus-nubs read as coloured
-    rectangles; these paint machined metal the way SFS parts do, per family:
+    Two passes per sprite. Pass one rasterises the SILHOUETTE: the part's own collision
+    hull, supersampled for coverage, narrowed by a profile curve where the family has
+    one — engines get the late-flaring bell outline, nose_cone the ogive. Both curves
+    stay strictly inside the hull polygon by construction, so a part still cannot be
+    drawn as a shape it does not collide as; curving the outline only stops painting
+    metal in corners the hull never reached. Pass one also records each row's covered
+    extent, which is what lets pass two speak ROW-LOCAL coordinates: ribs and glow are
+    placed relative to the metal actually present at that row, so they radiate with
+    the flare instead of floating in sprite space. Pass two colours per family:
 
-    TANKS stack three cues. Horizontal: cylinder_colour's off-centre highlight, which
-    alone turns a rectangle into a round hull. Vertical: vertical_sheen's faint
-    four-stop falloff toward the base, so light has a direction. Detail: a bright rim
-    ring two texels deep at top and bottom — SFS tanks end in lit end caps, and the
-    ring doubles as the seam that keeps two stacked tanks reading as two — plus one
-    weld seam at mid-height on anything tall enough to carry one.
+    ENGINES are painted as the three-segment assembly they are, top to bottom: mount
+    plate (flat steel, contact shadow against whatever sits above, one row of bolt
+    dots); machinery deck carrying the turbopump DOME plus a smaller offset pump hump;
+    the pure-dark throat; then ribbed_bell's painter — centre-line glow widening toward
+    the exit, circumferential stiffener rings, cooling channels radiating with the
+    flare — finished with the inner-exit shadow ellipse and a lit exit lip. Segment
+    fractions come from ENGINE_TIERS: bigger tiers spend proportionally LESS height on
+    plate and machinery and MORE on bell, so a Condor is a longer-winded nozzle than
+    the Kestrel, not a scaled-up one. BRANDING.md rule 3 throughout: mechanism = dark.
 
-    NOSE CONES share every tank layer except the weld and the TOP ring: the tip is an
-    aerodynamic edge, not a joint, and ringing it would draw a bright halo around air.
+    TANKS are machined cylinders: sheen_band's strong off-centre highlight band whose
+    falloff sinks to HULL_DARK at the silhouette edges, vertical_gradient's upper-lit
+    falloff over it, an elliptical rim cap at each end — shallow dome face plus a crisp
+    one-texel seam arc — and, on anything tall enough to carry one honestly (>= 24
+    rows), a mid-height weld bead of groove-plus-lit-bead. tank_wide is square, so its
+    centre ring is what reads it as two stacked drums rather than one fat drum;
+    tank_tiny stays a clean single band, too short for either feature.
 
-    ENGINES are painted as the hardware stack they are, top to bottom: mount plate flat
-    against whatever is above; a machinery deck carrying the turbopump DOME (its own
-    ellipse, lighter core where light lands); a pure-dark throat shadow under the deck;
-    then the bell — dark metal brighter down the centreline, cooling channels as light
-    grooves every few columns, an inner-exit shadow ellipse hinting at the hollow, and
-    a lit lip along the bottom rows. BRANDING.md rule 3 throughout: mechanism = dark.
+    NOSE CONES share every tank cue except the TOP cap and welds — the tip is an
+    aerodynamic edge, not a joint; ringing it would halo thin air — and gain the ogive:
+    a straight skirt where they stack against a tank, curving away above it.
 
-    DECOUPLERS keep hazard yellow (BRANDING.md rule 3 — things that separate) but wear
-    it as a DOUBLE ring flanking a dark centre seam. At 8 texels tall each band is one
-    row, which is exactly why it reads as rings rather than as a stripe.
+    DECOUPLERS keep hazard yellow (BRANDING.md rule 3 — things that separate) worn as a
+    DOUBLE ring flanking a dark centre seam. At 8 texels tall each band is one row,
+    which is exactly why it reads as rings rather than as a stripe.
 
     RCS BLOCKS stay a hull segment in the ramp — structure first — with their four
-    nozzles back as dark stubs centred on each EDGE, not the corners: the nozzles fire
-    along local +X/-X/+Y/-Y (source/sim/part.h), and a stub sits honestly where thrust
+    nozzles as dark stubs centred on each EDGE, not the corners: the nozzles fire along
+    local +X/-X/+Y/-Y (source/sim/part.h), and a stub sits honestly where thrust
     leaves. NOT hazard yellow: an RCS block neither separates nor explodes, and spending
     the game's one alarm colour on a safe part would make the colour mean nothing.
 
@@ -313,12 +477,16 @@ def paint_sprite(part):
     w, h = sprite_size_texels(part)
     hw = part["size"][0] * 0.5
     hh = part["size"][1] * 0.5
+    hull = part["hull"]
     is_engine = part["thrust"] > 0.0
     separates = part["separate"] > 0.0
     is_rcs = part["rcs"] > 0.0
     is_dock = part["dock"] > 0.0
     is_chute = part["chute"] > 0.0
     is_leg = part["legs"] > 0.0
+    # Keyed off the id for the same reason nose_cone's tip test always was: whether a
+    # part is a cone is art intent, not sim data, and parts.txt is not the place for it.
+    is_nose = part["id"] == "nose_cone"
 
     # Pulled once from PALETTE, the single source of truth, rather than each call site
     # spelling out a dict key.
@@ -335,15 +503,27 @@ def paint_sprite(part):
     nub_x = max(2, w // 8)
     nub_y = max(1, h // 4)
 
-    # Cooling-channel pitch on engine bells: a groove every p-th column. An eighth of the
-    # width gives eight channels on the Condor and still two visible ones on the Kestrel —
-    # fewer than that and the bell reads as plain black again.
-    rib_pitch = max(3, w // 8)
+    # Hull-derived silhouette ratios. The throat ratio is how much narrower an engine's
+    # top (its mount end) is than its bell exit; both profiles below bend INSIDE the
+    # straight taper these numbers describe.
+    y_min = min(p[1] for p in hull)
+    y_max = max(p[1] for p in hull)
+    base_hw = max(abs(p[0]) for p in hull if p[1] == y_min)
+    top_hw = max(abs(p[0]) for p in hull if p[1] == y_max)
+    throat_ratio = top_hw / base_hw
 
-    px = bytearray(w * h * 4)
+    # Rim-cap depth: wide enough to read as a dome, capped by BOTH dimensions so a
+    # squat canister never spends half its rows wearing a hat.
+    cap_rows = max(2, min(6, w // 8, h // 8))
+
+    # ----------------------------------------------------------------------------------
+    # PASS 1 — silhouette coverage and per-row extents.
+    # ----------------------------------------------------------------------------------
+    cov = [0] * (w * h)
+    row_lo = [w] * h
+    row_hi = [-1] * h
     for ty in range(h):
         for tx in range(w):
-            # Coverage over the hull, and the ramp coordinate at the texel centre.
             hits = 0
             for sy in range(SS):
                 for sx in range(SS):
@@ -353,56 +533,105 @@ def paint_sprite(part):
                     # the sprite and +y is up in part space.
                     mx = (fx - 0.5) * 2.0 * hw
                     my = (0.5 - fy) * 2.0 * hh
-                    if inside_hull(part["hull"], mx, my):
+                    hit = inside_hull(hull, mx, my)
+                    if hit and is_engine:
+                        hit = engine_profile(mx, my, hw, hh, throat_ratio)
+                    elif hit and is_nose:
+                        hit = nose_profile(mx, my, hw, hh, throat_ratio)
+                    if hit:
                         hits += 1
+            if hits:
+                o = ty * w + tx
+                cov[o] = hits
+                if tx < row_lo[ty]:
+                    row_lo[ty] = tx
+                row_hi[ty] = tx
 
+    # ----------------------------------------------------------------------------------
+    # Engine assembly geometry, from its tier: segment boundaries in rows, and the
+    # bell painter built from the widths the bell actually hangs between.
+    # ----------------------------------------------------------------------------------
+    if is_engine:
+        mount_f, deck_f, throat_f, ribs = ENGINE_TIERS.get(
+            part["sprite"], ENGINE_TIERS["engine_mid"])
+        mount_end = max(2, int(round(h * mount_f)))
+        deck_end = max(mount_end + 2, int(round(h * (mount_f + deck_f))))
+        throat_end = max(deck_end + 1,
+                         int(round(h * (mount_f + deck_f + throat_f))))
+        bell_len = h - throat_end
+        bell = ribbed_bell(int(round(w * throat_ratio)), int(round(w * throat_ratio)),
+                           w, bell_len, ribs)
+
+    px = bytearray(w * h * 4)
+    for ty in range(h):
+        for tx in range(w):
+            hits = cov[ty * w + tx]
             if hits == 0:
                 continue
 
             u = (tx + 0.5) / w
             v = (ty + 0.5) / h
 
+            # Row-local horizontal coordinate: -1..1 across THIS row's covered metal.
+            hw_row = max(1.0, (row_hi[ty] - row_lo[ty] + 1) / 2.0)
+            cx_row = (row_lo[ty] + row_hi[ty] + 1) / 2.0
+            bx = ((tx + 0.5) - cx_row) / hw_row
+
             if is_engine:
-                # Painted top-down as the hardware stack an engine actually is.
-                if v < 0.10:
-                    # Mount plate: the flange bolted flat against whatever sits above.
+                # Painted top-down as the three-segment hardware stack an engine is.
+                if ty < mount_end:
+                    # Mount plate: machined steel rather than pure black — a flat
+                    # flange still catches light across its face. Row 0 darkens where
+                    # the plate meets whatever is bolted above it; the middle row
+                    # carries bolt dots at a fixed pitch, because hardware you can
+                    # count is hardware you believe.
+                    r, g, b = lerp_rgb(hull_dark, hull_shade, 0.22)
+                    if ty == 0:
+                        r, g, b = lerp_rgb((r, g, b), hull_dark, 0.35)
+                    elif ty == mount_end // 2:
+                        pitch = max(4, w // 6)
+                        if tx % pitch == pitch // 2:
+                            r, g, b = lerp_rgb((r, g, b), hull_light, 0.55)
+                elif ty < deck_end:
+                    # Machinery deck carrying TWO machines, not one blob: the big
+                    # turbopump dome centred over the throat, and a smaller pump hump
+                    # offset to the right of it. Each is its own ellipse with a
+                    # lighter core where the light lands; no outlines anywhere.
                     r, g, b = hull_dark
-                elif v < 0.34:
-                    # Machinery deck carrying the turbopump dome. The dome is its own
-                    # ellipse, lighter than the deck, with a lighter core still where
-                    # the light lands — three tones inside one shape, no outlines.
-                    e = ((u - 0.5) / 0.17) ** 2 + ((v - 0.30) / 0.13) ** 2
-                    if e < 1.0:
-                        r, g, b = lerp_rgb(hull_dark, hull_shade, 0.30)
-                        if e < 0.45:
-                            r, g, b = lerp_rgb(hull_dark, hull_shade, 0.48)
-                    else:
-                        r, g, b = hull_dark
-                elif v < 0.42:
-                    # Throat shadow: the darkest band on the sprite, pinching the bell
-                    # off from the machinery above it. The hull already draws narrow-
-                    # throat-wide-exit as a silhouette; this is where the flare starts.
+                    deck_top = mount_end / float(h)
+                    deck_h = (deck_end - mount_end) / float(h)
+                    cy = deck_top + deck_h * 0.38
+                    ry = deck_h * 0.60
+                    e_dome = (bx / 0.62) ** 2 + ((v - cy) / ry) ** 2
+                    e_pump = ((bx - 0.45) / 0.34) ** 2 + \
+                             (((v - cy) - ry * 0.45) / (ry * 0.55)) ** 2
+                    if e_pump < 1.0:
+                        r, g, b = lerp_rgb(hull_dark, hull_shade, 0.42)
+                        if e_pump < 0.45:
+                            r, g, b = lerp_rgb(hull_dark, hull_shade, 0.58)
+                    if e_dome < 1.0:
+                        r, g, b = lerp_rgb(hull_dark, hull_shade, 0.34)
+                        if e_dome < 0.45:
+                            r, g, b = lerp_rgb(hull_dark, hull_shade, 0.52)
+                elif ty < throat_end:
+                    # Throat: the darkest band on the sprite, pinching the bell off
+                    # from the machinery above. Its last row lifts slightly where the
+                    # metal folds outward into the flare — the one place throat steel
+                    # turns to catch light.
                     r, g, b = hull_dark
+                    if ty == throat_end - 1:
+                        r, g, b = lerp_rgb(hull_dark, hull_shade, 0.28)
                 else:
-                    # The bell: dark metal brighter down the centreline, because the
-                    # expansion cone faces the viewer there and falls into shade at the
-                    # silhouette edges.
-                    t = 1.0 - abs(u - 0.5) * 1.7
-                    t = 0.0 if t < 0.0 else t
-                    r, g, b = lerp_rgb(hull_dark, hull_shade, 0.08 + 0.20 * t)
-                    # Cooling channels: a lighter groove every rib_pitch columns, so the
-                    # regenerative passages read without turning into stripes.
-                    if tx % rib_pitch == rib_pitch // 2:
-                        r, g, b = lerp_rgb((r, g, b), hull_shade, 0.14)
-                    # Inner-exit shadow: an ellipse straddling the bottom edge, dark as
-                    # the throat — the hollow you see looking INTO a nozzle.
-                    e = ((u - 0.5) / 0.40) ** 2 + ((v - 1.04) / 0.13) ** 2
+                    # The bell, painted by ribbed_bell in row-local coordinates, then
+                    # finished as seen looking INTO a nozzle: inner-exit shadow first,
+                    # lit exit lip last against the black of space.
+                    t_bell = (ty + 0.5 - throat_end) / float(bell_len)
+                    r, g, b = bell(bx, t_bell, hw_row)
+                    e = ((u - 0.5) / 0.36) ** 2 + ((v - 1.03) / 0.10) ** 2
                     if e < 1.0:
                         r, g, b = hull_dark
-                    # Exit lip: the last rows go light — SFS bells end on a thin bright
-                    # rim, and it doubles as the sprite's grounding edge against space.
                     if ty >= h - 2:
-                        r, g, b = lerp_rgb((r, g, b), hull_light, 0.55)
+                        r, g, b = lerp_rgb((r, g, b), hull_light, 0.60)
 
             elif is_leg:
                 # Structure only, and everything else goes FULLY TRANSPARENT even though
@@ -422,9 +651,9 @@ def paint_sprite(part):
 
             else:
                 # Everything that is hull-metal shares the same two shading cues: the
-                # horizontal cylinder ramp plus the vertical sheen on top of it.
-                ramp = vertical_sheen(
-                    cylinder_colour(u, hull_shade, hull_mid, hull_light), v)
+                # horizontal sheen band plus the vertical gradient multiplied on top.
+                ramp = vertical_gradient(
+                    sheen_band(u, hull_dark, hull_shade, hull_mid, hull_light), v)
 
                 if separates:
                     # Decoupler: double hazard ring flanking a dark centre seam. One
@@ -491,20 +720,32 @@ def paint_sprite(part):
                         r, g, b = hull_light
 
                 else:
-                    # Tank, and nose_cone. Both get the same three layers; only the tip
-                    # and the weld differ, keyed off the id because neither belongs in
-                    # parts.txt as data. Bottom rim always (that joint meets the stack);
-                    # top rim and weld only on true cylinders — ringing a tapering tip
-                    # would halo thin air.
-                    is_nose = part["id"] == "nose_cone"
+                    # Tank, and nose_cone: cylinders finished with elliptical rim caps
+                    # and a weld bead. Bottom cap always — that joint meets the stack.
+                    # Top cap and weld only on true cylinders; capping or seaming the
+                    # tapering tip would halo thin air. is_nose was decided up top.
                     r, g, b = ramp
-                    if ty >= h - 2:
-                        r, g, b = lerp_rgb(ramp, hull_light, 0.65)
+                    cap = ellipse_cap(tx, ty, w, h, cap_rows, top=False)
+                    if cap == "face":
+                        # The dome face tilts toward the sky, so it catches light.
+                        r, g, b = lerp_rgb(ramp, hull_light, 0.20)
+                    elif cap == "seam":
+                        r, g, b = lerp_rgb(ramp, hull_dark, 0.60)
                     if not is_nose:
-                        if ty < 2:
-                            r, g, b = lerp_rgb(ramp, hull_light, 0.65)
-                        elif h >= 12 and ty == h // 2:
-                            r, g, b = lerp_rgb(ramp, hull_shade, 0.20)
+                        cap = ellipse_cap(tx, ty, w, h, cap_rows, top=True)
+                        if cap == "face":
+                            r, g, b = lerp_rgb(ramp, hull_light, 0.20)
+                        elif cap == "seam":
+                            r, g, b = lerp_rgb(ramp, hull_dark, 0.60)
+                        if h >= 24:
+                            # Weld bead at mid-height: one dark groove row with the lit
+                            # bead sitting just above it — how a rolled joint reads
+                            # under one-sided light. This ring is also what makes
+                            # tank_wide read as two stacked drums instead of one drum.
+                            if ty == h // 2:
+                                r, g, b = lerp_rgb(ramp, hull_dark, 0.55)
+                            elif ty == h // 2 - 1:
+                                r, g, b = lerp_rgb(ramp, hull_light, 0.30)
 
             a = (hits * 255) // (SS * SS)
             o = (ty * w + tx) * 4
