@@ -6,6 +6,7 @@
 
 #include <3ds.h>
 
+#include "scene/slots.h"
 #include "sim/craftfile.h"
 
 #ifdef APSIS_SAVE_PROBE
@@ -87,15 +88,24 @@ static void probeRow(const char *op, u64 tCpu, u64 tMkdir, u64 tOpen, u64 tIo, u
 // measured it at 24.449 ms and it always failed, because sdmc:/apsis has existed since the
 // first frame of the run wrote frames.csv into it. A card that has genuinely never run this
 // build still gets the directory — it just costs the fopen that proves it was needed.
+// The active world slot's craft file. 13.x: four named worlds at worlds/w1..w4; the
+// title picks the slot before the editor or the flight scene runs.
+static void slotPath(char *out, size_t len)
+{
+	snprintf(out, len, "sdmc:/apsis/worlds/w%d/craft.txt", slotsActive() + 1);
+}
+
 static bool ioWrite(int len)
 {
 	PROBE_TICK(t0);
 	PROBE_TICK(t1);   // no mkdir on the fast path; the two ticks make the column read 0.000
 
-	FILE *f = fopen(CRAFTSTORE_PATH, "wb");
+	char path[64];
+	slotPath(path, sizeof path);
+	FILE *f = fopen(path, "wb");
 	if (!f) {
 		mkdir("sdmc:/apsis", 0777);
-		f = fopen(CRAFTSTORE_PATH, "wb");
+		f = fopen(path, "wb");
 		if (!f)
 			return false;
 	}
@@ -125,7 +135,9 @@ static bool ioRead(size_t *out_len)
 {
 	PROBE_TICK(t0);
 
-	FILE *f = fopen(CRAFTSTORE_PATH, "rb");
+	char path[64];
+	slotPath(path, sizeof path);
+	FILE *f = fopen(path, "rb");
 
 	PROBE_TICK(t1);
 
@@ -181,7 +193,9 @@ bool craftStoreLoad(Craft *c, const PartTable *table)
 
 bool craftStoreExists(void)
 {
-	FILE *f = fopen(CRAFTSTORE_PATH, "rb");
+	char path[64];
+	slotPath(path, sizeof path);
+	FILE *f = fopen(path, "rb");
 	if (!f)
 		return false;
 	fclose(f);

@@ -12,11 +12,11 @@
 //
 // ⚠ THIS SCENE HAS NO TEXT CONSOLE.
 //
-// The bottom screen is the palette, which means it is a C3D render target, which means
-// it is not a libctru console — the two own the same framebuffer and cannot share it.
-// See gfx/screen.h's screenInitBottomTarget for the full argument and for why PLAN.md's
-// own budget line ("GPU — bottom screen (UI), 1.5 ms, skipped entirely when unchanged")
-// says the bottom screen was always meant to be drawn rather than printed.
+// Both screens are C3D render targets — the canvas below, the part browser above — which
+// means neither is a libctru console; the two own the same framebuffers and cannot share
+// them. See gfx/screen.h's screenInitBottomTarget for the full argument and for why
+// PLAN.md's own budget line ("GPU — bottom screen (UI), 1.5 ms, skipped entirely when
+// unchanged") says the bottom screen was always meant to be drawn rather than printed.
 //
 // The practical consequence, stated plainly because it changes how this phase is
 // verified: there is no on-screen readout in the editor. Frame cost still reaches
@@ -44,15 +44,21 @@ void editorUpdate(float dt);
 void editorDraw(void);
 void editorExit(void);
 
-// How many parts the palette is showing. Read from data/parts.txt at init, not typed
-// here: a part added to the data file appears in the palette without this file changing.
-int editorPaletteCount(void);
+// True once the player has picked QUIT TO TITLE on the SELECT menu, until main.c tears
+// the scene down. A request, not an exit — same contract as world.c's worldWantsExit.
+bool editorWantsTitle(void);
+
+// How many categories the browser's rail is showing — the distinct `category` values
+// data/parts.txt declares, in rail order, empty ones dropped. Read at init, not typed
+// here: a part added to the data file appears in its category without this file changing.
+int editorCategoryCount(void);
 
 // Vertices emitted on the last frame, top screen and bottom screen. There is no console
 // in this scene to print them on; they exist so 7.1c can assert from the CSV that the
-// two surfaces cost what the geometry says they should.
+// two surfaces cost what the geometry says they should. The BROWSER is the top screen;
+// the CANVAS is the bottom one.
+int editorBrowserVerts(void);
 int editorCanvasVerts(void);
-int editorPaletteVerts(void);
 
 // 7.2. The craft being built, and what the last frame spent drawing it.
 //
@@ -87,18 +93,21 @@ int editorToastVerts(void);
 
 // 7.5 — the two halves of the editor's culling, made checkable from outside.
 //
-// `editorPaletteCells` is how many palette entries generated geometry on the last DRAWN
-// frame — uiPaletteVisible's count, as the draw loop really used it. With the part table at
-// four entries and four columns it is 4 and equal to editorPaletteCount(), and that equality
-// is the point: the day a fifth part makes the palette taller than its panel, this is the
-// number that must stop tracking the total, and it is already being read.
+// `editorCanvasCells` is how many browser grid entries generated geometry on the last
+// DRAWN frame — uiPaletteVisible's count, as the draw loop really used it. It is a
+// browser number even though the skip it pairs with is the bottom screen's: both halves
+// of the old pairing are reported, and what joins them is that they move together when
+// the player browses.
 //
-// `editorPaletteSkips` is C20 — frames since boot on which the bottom screen was not cleared,
-// not drawn and not transferred, because nothing it is drawn from had changed. It is
-// gfx/screen.h's counter, forwarded, because the editor is the only scene with a bottom
-// render target and therefore the only scene where a skip means anything.
+// `editorCanvasSkips` is C20 — frames since boot on which the bottom screen was not
+// cleared, not drawn and not transferred, because nothing the CANVAS is drawn from had
+// changed (an idle editor, which is most of them). It is gfx/screen.h's counter,
+// forwarded, because the editor is the only scene with a bottom render target and
+// therefore the only scene where a skip means anything.
 //
-// Note what `editorPaletteVerts` does on a skipped frame: it reads 0, not its previous value.
-// A skipped frame emitted no vertices and the counter says so.
-int      editorPaletteCells(void);
-unsigned editorPaletteSkips(void);
+// Note what `editorBrowserVerts` does on a skipped frame: nothing — the browser is on
+// the TOP screen, which has no skip and redraws every frame. It is `editorCanvasVerts`
+// that reads 0 on a skipped frame: a skipped frame emitted no vertices and the counter
+// says so.
+int      editorCanvasCells(void);
+unsigned editorCanvasSkips(void);

@@ -57,6 +57,7 @@ void test_craftfile(void);
 void test_bodies(void);
 void test_tutorial(void);
 void test_version(void);
+void test_canvasmap(void);
 
 int main(void)
 {
@@ -146,6 +147,7 @@ int main(void)
 	test_bodies();
 	test_tutorial();
 	test_version();
+	test_canvasmap();
 
 	printf("\ntests: %d passed, %d failed\n", g_tests_passed, g_tests_failed);
 	exit(g_tests_failed ? 1 : 0);

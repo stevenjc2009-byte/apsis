@@ -12,58 +12,80 @@
 #include "gfx/vertex.h"
 #include "parts_txt.h"
 #include "scene/craftstore.h"
+#include "scene/config.h"
+#include "scene/worldstore.h"
 #include "gfx/partdraw.h"
 #include "sim/camera.h"
 #include "sim/craft.h"
 #include "sim/placement.h"
 #include "sim/part.h"
 #include "sim/stagelist.h"
+#include "sim/canvasmap.h"
 #include "sim/uilayout.h"
 #include "sim/vec2.h"
+
+#include <stdio.h>
+#include <string.h>
 
 // ---------------------------------------------------------------------------
 // Layout constants.
 //
-// The palette is a DRAWER along the top of the bottom screen: a 24 px header strip, then
-// one row of cells. 66 px cells with an 8 px gap give four columns on a 320 px screen —
-// uiPaletteCols derives that, it is not typed here, and tests/test_uilayout.c asserts the
-// derivation.
+// THE PART BROWSER — the TOP screen.
 //
-// IT USED TO BE THE WHOLE SCREEN, AND THAT IS THE BUG 7.2 FOUND.
+// The 7.2 layout put the build canvas on top and a palette drawer on the bottom,
+// which meant the player manipulated the rocket through a pane of glass: the craft
+// was drawn above the stylus, on a screen the stylus could not reach. 13.x swaps
+// them. The BOTTOM screen is now the canvas, full time and WYSIWYG — what the
+// stylus touches is what moves — and the TOP screen is the part browser:
 //
-// 7.1 had the palette filling everything below the header, three columns wide, because 7.1
-// had nothing else to put on the bottom screen. 7.2 does: the bottom screen is also the
-// only surface the stylus can touch, so it is also the surface a part is positioned on.
-// With the palette covering it, uiPaletteHit — which is tested first, and has to be, or a
-// tap on a cell would drop a part instead of choosing one — swallowed every tap that landed
-// on a cell. The measured symptom, from scratchpad/shots72g/t028_none.png: a tap at
-// (160,93) meant for the top of the stack selected palette cell 1 instead and placed
-// nothing, and the same run's tap at (160,120) only worked because it landed on the empty
-// fourth column of row 1, where there is no cell to hit.
+//   * a slim CATEGORY RAIL down the left edge, one entry per category any part
+//     declares (`category` in data/parts.txt), and
+//   * a GRID of the open category's parts filling the rest of the screen.
 //
-// One row across the top leaves touch y 106..239 as build surface, which is 134 px of the
-// canvas, and puts the palette where a hand holding the console is not resting.
+// Only the bottom screen is touch-sensitive, so the browser is button-driven:
+// UP/DOWN walk the rail, A opens the highlighted category, UP/DOWN/LEFT/RIGHT
+// then move the cursor across the grid, A picks the part up for placement, and
+// B goes back to the rail. Picking a part arms it exactly as tapping a palette
+// cell always did — from there placement is the stylus's job, on the other screen.
 //
-// Four columns rather than three costs cell size: 66 px is about 7.6 mm on a 3.0-inch
-// resistive panel, down from 72 px / 8.3 mm. It buys the whole part set being visible
-// without scrolling, which matters more here because nothing drives the scroll offset until
-// PLAN.md 7.5 ("palette virtual scrolling") — a fifth part in a three-column single row
-// would be unreachable. H22 in HARDWARE-TESTS.md is whether 66 px is still a comfortable
-// stylus target on the real panel.
+// The rail is 68 px wide, which fits "COMMAND" at scale 1 with padding (7 glyphs,
+// 42 px) and leaves 312 px for the grid: exactly four 66 px cells at an 8 px gap
+// ((312 - 8) / 74 = 4), so the cell geometry the drawer spent 7.x pinning carries
+// over unchanged — only the screen it lives on moved. H22 in HARDWARE-TESTS.md is
+// whether 66 px is still a comfortable target; on the top screen it is no longer
+// a stylus target at all, which retires the question rather than answering it.
 // ---------------------------------------------------------------------------
 
-#define PAL_HEADER_H  24.0f
-#define PAL_CELL      66.0f
-#define PAL_GAP        8.0f
-#define PAL_BORDER     2.0f
-#define PAL_ICON_PAD   8.0f
+#define RAIL_X         4.0f
+#define RAIL_W        68.0f
+#define RAIL_Y         8.0f      // top of the first entry, top-origin like the touch layout
+#define RAIL_ENTRY_H  28.0f
+#define RAIL_GAP       6.0f
 
-// The drawer's total height: the header, plus one row of cells with a gap above and below.
-#define PAL_PANEL_H   (PAL_CELL + PAL_GAP * 2.0f)
-#define PAL_DRAWER_H  (PAL_HEADER_H + PAL_PANEL_H)
+#define GRID_X   (RAIL_X + RAIL_W + 8.0f)
+#define GRID_Y   8.0f
+#define GRID_W   ((float)APSIS_TOP_W - GRID_X - 8.0f)
+#define GRID_H   ((float)APSIS_TOP_H - GRID_Y * 2.0f)
+#define GRID_CELL 66.0f
+#define GRID_GAP  8.0f
+#define GRID_BORDER 2.0f
+#define GRID_ICON_PAD 8.0f
 
-// The canvas. 12 pixels per metre puts a 33 m x 20 m build area on the top screen, which
-// holds the two-stage stack the flight scene already flies with room around it.
+// The categories the rail knows, in display order. A category with no parts does not
+// appear; a part whose category is not listed here falls back to UTILITY (the parser's
+// default too), so data can never name a rail entry this file cannot draw.
+static const struct { const char *id; const char *label; } CATS[] = {
+	{ "command", "COMMAND" },
+	{ "tanks",   "TANKS"   },
+	{ "engines", "ENGINES" },
+	{ "utility", "UTILITY" },
+};
+#define CATS_COUNT ((int)(sizeof CATS / sizeof CATS[0]))
+#define CAT_MAX    CATS_COUNT
+
+// The canvas — now the BOTTOM screen, full time. 12 pixels per metre puts a 26 m x 20 m
+// build area on the 320 px screen, which holds the two-stage stack the flight scene
+// already flies with room around it.
 #define CANVAS_PPM      12.0f
 #define CANVAS_GRID_M    2.0f
 #define CANVAS_LINE      1.0f    // grid line thickness, pixels
@@ -81,36 +103,27 @@
 //
 // The number is chosen to keep 48 px (4 m) of REACHABLE canvas below the datum — an engine
 // and a decoupler — and to give everything left over to the part of the rocket that grows,
-// which is upwards. It was 72 while the whole bottom screen was touchable. The palette
-// drawer now takes touch y 0..PAL_DRAWER_H, so the reachable band is touch y
-// PAL_DRAWER_H..239, i.e. canvas pixels 0..(240 - PAL_DRAWER_H) counting from the bottom;
-// putting the datum 48 px above the bottom of that band is what the original 72 was doing
-// for the taller band, restated for the shorter one. Screenshot of the symptom the datum
-// exists for at all: scratchpad/shots72a/t018_none.png.
-//
-// At 48 the reachable build range is -4.0 m to +7.2 m about the root. A stack taller than
-// that needs the canvas to pan, which PLAN.md does not ask for in 7.2 and which is not
-// added here.
+// which is upwards. The whole bottom screen is touchable again now that the palette has
+// moved to the top one, so the reachable band is back to everything the 7.1 layout had:
+// -4.0 m below the datum and +14 m above it.
 #define CANVAS_ORIGIN_Y 48.0f
 
 // ---------------------------------------------------------------------------
 // 7.3 — the staging panel
 //
-// It lives in the TOP screen's LEFT GUTTER, canvas x 0..CANVAS_INSET_X, and that is not an
-// aesthetic choice: touch x 0..319 maps to canvas x 40..359 (see CANVAS_INSET_X), so those
-// forty pixels are the one strip of the canvas the stylus provably cannot reach. Putting the
-// panel there costs no build surface at all, and a panel that cannot be touched is a panel
-// that cannot swallow a placement tap — which is exactly the bug 7.2 found when the palette
-// covered the bottom screen.
+// It rides the BOTTOM screen's left edge as an overlay now. On the 7.2 layout it lived in
+// the top screen's left gutter because that was the one strip the stylus provably could
+// not reach; with the canvas ON the touch screen there is no gutter, so the panel pays
+// rent instead: a tap on a row selects it (which is how the D-pad used to walk the rows,
+// and the D-pad has a browser to drive now), and A still toggles the link of whichever
+// row is selected. The panel is drawn AFTER the craft, so a part dragged past it slides
+// under it rather than over it — the rows losing their own pixels behind a carried part
+// would be worse than the part being briefly obscured.
 //
 // Rows are drawn BOTTOM-UP: row 0 — the first to fire — sits at the bottom, under the rows
 // that follow it, the same way the stage it separates sits at the bottom of the rocket. A
 // list that ran the other way would have the panel and the craft disagreeing about which end
 // is the business end.
-//
-// Selection and the link toggle are on the D-PAD and A. Those are the keys the editor still
-// has: X is rotate, Y is mirror and B is cancel (7.2), and the stylus cannot reach the panel
-// by construction, which is the price of the gutter.
 // ---------------------------------------------------------------------------
 
 #define STAGE_PANEL_X   2.0f
@@ -132,14 +145,13 @@
 // 24-vertex outline on the selected row = 7 x 24 + 24 = 192, for 1134. 2048 is still the
 // next power of two over that and is 40 KB of linear memory.
 //
-// 7.6 RE-COUNTED IT, because the stress test raised CRAFT_PART_MAX from 96 to 160 and this
-// buffer is sized off the part count. The same sum at the new cap: 180 grid + 156 palette +
-// 160 x 6 parts + 30 selection and ghost + 192 staging + 6 for 7.4's toast bar = **1,524**.
-// 2048 still clears it, with 524 vertices of headroom, so the raise did not need a bigger
-// buffer — which is the only reason it is a comment here and not a change. Note the palette
-// and the parts share this one buffer even though they end up on different screens: the
-// bottom-screen run is appended after the top-screen run within a single frame, so it is the
-// TOTAL that has to fit, not the larger of the two.
+// RE-COUNTED for 13.x, because the screens swapped. The same sum at the current caps:
+// browser rail 4 x (6 background + 24 outline) = 120, browser grid 8 visible cells x
+// (6 background + 24 outline + 6 icon) = 288, canvas grid ~180, 160 x 6 parts, staging
+// 192, selection and ghost 30, toast 6 = **1,856**. 2048 still clears it. The browser
+// span and the canvas span share this one buffer even though they land on different
+// screens: the bottom-screen run is appended after the top-screen run within a single
+// frame, so it is the TOTAL that has to fit, not the larger of the two.
 //
 // 12.3 adds one more term below, kept SEPARATE from the 2048 above rather than folded in —
 // see the comment on CONFIRM_MAX_VERTS for why.
@@ -164,8 +176,8 @@
 #define CONFIRM_TEXT_MAX   28
 #define CONFIRM_MAX_VERTS  (CONFIRM_TEXT_MAX * 6 * 2 * 2)
 
-// Centred on the TOP screen (APSIS_TOP_H is 240) because that is where the craft being
-// asked about lives — the palette drawer is on the bottom screen and has nothing to do with
+// Centred on the BOTTOM screen (both are 240 tall) because that is where the craft being
+// asked about lives — the part browser is on the top screen and has nothing to do with
 // the question. The question is drawn at scale 2 and the hint at scale 1, the same weighting
 // world.c's pause menu gives its title/rows versus its own hint line, so the eye finds the
 // question first. Block height at those scales is 16 + an 8 px gap + 8 = 32 px; centred on
@@ -181,28 +193,24 @@
 #define CONFIRM_SHADOW_DX   1.0f
 #define CONFIRM_SHADOW_DY   1.0f
 
-#define MAX_VERTS (MAX_VERTS_ATLAS + CONFIRM_MAX_VERTS)
+// THE BROWSER'S LABELS — a second font term for the same reason the confirm prompt has
+// one: the rail's category names come from the font texture, not the atlas. No shadow
+// pass: STAR white on the VOID the target is cleared to is about 18:1, so the labels are
+// legible without paying double vertices for it. CAT_MAX entries of up to 16 glyphs each,
+// one run per entry.
+#define BROWSER_TEXT_MAX   (CAT_MAX * 16 * 6)
+
+#define MAX_VERTS (MAX_VERTS_ATLAS + CONFIRM_MAX_VERTS + BROWSER_TEXT_MAX)
 
 // ---------------------------------------------------------------------------
-// 7.2 — the stylus, and the one thing about it that had to be decided
+// 7.2 — the stylus, restated for 13.x
 //
-// PLAN.md fixes the layout: "Bottom-screen part palette and top-screen build canvas". The
-// 3DS touch screen IS the bottom screen, so the surface the player can touch is not the
-// surface the rocket is drawn on, and a drag has to be mapped from one to the other.
-//
-// While a drag is in progress the bottom screen doubles as the positioning surface: the
-// stylus position maps 1:1 in PIXELS onto the canvas, inset by (400-320)/2 = 40 px so the
-// mapping is centred and undistorted. One touch pixel is one canvas pixel; nothing is
-// scaled, so a drag never feels faster in one axis than the other, and the 40 px strips at
-// the canvas edges are simply out of reach — they are grid, not build area.
-//
-// This is a UX decision that PLAN.md does not make, and it is flagged for steve rather
-// than buried: the alternative is putting the canvas on the bottom screen and the palette
-// on the top, which is what a phone build of SFS effectively does, but that contradicts
-// the plan's own sentence.
+// The canvas and the touch surface are the SAME SCREEN now, which is the whole point of
+// the swap: what the stylus touches is what moves, and the mapping is the identity — one
+// touch pixel is one canvas pixel, nothing scaled, nothing inset. The 7.2 layout needed a
+// 40 px inset because the craft was drawn on the 400 px screen while the stylus ranged
+// over the 320 px one; that mismatch, and the pane-of-glass feel it forced, is gone.
 // ---------------------------------------------------------------------------
-
-#define CANVAS_INSET_X ((float)(APSIS_TOP_W - APSIS_BOT_W) * 0.5f)   // 40 px
 
 // How near a node pair has to be, in METRES, before a drop snaps to it. 0.6 m is 7 px at
 // CANVAS_PPM, a little under half a palette cell's icon — close enough that a snap is
@@ -224,9 +232,6 @@ static PartTable s_parts;
 // Resolved ONCE at init, exactly as world.c does it: atlasSpriteIndex is a strcmp over
 // the manifest and has no business in a frame.
 static int s_paletteSprite[PART_TABLE_MAX];
-
-static UiPaletteLayout s_pal;
-static float           s_scroll;
 
 static int s_canvasVerts;
 static int s_paletteVerts;
@@ -257,58 +262,99 @@ static float s_ghostRot;         // radians
 static EditorSnap s_snap;
 static bool       s_haveSnap;
 
-// The part the player last picked in the palette, kept after the drag ends so a second
-// drag from empty space still knows what to place. -1 for none.
+// The part the player last picked in the browser grid, kept after the drag ends so a
+// second drag from empty space still knows what to place. -1 for none.
 static int s_selPart = -1;
 
 // The placed part the player last touched, for rotate and mirror. -1 for none.
 static int s_selSlot = -1;
 
+// ---- the part browser's state ----------------------------------------------------------
+
+// The category tables, built once at init from what the parsed table actually contains.
+// s_catOf maps a table index to a rail row; s_catParts is the inverse — the table indices
+// of one category, in file order, which is also draw order.
+static int s_catCount;                          // categories with at least one part
+static int s_catRow[CAT_MAX];                   // rail row -> index into CATS
+static int s_catOf[PART_TABLE_MAX];             // table index -> rail row
+static int s_catParts[CAT_MAX][PART_TABLE_MAX]; // rail row -> table indices
+static int s_catPartCount[CAT_MAX];
+
+// Where the player is in the browser. s_gridOpen false is the rail; true is the open
+// category's grid. s_gridSel indexes the OPEN category's list, and s_scroll scrolls it.
+static int  s_catSel;
+static bool s_gridOpen;
+static int  s_gridSel;
+
+// The grid as a uiPaletteLayout, so every scroll/cull/hit promise tests/test_uilayout.c
+// already pins applies to it unchanged.
+static UiPaletteLayout s_grid;
+static float           s_scroll;
+
+// Moves s_scroll so the cursor's cell is on the grid. The cell rect is taken at scroll 0
+// — panel-space, where the layout puts it — and the scroll is clamped so the cell's top
+// is not above the panel's top nor its bottom below the panel's bottom. A cell that
+// already fits moves nothing.
+static void gridReveal(void)
+{
+	const int n = s_catPartCount[s_catSel];
+	UiRect r;
+	if (!s_gridOpen || s_gridSel < 0 || s_gridSel >= n ||
+	    !uiPaletteItemRect(&s_grid, n, s_gridSel, 0.0f, &r))
+		return;
+
+	const float panel_top    = s_grid.y;
+	const float panel_bottom = s_grid.y + s_grid.h;
+	const float min_scroll   = r.y + r.h - panel_bottom;   // keep the bottom on the grid
+	const float max_scroll   = r.y - panel_top;            // keep the top on the grid
+	s_scroll = uiPaletteScrollClamp(&s_grid, n,
+	                                s_scroll < min_scroll ? min_scroll
+	                                : (s_scroll > max_scroll ? max_scroll : s_scroll));
+}
+
 // ---------------------------------------------------------------------------
 // C20 (7.5) — what the bottom screen is a function of
 //
 // gfx/screen.h holds the mechanism and the two-frames-per-change argument. This is the
-// scene's half of the contract: the exhaustive list of state drawPalette reads, so that
-// "nothing on the bottom screen changed" is a comparison of three values rather than a
-// guess. It is written as a struct and compared as a whole deliberately — adding a fourth
-// thing to the palette means adding a field here, and a field that is never assigned shows
-// up as a palette that stops updating, which is a visible bug rather than a silent one.
+// scene's half of the contract: the exhaustive list of state the CANVAS span reads, so
+// that "nothing on the bottom screen changed" is a comparison of values rather than a
+// guess. It is written as a struct and compared as a whole deliberately — adding a thing
+// to the canvas means adding a field here, and a field that is never assigned shows up as
+// a canvas that stops updating, which is a visible bug rather than a silent one.
 //
-// The three:
-//   * s_parts.count — the number of cells. Fixed after init today (the palette IS the part
-//     table, in file order), and in here anyway because it is what uiPaletteVisible is asked
-//     about, not because it is expected to move.
-//   * s_scroll      — which cells are visible. This is the virtual-scrolling half of 7.5.
-//   * s_selPart     — which cell wears the amber frame. The only thing a player can change
-//     on this screen, and the reason the skip is not simply "draw it once at init".
+// The canvas is where the interaction lives now, so during a drag almost nothing skips:
+// the ghost moves every frame the pen does. That is correct, not a regression — the skip
+// exists for the IDLE editor, where nothing below moves for minutes at a time.
 //
-// What is deliberately NOT here: everything on the TOP screen. The craft, the ghost, the
-// stage panel and the toast all change constantly and none of them is drawn on the bottom
-// target, so a dirty test that included them would never skip a frame.
+// What is deliberately NOT here: everything on the TOP screen. The browser changes when
+// the D-pad says so and is otherwise static, but it redraws every frame regardless — its
+// span is a couple of hundred vertices, and giving the top target a skip of its own would
+// mean teaching gfx/screen.c a second dirty flag for one cheap span.
 typedef struct {
-	int   count;
-	float scroll;
-	int   sel;
-} PaletteState;
+	int   craftCount;
+	int   selSlot;
+	int   selPart;
+	int   stageRow;
+	int   toast;
+	int   toastKind;
+	bool  penDown;
+	int   dragPart;
+	int   dragSlot;
+	bool  haveSnap;
+	float ghostX, ghostY;
+	float snapX, snapY;
+} CanvasState;
 
-static PaletteState paletteState(void)
-{
-	PaletteState s;
-	s.count  = s_parts.count;
-	s.scroll = s_scroll;
-	s.sel    = s_selPart;
-	return s;
-}
+static CanvasState canvasState(void);   // defined below, once the toast state exists
 
-// Seeded with values the real state cannot hold — a negative count and a scroll below the
-// clamp's floor of zero — so the first update always marks dirty and the first frame always
-// draws, without a separate "have we drawn yet" flag to keep in step.
-static PaletteState s_palDrawn = { -1, -1.0f, -2 };
+// Seeded with values the real state cannot hold, so the first update always marks dirty
+// and the first frame always draws, without a separate "have we drawn yet" flag.
+static CanvasState s_canvasDrawn = {
+	-1, -1, -1, -1, -1, -1, false, -1, -1, false, 0.0f, 0.0f, 0.0f, 0.0f
+};
 
-// Cells that actually generated geometry on the last drawn frame. The other half of 7.5 —
-// "only visible palette entries generate geometry" is uiPaletteVisible's range, and this is
-// that range as the draw loop really used it, so the claim is checkable from outside the
-// scene rather than only readable in the loop.
+// Placed-part sprites that actually generated geometry on the last drawn frame. The other
+// half of 7.5 — "only what is visible generates geometry" — checkable from outside.
 static int s_palCellsDrawn;
 
 // A fixed camera over the build area, so the placed parts go through the SAME batcher the
@@ -390,10 +436,31 @@ static void toast(bool ok)
 	s_toastKind = ok ? TOAST_OK : TOAST_FAIL;
 }
 
+// The C20 comparison, defined here because it reads the toast state above. See the
+// CanvasState block for what each field is and why the list is exhaustive.
+static CanvasState canvasState(void)
+{
+	CanvasState s;
+	s.craftCount = s_craft.count;
+	s.selSlot    = s_selSlot;
+	s.selPart    = s_selPart;
+	s.stageRow   = s_stageRow;
+	s.toast      = s_toast;
+	s.toastKind  = (int)s_toastKind;
+	s.penDown    = s_penDown;
+	s.dragPart   = s_dragPart;
+	s.dragSlot   = s_dragSlot;
+	s.haveSnap   = s_haveSnap;
+	s.ghostX     = s_ghost.x;
+	s.ghostY     = s_ghost.y;
+	s.snapX      = s_snap.offset.x;
+	s.snapY      = s_snap.offset.y;
+	return s;
+}
+
 // 12.3 — THE OVERWRITE CONFIRMATION.
 //
-// L used to save straight over sdmc:/apsis/craft.txt on the press, no matter what was already
-// in the slot — fine for the FIRST save, where there is nothing to lose, and silently wrong
+// L used to save straight over sdmc:/apsis/craft.txt on the press, no matter what was already// in the slot — fine for the FIRST save, where there is nothing to lose, and silently wrong
 // for every one after it: a player who dragged L instead of R, or who meant to load and hit
 // the wrong shoulder, would find out their previous rocket was gone only by noticing it was
 // gone, which is not a warning, it is a post-mortem.
@@ -404,6 +471,48 @@ static void toast(bool ok)
 // a flag on the save path, not a mode, so a part half-way through being dragged stays exactly
 // where the player left it whichever way the confirmation resolves.
 static bool s_saveConfirmArmed;
+
+// ---------------------------------------------------------------------------
+// 13.x — THE SELECT MENU.
+//
+// SELECT opens a small menu over the canvas: RESUME, SOUND, METRICS, QUIT TO TITLE.
+// It is the editor's way back to the title without reaching for START's meaning
+// ("leave, and close the CSV"), and its way to the same settings flight's pause
+// menu carries — scene/config.c is shared, so a change here IS a change there.
+//
+// While it is open the pad belongs to the menu: nothing reaches the canvas, the drag
+// state freezes exactly as it was, and the bottom screen draws the panel instead of
+// the canvas span. QUIT is a request like world.c's s_wantExit — main.c owns the
+// loop, so the scene raises a flag and main.c breaks on it at the top of the next
+// frame.
+// ---------------------------------------------------------------------------
+static bool s_menuOpen;
+static int  s_menuSel;
+static bool s_wantTitle;
+
+#define SELMENU_COUNT 4
+#define SELMENU_X     60.0f
+#define SELMENU_W    200.0f
+#define SELMENU_H     40.0f
+// Four rows instead of three: TOP moved up from 40, STEP down from 64 and H
+// from 44 so the stack still fits APSIS_BOT_H with margin (20 + 54*3 + 40 =
+// 222) AND leaves every readout its gap: the volume line sits 2 px under the
+// SOUND row and the metrics line 4 px under the last, and both clear the next
+// button's two-pixel outline. The touch hitboxes are these same numbers.
+#define SELMENU_TOP   20.0f
+#define SELMENU_STEP  54.0f
+
+static const char *const s_selMenuRow[SELMENU_COUNT] = {
+	"RESUME",
+	"SOUND",
+	"METRICS",
+	"QUIT TO TITLE",
+};
+
+// Text scales for the menu's rows and its volume readout — the same sizes the title's
+// buttons use, so the two menus read as the same control.
+#define MENU_SCALE 2.0f
+#define HINT_SCALE 1.0f
 
 // The save itself, unchanged from what a bare L press has always done (7.4c) — arming only
 // decides WHEN this runs, never how.
@@ -482,36 +591,6 @@ static void fill(float x0, float y0, float x1, float y1,
 static void emit(int wrote) { s_used += (unsigned)wrote; }
 
 // ---------------------------------------------------------------------------
-// The two coordinate mappings, written as an exact pair
-// ---------------------------------------------------------------------------
-
-// Bottom-screen touch pixel -> craft space metres. See the 7.2 block above for why this
-// is 1:1 in pixels with a 40 px inset and not a scale.
-//
-// The touch panel's y grows DOWNWARDS (sim/uilayout.h says why that convention is kept)
-// and the canvas's grows upwards, so the flip happens here, once, at the boundary.
-static vec2 touchToCraft(float tx, float ty)
-{
-	const float cx = tx + CANVAS_INSET_X;               // canvas pixels, left origin
-	const float cy = (float)APSIS_TOP_H - ty;           // canvas pixels, BOTTOM origin
-	return v2((cx - (float)APSIS_TOP_W * 0.5f) / CANVAS_PPM,
-	          (cy - CANVAS_ORIGIN_Y) / CANVAS_PPM);
-}
-
-// Craft metres -> the canvas's own GPU space, origin bottom left. The exact inverse of
-// the line above, and it has to stay exact: this is what puts the selection box around
-// the part rather than next to it.
-//
-// It also has to agree with what partDrawBuild does with s_cam, which is a different
-// piece of arithmetic reaching the same place. editorInit sets the camera so it does —
-// craft (0,0) lands on (APSIS_TOP_W/2, CANVAS_ORIGIN_Y) both ways.
-static void craftToScreen(vec2 m, float *sx, float *sy)
-{
-	*sx = (float)APSIS_TOP_W * 0.5f + m.x * CANVAS_PPM;
-	*sy = CANVAS_ORIGIN_Y + m.y * CANVAS_PPM;
-}
-
-// ---------------------------------------------------------------------------
 // Init
 // ---------------------------------------------------------------------------
 
@@ -543,13 +622,39 @@ bool editorInit(void)
 	if (!partTableParse(&s_parts, (const char *)parts_txt, parts_txt_size, &err))
 		return false;
 
-	// THE PALETTE IS THE PART TABLE, in file order. No curated list and no categories:
-	// there are four parts, a filter over four things is not a feature, and a hand-kept
-	// list would be a second place to remember when a fifth part is added.
+	// THE BROWSER IS THE PART TABLE, grouped by category. The rail shows only categories
+	// that have parts, in CATS order; each part is filed under exactly one. A part whose
+	// category names nothing in CATS falls back to UTILITY — the same fallback the parser
+	// applies — so an unlisted id can only ever move a part between two existing rows,
+	// never lose it between the table and the browser.
+	s_catCount = 0;
+	for (int k = 0; k < CATS_COUNT; k++) {
+		int n = 0;
+		for (int i = 0; i < s_parts.count; i++)
+			if (strcmp(s_parts.part[i].category, CATS[k].id) == 0)
+				n++;
+		if (n > 0)
+			s_catRow[s_catCount++] = k;
+	}
+
 	for (int i = 0; i < s_parts.count; i++) {
 		s_paletteSprite[i] = atlasSpriteIndex(s_parts.part[i].sprite);
 		if (s_paletteSprite[i] < 0)
 			return false;   // the manifest is stale — re-run tools/gen_atlas.py
+
+		int row = -1;
+		for (int u = 0; u < s_catCount && row < 0; u++)
+			if (strcmp(s_parts.part[i].category, CATS[s_catRow[u]].id) == 0)
+				row = u;
+		if (row < 0)
+			for (int u = 0; u < s_catCount; u++)
+				if (strcmp(CATS[s_catRow[u]].id, "utility") == 0)
+					row = u;
+		if (row < 0)
+			return false;   // an unknown category and no UTILITY row to fall back to
+
+		s_catOf[i] = row;
+		s_catParts[row][s_catPartCount[row]++] = i;
 	}
 
 	craftInit(&s_craft, &s_parts);
@@ -559,8 +664,8 @@ bool editorInit(void)
 	// rather than onto the middle of the screen, which is where partDrawBuild puts the
 	// camera's own position. Half the screen height minus the ground datum, converted to
 	// metres, is exactly that offset.
-	s_cam.pos     = wv(0.0, (double)((float)APSIS_TOP_H * 0.5f - CANVAS_ORIGIN_Y) /
-	                       (double)CANVAS_PPM);
+	s_cam.pos     = wv(0.0, (double)canvasCamPosY((float)APSIS_BOT_H,
+	                         CANVAS_PPM, CANVAS_ORIGIN_Y));
 	s_cam.mpp     = 1.0 / (double)CANVAS_PPM;
 	s_cam.mpp_min = s_cam.mpp;
 	s_cam.mpp_max = s_cam.mpp;
@@ -569,17 +674,20 @@ bool editorInit(void)
 	s_cam.floor_fn        = NULL;
 	s_cam.floor_ctx       = NULL;
 	s_cam.floor_clearance = 0.0;
-	s_cam.screen_w = APSIS_TOP_W;
-	s_cam.screen_h = APSIS_TOP_H;
+	s_cam.screen_w = APSIS_BOT_W;
+	s_cam.screen_h = APSIS_BOT_H;
 
-	s_pal.x      = 0.0f;
-	s_pal.y      = PAL_HEADER_H;
-	s_pal.w      = (float)APSIS_BOT_W;
-	s_pal.h      = PAL_PANEL_H;      // one row; the rest of the screen is build surface
-	s_pal.cell_w = PAL_CELL;
-	s_pal.cell_h = PAL_CELL;
-	s_pal.gap    = PAL_GAP;
-	s_scroll     = 0.0f;
+	s_grid.x      = GRID_X;
+	s_grid.y      = GRID_Y;
+	s_grid.w      = GRID_W;
+	s_grid.h      = GRID_H;
+	s_grid.cell_w = GRID_CELL;
+	s_grid.cell_h = GRID_CELL;
+	s_grid.gap    = GRID_GAP;
+	s_scroll      = 0.0f;
+	s_catSel      = 0;
+	s_gridOpen    = false;
+	s_gridSel     = 0;
 
 	// LAST, because it takes the console away. Everything above it can still fail with a
 	// printf visible behind it; nothing below it can.
@@ -589,9 +697,9 @@ bool editorInit(void)
 	return true;
 }
 
-int editorPaletteCount(void) { return s_parts.count; }
+int editorCategoryCount(void) { return s_catCount; }
 int editorCanvasVerts(void)  { return s_canvasVerts; }
-int editorPaletteVerts(void) { return s_paletteVerts; }
+int editorBrowserVerts(void) { return s_paletteVerts; }
 int editorPartCount(void)    { return s_craft.count; }
 int editorPlacedVerts(void)  { return s_placedVerts; }
 int editorGhostVerts(void)   { return s_ghostVerts; }
@@ -604,8 +712,10 @@ int editorStagePresses(void) { return stageListActivationCount(&s_stages); }
 
 int editorToastVerts(void)   { return s_toastVerts; }
 
-int      editorPaletteCells(void) { return s_palCellsDrawn; }
-unsigned editorPaletteSkips(void) { return screenBottomSkips(); }
+int      editorCanvasCells(void) { return s_palCellsDrawn; }
+unsigned editorCanvasSkips(void) { return screenBottomSkips(); }
+
+bool editorWantsTitle(void) { return s_wantTitle; }
 
 // ---------------------------------------------------------------------------
 // Input — 7.2
@@ -616,6 +726,26 @@ static void dragEnd(void)
 	s_dragPart = -1;
 	s_dragSlot = -1;
 	s_haveSnap = false;
+}
+
+// Which staging row the pen is on, or -1. The rows live in GPU space (origin bottom
+// left, see drawStages) and the touch panel reports top-left, so the row's band is
+// flipped here once rather than the panel being asked to reach.
+static int stageRowHit(float tx, float ty)
+{
+	if (s_stages.count <= 0)
+		return -1;
+
+	const int rows = (s_stages.count < STAGE_ROWS_MAX) ? s_stages.count : STAGE_ROWS_MAX;
+	const float gy = (float)APSIS_BOT_H - ty;   // touch y -> GPU y
+
+	for (int k = 0; k < rows; k++) {
+		const float y0 = STAGE_PANEL_Y + (float)k * (STAGE_ROW_H + STAGE_ROW_GAP);
+		if (gy >= y0 && gy <= y0 + STAGE_ROW_H &&
+		    tx >= STAGE_PANEL_X && tx <= STAGE_PANEL_X + STAGE_PANEL_W)
+			return k;
+	}
+	return -1;
 }
 
 // Which join the ghost would take, recomputed from scratch every frame the pen moves.
@@ -639,6 +769,80 @@ static void recomputeSnap(void)
 	}
 }
 
+// One frame of the SELECT menu, in place of every canvas interaction. Touch taps the
+// buttons; the D-pad and A drive them for a hand already holding the console.
+static void selMenuUpdate(u32 down)
+{
+	const int step = ((down & (KEY_DOWN | KEY_CSTICK_DOWN | KEY_CPAD_DOWN)) ? 1 : 0) -
+	                 ((down & (KEY_UP   | KEY_CSTICK_UP   | KEY_CPAD_UP))   ? 1 : 0);
+	if (step) {
+		s_menuSel = (s_menuSel + step + SELMENU_COUNT) % SELMENU_COUNT;
+		audioPlay(AUDIO_SND_UI_TICK);
+	}
+
+	// The sound row: LEFT/RIGHT step the master volume by a tenth while it is selected.
+	if (s_menuSel == 1) {
+		const int vol = ((down & (KEY_RIGHT | KEY_CSTICK_RIGHT | KEY_CPAD_RIGHT)) ? 1 : 0) -
+		                ((down & (KEY_LEFT  | KEY_CSTICK_LEFT  | KEY_CPAD_LEFT))  ? 1 : 0);
+		if (vol != 0) {
+			configSetVolume(configVolume() + 0.1f * (float)vol);
+			audioPlay(AUDIO_SND_UI_TICK);
+		}
+	}
+
+	// B resumes — same rule as flight's pause menu and the title's panel.
+	if (down & KEY_B) {
+		s_menuOpen = false;
+		return;
+	}
+
+	// Touch. A tap on a row is select-and-commit; the SOUND row's left/right halves
+	// step the volume down/up instead of committing anything.
+	if (down & KEY_TOUCH) {
+		touchPosition tp;
+		hidTouchRead(&tp);
+		const float fx = (float)tp.px;
+		const float fy = (float)tp.py;
+		if (tp.px != 0 && tp.py != 0 && fx < (float)APSIS_BOT_W && fy < (float)APSIS_BOT_H) {
+			for (int i = 0; i < SELMENU_COUNT; i++) {
+				const float y0 = SELMENU_TOP + SELMENU_STEP * (float)i;
+				if (fy >= y0 && fy <= y0 + SELMENU_H &&
+				    fx >= SELMENU_X && fx <= SELMENU_X + SELMENU_W) {
+					s_menuSel = i;
+					if (i == 1) {
+						configSetVolume(configVolume() +
+						                ((fx < SELMENU_X + SELMENU_W * 0.5f) ? -0.1f : 0.1f));
+						audioPlay(AUDIO_SND_UI_TICK);
+					} else {
+						down |= KEY_A;   // fall through to the A handler below
+					}
+					break;
+				}
+			}
+		}
+	}
+
+	if (!(down & KEY_A))
+		return;
+
+	switch (s_menuSel) {
+	case 0:
+		s_menuOpen = false;
+		break;
+	case 2:
+		// METRICS flips config.txt's overlay switch — flight's pause menu row does
+		// exactly the same thing, so the two scenes agree on what "metrics on" means.
+		configSetMetrics(!configMetrics());
+		break;
+	case 3:
+		s_wantTitle = true;   // a request; main.c breaks on it next frame
+		break;
+	default:
+		break;
+	}
+	audioPlay(AUDIO_SND_UI_OK);
+}
+
 void editorUpdate(float dt)
 {
 	(void)dt;
@@ -646,6 +850,25 @@ void editorUpdate(float dt)
 	const u32 down = hidKeysDown();
 	const u32 held = hidKeysHeld();
 	const u32 up   = hidKeysUp();
+
+	// THE SELECT MENU owns the pad while it is open. Nothing below this early return
+	// runs: no key reaches the craft, no touch reaches the canvas, and the C20 comparison
+	// is skipped in favour of marking dirty every frame — the panel is what draws now.
+	if (s_menuOpen) {
+		selMenuUpdate(down);
+		screenMarkBottomDirty();
+		return;
+	}
+
+	// SELECT opens it. Toggling closed happens inside selMenuUpdate (B or RESUME), so
+	// SELECT only ever opens from here — one key, one direction, no double-fire.
+	if (down & KEY_SELECT) {
+		s_menuOpen  = true;
+		s_menuSel   = 0;
+		screenMarkBottomDirty();
+		audioPlay(AUDIO_SND_UI_TICK);
+		return;
+	}
 
 	touchPosition tp;
 	hidTouchRead(&tp);
@@ -658,7 +881,7 @@ void editorUpdate(float dt)
 	// last pen-up outcome, marker = the ghost on the release frame, bars = the last raw touch
 	// sample) came back RED with the marker pinned to the top edge of the canvas: on the last
 	// frame KEY_TOUCH was still held, hidTouchRead returned px=162 py=0 — the x the player was
-	// actually at, and a zeroed y. touchToCraft turned that into (0.17, 14.0) metres, roughly
+	// actually at, and a zeroed y. canvasTouchToCraft turned that into (0.17, 14.0) metres, roughly
 	// ten metres above where the pen was, so editorFindSnap found nothing within
 	// SNAP_RADIUS_M, s_haveSnap went false, and the release had no snap left to place.
 	//
@@ -668,8 +891,8 @@ void editorUpdate(float dt)
 	// the snap simply hold whatever they had, which is where the player last really was.
 	//
 	// The cost is the outermost row and column of the touch panel (x == 0 or y == 0) not
-	// moving the ghost. That is one pixel at each edge of a 320x240 panel, and the canvas is
-	// inset 40 px from the top screen's width anyway, so nothing placeable lives there.
+	// moving the ghost. That is one pixel at each edge of a 320x240 panel, and one pixel
+	// of canvas is a twentieth of the smallest part — nothing placeable lives there.
 	const bool tvalid = (tp.px != 0 && tp.py != 0 &&
 	                     tp.px < APSIS_BOT_W && tp.py < APSIS_BOT_H);
 	const float tx = (float)tp.px;
@@ -685,19 +908,17 @@ void editorUpdate(float dt)
 		// when the resistive panel jitters across a cell boundary.
 		s_penDown = true;
 
-		const int cell = uiPaletteHit(&s_pal, s_parts.count, s_scroll, tx, ty);
-		if (cell >= 0) {
-			s_dragPart = cell;
-			s_selPart  = cell;
-			s_dragSlot = -1;
-			s_ghostRot = 0.0f;
-			// 10.6. The tick is the SELECTION sound, so it belongs to the frame the pen
-			// grabbed a cell and not to the release — the player is told what they picked up
-			// at the moment they pick it up, which is also the only moment the panel can
-			// confirm a resistive tap actually landed on a cell.
+		const int row = stageRowHit(tx, ty);
+		if (row >= 0) {
+			// The staging panel. A tap selects the row; A (or a second tap) still does
+			// nothing to the craft from here — linking stays on A, one key, one intent.
+			s_stageRow = row;
 			audioPlay(AUDIO_SND_UI_TICK);
 		} else {
-			const int slot = editorHitTest(&s_craft, touchToCraft(tx, ty));
+			float mx, my;
+			canvasTouchToCraft((float)APSIS_BOT_W, (float)APSIS_BOT_H,
+			                   CANVAS_PPM, CANVAS_ORIGIN_Y, tx, ty, &mx, &my);
+			const int slot = editorHitTest(&s_craft, v2(mx, my));
 			if (slot > 0) {
 				// Slot 0 is excluded on purpose: the root IS craft space's origin, so
 				// "moving" it would move every other part relative to nothing. It can
@@ -711,21 +932,26 @@ void editorUpdate(float dt)
 				s_selSlot = 0;
 				audioPlay(AUDIO_SND_UI_TICK);
 			} else if (s_selPart >= 0) {
-				// Empty space with a palette part already chosen: place another one.
-				// This is what makes building a stack a series of taps rather than a
-				// return trip to the palette for every part.
+				// Empty space with a browser part already picked: place THAT one, where
+				// the pen goes down. One pick places one part — the pick is spent on
+				// release — so a stray tap never spawns anything until a part has been
+				// deliberately chosen in the browser.
 				s_dragPart = s_selPart;
 				s_dragSlot = -1;
 				s_ghostRot = 0.0f;
 			}
 		}
 
-		s_ghost = touchToCraft(tx, ty);
+		canvasTouchToCraft((float)APSIS_BOT_W, (float)APSIS_BOT_H,
+		                   CANVAS_PPM, CANVAS_ORIGIN_Y, tx, ty,
+		                   &s_ghost.x, &s_ghost.y);
 		recomputeSnap();
 	} else if (s_penDown && (held & KEY_TOUCH)) {
 		// A torn sample holds the ghost and the snap where they were. See tvalid above.
 		if (tvalid) {
-			s_ghost = touchToCraft(tx, ty);
+			canvasTouchToCraft((float)APSIS_BOT_W, (float)APSIS_BOT_H,
+			                   CANVAS_PPM, CANVAS_ORIGIN_Y, tx, ty,
+			                   &s_ghost.x, &s_ghost.y);
 			recomputeSnap();
 		}
 	} else if (up & KEY_TOUCH) {
@@ -734,10 +960,16 @@ void editorUpdate(float dt)
 		// position the player was looking at when they lifted it.
 		if (s_dragPart >= 0) {
 			if (s_craft.count == 0) {
-				// The first part becomes the root and defines craft space, so it goes to
-				// the origin rather than to where the pen let go (sim/craft.h). The
-				// ghost is drawn there for the whole drag, so this is not a surprise.
+				// The first part becomes the root, and it goes WHERE THE PEN LET GO.
+				// It used to be pinned to the numeric origin "because the root defines
+				// craft space" — true, but nothing in the model reads part[0]'s offset
+				// as zero: every consumer walks the stored offsets, so a root at (5,3)
+				// is exactly as sound as one at (0,0). Pinning it read as a bug on the
+				// touch canvas: a tap anywhere put a tank somewhere else (13.x device
+				// run), which is the one thing a build editor must never do.
 				if (craftSetRoot(&s_craft, s_parts.part[s_dragPart].id) == 0) {
+					s_craft.part[0].offset = s_ghost;
+					s_craft.part[0].rot    = s_ghostRot;
 					s_selSlot = 0;
 					stagesChanged();
 					// 10.6. The confirm is the COMMIT sound: it fires only where the craft
@@ -751,19 +983,41 @@ void editorUpdate(float dt)
 				                             &s_snap, s_ghostRot);
 				if (slot >= 0) {
 					s_selSlot = slot;
+					s_selPart = -1;   // ONE PICK, ONE PART: the pick is spent
 					stagesChanged();   // a decoupler placed anywhere reorders the sequence
 					audioPlay(AUDIO_SND_UI_OK);
 				}
 			} else {
+				// FREE PLACEMENT. No node pair in range: the part goes where the pen
+				// let go, as its own island. sim/placement.h says what that means at
+				// flight; here it means a drop away from the rocket is a part placed,
+				// not a part lost.
+				const int slot = editorPlaceFree(&s_craft, s_parts.part[s_dragPart].id,
+				                                 s_ghost, s_ghostRot);
+				if (slot >= 0) {
+					s_selSlot = slot;
+					s_selPart = -1;   // one pick, one part
+					stagesChanged();
+					audioPlay(AUDIO_SND_UI_OK);
+				}
+				// A refusal (the island cap) places nothing, which is the same honest
+				// silence a snap-less drop has always had.
 			}
-			// No snap and a non-empty craft: nothing is placed. sim/placement.h states why
-			// there is no free placement — a part attached to nothing falls off on the pad.
 		} else if (s_dragSlot >= 0 && s_haveSnap) {
 			// A move RE-PARENTS, so it can change which decoupler is deepest and therefore
 			// the whole fire order — not just where a part is drawn.
 			editorMove(&s_craft, s_dragSlot, &s_snap, s_ghostRot);
 			stagesChanged();
 			audioPlay(AUDIO_SND_UI_OK);
+		} else if (s_dragSlot >= 0) {
+			// FREE DETACH. Dropped with no join in reach: the piece leaves the rocket and
+			// becomes its own island. The root is refused by the model — it defines craft
+			// space — and a refusal changes nothing, so this stays quiet like every other
+			// refused drop.
+			if (editorDetach(&s_craft, s_dragSlot, s_ghost) > 0) {
+				stagesChanged();   // what the staging panel shows may have changed too
+				audioPlay(AUDIO_SND_UI_OK);
+			}
 		}
 
 		dragEnd();
@@ -803,6 +1057,7 @@ void editorUpdate(float dt)
 		s_penDown = false;
 		s_selSlot = -1;
 		s_saveConfirmArmed = false;
+		s_gridOpen = false;   // and back out of the grid to the rail, if it was open
 	}
 
 	// 7.3. The staging panel. The list has to be current BEFORE the keys are read, because
@@ -810,18 +1065,68 @@ void editorUpdate(float dt)
 	// that was just placed would link the wrong decoupler.
 	stagesSync();
 
-	// The D-pad walks the rows. UP goes to a LATER stage because the panel is drawn
-	// bottom-up (see the 7.3 block above), so up on the pad is up on the screen, and up on
-	// the screen is further along the rocket — one direction for all three.
-	if ((down & KEY_DUP) && s_stages.count > 0) {
-		s_stageRow = (s_stageRow < 0) ? 0
-		                              : (s_stageRow + 1 < s_stages.count ? s_stageRow + 1
-		                                                                 : s_stages.count - 1);
-		audioPlay(AUDIO_SND_UI_TICK);
+	// THE PART BROWSER owns the D-pad. Rail mode: UP/DOWN walk the categories, A opens
+	// one. Grid mode: the cursor moves by rows and columns of the real layout, clamped to
+	// the category's part count, and A picks the part up for placement. LEFT on the
+	// leftmost column goes BACK to the rail — the grid sits to the rail's right, so left
+	// means "out of the grid" exactly when there is no cell to the cursor's left. B also
+	// backs out from anywhere. The rail wraps (a list that stops at its end makes the
+	// player press twice to get back); the grid clamps, because a cursor that fell off
+	// the end of a row onto nothing is a cursor a player cannot see.
+	if ((down & (KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT)) && s_catCount > 0) {
+		if (!s_gridOpen) {
+			const int step = ((down & (KEY_DOWN | KEY_CSTICK_DOWN | KEY_CPAD_DOWN)) ? 1 : 0) -
+			                 ((down & (KEY_UP   | KEY_CSTICK_UP   | KEY_CPAD_UP))   ? 1 : 0);
+			if (step != 0) {
+				s_catSel = (s_catSel + step + s_catCount) % s_catCount;
+				audioPlay(AUDIO_SND_UI_TICK);
+			}
+			if (down & KEY_DLEFT)  s_catSel = (s_catSel + s_catCount - 1) % s_catCount;
+			if (down & KEY_DRIGHT) s_catSel = (s_catSel + 1) % s_catCount;
+		} else {
+			const int n    = s_catPartCount[s_catSel];
+			const int cols = uiPaletteCols(&s_grid);
+			int sel        = s_gridSel;
+
+			// LEFT on the leftmost column goes BACK to the rail — the grid hangs off
+			// the rail's right side, so left is "out of the grid" exactly when the
+			// cursor has no cell to its left. The cursor keeps its row for when the
+			// category is reopened (s_gridSel is re-clamped there).
+			if ((down & KEY_DLEFT) && (s_gridSel % cols) == 0 && n > 0) {
+				s_gridOpen = false;
+				audioPlay(AUDIO_SND_UI_TICK);
+			} else {
+				if (down & KEY_DLEFT)  sel -= 1;
+				if (down & KEY_DRIGHT) sel += 1;
+				if (down & KEY_DUP)    sel -= cols;
+				if (down & KEY_DDOWN)  sel += cols;
+				if (sel < 0)     sel = 0;
+				if (sel > n - 1) sel = n - 1;
+				if (sel != s_gridSel) {
+					s_gridSel = sel;
+					gridReveal();
+					audioPlay(AUDIO_SND_UI_TICK);
+				}
+			}
+		}
 	}
-	if ((down & KEY_DDOWN) && s_stages.count > 0) {
-		s_stageRow = (s_stageRow <= 0) ? 0 : s_stageRow - 1;
-		audioPlay(AUDIO_SND_UI_TICK);
+
+	// A in the browser: open the highlighted category, or pick up the highlighted part.
+	// When a stage row is selected, A belongs to the staging link instead (its own block),
+	// and B clears that selection to give A back to the browser. One key, one owner.
+	if ((down & KEY_A) && s_stageRow < 0 && s_catCount > 0) {
+		if (!s_gridOpen) {
+			s_gridOpen = true;
+			s_gridSel  = 0;
+			s_scroll   = 0.0f;
+			audioPlay(AUDIO_SND_UI_TICK);
+		} else {
+			const int n = s_catPartCount[s_catSel];
+			if (n > 0) {
+				s_selPart = s_catParts[s_catSel][s_gridSel];
+				audioPlay(AUDIO_SND_UI_TICK);
+			}
+		}
 	}
 
 	// A merges the selected row into the press before it, or splits it back out. The row's
@@ -904,8 +1209,32 @@ void editorUpdate(float dt)
 			// out whether it worked — the press only starts a worker. Nothing is played on a
 			// failure: BRANDING.md allows the UI two sounds and neither of them means "no",
 			// and the amber bar already says so without inventing a third.
-			if (r == CRAFTSTORE_OK)
+			if (r == CRAFTSTORE_OK) {
 				audioPlay(AUDIO_SND_UI_OK);
+
+				// 13.1. A SAVED CRAFT SUPERSEDES THE SAVED FLIGHT.
+				//
+				// scene/world.c's worldInit restores sdmc:/apsis/world.sav FIRST and only falls
+				// back to buildFreshWorld when that fails — and buildFreshWorld is the only code
+				// in the game that ever reads the file this editor has just written. So once a
+				// world save existed, FLY resumed the old rocket and nothing built here could
+				// launch again, ever. worldExit writes that file on EVERY exit from flight, so
+				// one flight was enough to close the door for good. Measured in Azahar on 1.0.2:
+				// a six-part world.sav on the card and a two-part craft.txt beside it, and FLY
+				// flew the six (scratchpad/bug_sav1/t016_none_top.png).
+				//
+				// Deleting the world here is what “I have built a new rocket” means. It is on the
+				// SAVE and not on every edit because saving is the one moment the player has said
+				// the design is finished — a half-finished drag must not throw away a mission. A
+				// LOAD must not do it either, which is what s_ioLoading is for: R pulls the saved
+				// design back in without claiming to replace anything.
+				//
+				// THE COST, stated rather than hidden: a flight in progress is discarded the
+				// moment a new craft is saved. steve chose that over a fifth title-screen row on
+				// 2026-08-19.
+				if (!s_ioLoading)
+					worldStoreDelete();
+			}
 		}
 	}
 
@@ -914,17 +1243,32 @@ void editorUpdate(float dt)
 	if (s_toast > 0 && s_toastKind != TOAST_BUSY)
 		s_toast--;
 
-	// Kept clamped for the same reason as at 7.1: it is the one piece of palette state,
-	// and 7.5 is what starts moving it.
-	s_scroll = uiPaletteScrollClamp(&s_pal, s_parts.count, s_scroll);
+	// Kept clamped for the same reason as at 7.1: it is the one piece of browser state
+	// that moves on its own, and the grid's own clamp is what keeps it honest when a
+	// category change leaves it past the end.
+	s_scroll = uiPaletteScrollClamp(&s_grid, s_catPartCount[s_catSel], s_scroll);
 
 	// C20. LAST in the update, after every key and every touch has been acted on, because
-	// this is a comparison against what was last DRAWN and a mark made before s_selPart moved
-	// would be a mark for the wrong state. Nothing below this line may change the palette.
+	// this is a comparison against what was last DRAWN and a mark made before any of it
+	// moved would be a mark for the wrong state. Nothing below this line may change the
+	// canvas. Compared field by field rather than memcmp'd: the struct has padding, and
+	// padding bytes are nobody's promise.
 	{
-		const PaletteState now = paletteState();
-		if (now.count != s_palDrawn.count || now.scroll != s_palDrawn.scroll ||
-		    now.sel != s_palDrawn.sel)
+		const CanvasState now = canvasState();
+		if (now.craftCount != s_canvasDrawn.craftCount ||
+		    now.selSlot    != s_canvasDrawn.selSlot ||
+		    now.selPart    != s_canvasDrawn.selPart ||
+		    now.stageRow   != s_canvasDrawn.stageRow ||
+		    now.toast      != s_canvasDrawn.toast ||
+		    now.toastKind  != s_canvasDrawn.toastKind ||
+		    now.penDown    != s_canvasDrawn.penDown ||
+		    now.dragPart   != s_canvasDrawn.dragPart ||
+		    now.dragSlot   != s_canvasDrawn.dragSlot ||
+		    now.haveSnap   != s_canvasDrawn.haveSnap ||
+		    now.ghostX     != s_canvasDrawn.ghostX ||
+		    now.ghostY     != s_canvasDrawn.ghostY ||
+		    now.snapX      != s_canvasDrawn.snapX ||
+		    now.snapY      != s_canvasDrawn.snapY)
 			screenMarkBottomDirty();
 	}
 }
@@ -949,8 +1293,8 @@ static void setProjection(int w, int h)
 // goes and everything else hangs off it.
 static void drawCanvas(void)
 {
-	const float w  = (float)APSIS_TOP_W;
-	const float h  = (float)APSIS_TOP_H;
+	const float w  = (float)APSIS_BOT_W;
+	const float h  = (float)APSIS_BOT_H;
 	const float ox = w * 0.5f;
 	const float oy = CANVAS_ORIGIN_Y;
 
@@ -1030,7 +1374,7 @@ static void drawParts(void)
 	// origin (0,0) and rot 0: the editor's craft is not in the world, it IS craft space.
 	// editorInit places the camera so that lands on the canvas origin.
 	s_placedVerts = partDrawBuild(ps, s_craft.count, wv(0.0, 0.0), 0.0f,
-	                              &s_cam, APSIS_TOP_W, APSIS_TOP_H,
+	                              &s_cam, APSIS_BOT_W, APSIS_BOT_H,
 	                              &s_vbo[s_used], (int)(MAX_VERTS - s_used));
 	emit(s_placedVerts);
 }
@@ -1055,8 +1399,10 @@ static void drawSelection(void)
 
 	float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
 	for (int k = 0; k < p->hull_count; k++) {
+		const vec2 corner = v2Add(o, v2Rot(p->hull[k], r));
 		float sx, sy;
-		craftToScreen(v2Add(o, v2Rot(p->hull[k], r)), &sx, &sy);
+		canvasCraftToScreen((float)APSIS_BOT_W, CANVAS_PPM,
+		                    CANVAS_ORIGIN_Y, corner.x, corner.y, &sx, &sy);
 		if (k == 0) {
 			x0 = x1 = sx;
 			y0 = y1 = sy;
@@ -1095,7 +1441,7 @@ static void drawSelection(void)
 // the parts that leave with it stay bright while everything else is knocked back (drawParts).
 static void drawStages(void)
 {
-	const int h = APSIS_TOP_H;
+	const int h = APSIS_BOT_H;
 
 	if (s_stages.count <= 0)
 		return;
@@ -1172,8 +1518,8 @@ static void drawToast(void)
 {
 	if (s_toast <= 0) return;
 
-	const float x1 = (float)APSIS_TOP_W - 4.0f;
-	const float y1 = (float)APSIS_TOP_H - 4.0f;
+	const float x1 = (float)APSIS_BOT_W - 4.0f;
+	const float y1 = (float)APSIS_BOT_H - 4.0f;
 
 	// 7.4c's third colour is Hull shade, the neutral grey the staging panel's part-count bars
 	// already use. Deliberately not a third signal colour: "working" is not an outcome, and the
@@ -1216,14 +1562,14 @@ static void drawConfirmPrompt(void)
 	const float b[2] = { 0.161f, 0.620f };
 
 	for (int i = 0; i < 2; i++) {
-		const float x = ((float)APSIS_TOP_W - textWidth(s_line[i], scale[i])) * 0.5f;
+		const float x = ((float)APSIS_BOT_W - textWidth(s_line[i], scale[i])) * 0.5f;
 
 		// Shadow FIRST, text over it — painter's algorithm, there is no depth buffer.
 		emit(textDraw(s_line[i], x + CONFIRM_SHADOW_DX, y[i] + CONFIRM_SHADOW_DY,
-		             scale[i], APSIS_TOP_H,
+		             scale[i], APSIS_BOT_H,
 		             0.024f, 0.039f, 0.078f, 0.80f,   // VOID, BRANDING.md
 		             &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
-		emit(textDraw(s_line[i], x, y[i], scale[i], APSIS_TOP_H,
+		emit(textDraw(s_line[i], x, y[i], scale[i], APSIS_BOT_H,
 		             r[i], g[i], b[i], 1.0f,
 		             &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
 	}
@@ -1248,80 +1594,107 @@ static void drawGhost(void)
 	if (sprite < 0)
 		return;
 
-	// The first part is the root and goes to the origin whatever the pen says, so the
-	// ghost has to say so too — otherwise the one placement that ignores the drag is also
-	// the one the player has no warning about.
-	const bool root_place = (s_dragPart >= 0) && (s_craft.count == 0);
-	const bool will_place = root_place || s_haveSnap;
-
+	// EVERY drop lands somewhere now — snapped, free, or first-part-at-the-pen — so the
+	// ghost always follows the pen and always reads as "will place". The old amber
+	// "letting go does nothing" case is gone with the origin pinning that caused it.
 	PartSprite g;
 	g.sprite = sprite;
-	g.offset = root_place ? v2(0.0f, 0.0f) : (s_haveSnap ? s_snap.offset : s_ghost);
-	g.rot    = root_place ? 0.0f : s_ghostRot;
-	g.r = will_place ? 0.247f : 0.941f;
-	g.g = will_place ? 0.816f : 0.706f;
-	g.b = will_place ? 0.788f : 0.161f;
+	g.offset = s_haveSnap ? s_snap.offset : s_ghost;
+	g.rot    = s_ghostRot;
+	g.r = 0.247f;
+	g.g = 0.816f;
+	g.b = 0.788f;
 	g.a = 0.75f;
 
 	s_ghostVerts = partDrawBuild(&g, 1, wv(0.0, 0.0), 0.0f, &s_cam,
-	                             APSIS_TOP_W, APSIS_TOP_H,
+	                             APSIS_BOT_W, APSIS_BOT_H,
 	                             &s_vbo[s_used], (int)(MAX_VERTS - s_used));
 	emit(s_ghostVerts);
 }
 
-// The palette: a header strip, the panel behind the cells, and one framed cell per part
-// with the part's own sprite fitted into it.
+// The part browser: the category rail down the left edge and the open category's grid
+// filling the rest of the TOP screen. Shapes only — the labels are a font span of their
+// own, drawn by drawBrowserLabels below, for the same texture-bind reason the overwrite
+// confirmation is its own span.
 //
-// Only the cells uiPaletteVisible reports are touched. With four parts that is all of
-// them and the loop looks pointless — it is not. It is the shape 7.5 needs ("only
-// visible palette entries generate geometry"), and writing it now means 7.5 is a
-// measurement rather than a rewrite. A version that looped 0..count and culled inside
-// would have already paid for the parts it culled.
-static void drawPalette(void)
+// Only the cells uiPaletteVisible reports are touched. With five parts in three
+// categories that is all of them and the loop looks pointless — it is not. It is the
+// shape 7.5 needed ("only visible entries generate geometry"), kept because a category
+// with more parts than rows is exactly the situation it exists for.
+static void drawBrowser(void)
 {
-	const int h = APSIS_BOT_H;
+	const int h = APSIS_TOP_H;
 
-	const UiRect header = { 0.0f, 0.0f, (float)APSIS_BOT_W, PAL_HEADER_H };
-	emit(uiDrawRect(&header, h, 0.227f, 0.251f, 0.286f, 1.0f,
-	                &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+	// The rail. The highlighted entry is brighter; when the grid is closed it wears the
+	// amber frame instead, so there is always exactly one thing on this screen that says
+	// where the D-pad is.
+	for (int u = 0; u < s_catCount; u++) {
+		UiRect r = { RAIL_X, RAIL_Y + (float)u * (RAIL_ENTRY_H + RAIL_GAP),
+		             RAIL_W, RAIL_ENTRY_H };
+		const bool sel = (u == s_catSel);
 
-	// A single accent bar under the header. It is the one thing on this screen that says
+		emit(uiDrawRect(&r, h, 0.227f, 0.251f, 0.286f, sel ? 1.0f : 0.6f,
+		                &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+		if (sel && !s_gridOpen)
+			emit(uiDrawOutline(&r, GRID_BORDER * 2.0f, h,
+			                   0.941f, 0.706f, 0.161f, 1.0f,
+			                   &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+	}
+
+	// A single accent bar across the top. It is the one thing on this screen that says
 	// which way up it is before any part has been drawn, which matters on a screenshot
-	// of an empty palette.
-	const UiRect rule = { 0.0f, PAL_HEADER_H - 2.0f, (float)APSIS_BOT_W, 2.0f };
+	// of an empty grid.
+	const UiRect rule = { 0.0f, 0.0f, (float)APSIS_TOP_W, 2.0f };
 	emit(uiDrawRect(&rule, h, 0.247f, 0.816f, 0.788f, 1.0f,
 	                &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
 
-	// The drawer's bottom edge. Everything below this line is build surface — a tap there
-	// positions a part instead of choosing one — and with the palette no longer covering the
-	// screen there is otherwise nothing to say where one ends and the other begins.
-	const UiRect edge = { 0.0f, PAL_DRAWER_H - 2.0f, (float)APSIS_BOT_W, 2.0f };
-	emit(uiDrawRect(&edge, h, 0.247f, 0.816f, 0.788f, 1.0f,
-	                &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+	if (!s_gridOpen)
+		return;
 
+	const int n = s_catPartCount[s_catSel];
 	int first = 0, last = 0;
-	s_palCellsDrawn = uiPaletteVisible(&s_pal, s_parts.count, s_scroll, &first, &last);
+	s_palCellsDrawn = uiPaletteVisible(&s_grid, n, s_scroll, &first, &last);
 
 	for (int i = first; i < last; i++) {
 		UiRect cell;
-		if (!uiPaletteItemRect(&s_pal, s_parts.count, i, s_scroll, &cell))
+		if (!uiPaletteItemRect(&s_grid, n, i, s_scroll, &cell))
 			continue;
 
-		// 7.2. The chosen cell's frame goes hazard amber. It is the only thing that says
-		// what a tap on empty canvas is about to place, and the palette is the one place
-		// the player can look for it without taking their hand off the canvas.
-		const bool chosen = (i == s_selPart);
+		const int table_i = s_catParts[s_catSel][i];
+
+		// Two frames a cell can wear: hazard amber means THIS is what a tap on the
+		// canvas will place (the picked part), orbit cyan means the cursor is on it.
+		// Amber wins — what will be placed outranks where the cursor happens to sit.
+		const bool chosen = (table_i == s_selPart);
+		const bool cursor = (i == s_gridSel);
 
 		emit(uiDrawRect(&cell, h, 0.227f, 0.251f, 0.286f, 0.85f,
 		                &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
-		emit(uiDrawOutline(&cell, chosen ? PAL_BORDER * 2.0f : PAL_BORDER, h,
-		                   chosen ? 0.941f : 0.541f,
-		                   chosen ? 0.706f : 0.573f,
-		                   chosen ? 0.161f : 0.620f, 1.0f,
+		emit(uiDrawOutline(&cell, chosen ? GRID_BORDER * 2.0f : GRID_BORDER, h,
+		                   chosen ? 0.941f : (cursor ? 0.247f : 0.541f),
+		                   chosen ? 0.706f : (cursor ? 0.816f : 0.573f),
+		                   chosen ? 0.161f : (cursor ? 0.788f : 0.620f), 1.0f,
 		                   &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
-		emit(uiDrawSprite(&cell, PAL_ICON_PAD, s_paletteSprite[i], h,
+		emit(uiDrawSprite(&cell, GRID_ICON_PAD, s_paletteSprite[table_i], h,
 		                  1.0f, 1.0f, 1.0f, 1.0f,
 		                  &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+	}
+}
+
+// The rail's labels, in their own span: the font is a different texture from the atlas
+// everything else on this screen comes from, so one bind has to cover one contiguous run
+// (the same rule the overwrite confirmation's span follows). STAR white on the VOID the
+// target clears to needs no shadow pass — see BROWSER_TEXT_MAX.
+static void drawBrowserLabels(void)
+{
+	for (int u = 0; u < s_catCount; u++) {
+		const char *label = CATS[s_catRow[u]].label;
+		const float y = RAIL_Y + (float)u * (RAIL_ENTRY_H + RAIL_GAP) +
+		                (RAIL_ENTRY_H - 8.0f) * 0.5f;
+		const float x = RAIL_X + (RAIL_W - textWidth(label, 1)) * 0.5f;
+		emit(textDraw(label, x, y, 1, APSIS_TOP_H,
+		              1.0f, 1.0f, 1.0f, 1.0f,
+		              &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
 	}
 }
 
@@ -1336,12 +1709,16 @@ void editorDraw(void)
 	BufInfo_Init(buf);
 	BufInfo_Add(buf, s_vbo, sizeof(Vertex), 3, 0x210);
 
-	atlasBind();
-
+	// TexEnv FIRST, then the atlas bind — title.c's order. The other way around, the
+	// TEV state initialises with the atlas already on unit 0 and the font spans later
+	// sample the wrong texture's texels: the rail labels came out as horizontal stripes
+	// (13.x device run). One bind-order swap, both screens' text fixed.
 	C3D_TexEnv *env = C3D_GetTexEnv(0);
 	C3D_TexEnvInit(env);
 	C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
 	C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+
+	atlasBind();
 
 	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
 
@@ -1355,7 +1732,7 @@ void editorDraw(void)
 
 	s_used = 0;
 
-	// -- top screen: the build canvas ---------------------------------------------
+	// -- top screen: the part browser ----------------------------------------------
 	// ONE vertex buffer, two render targets. The buffer is bound once above and both
 	// draws index into it; only the projection and the target change between them. The
 	// alternative — a buffer per screen — would be a second allocation and a second
@@ -1363,91 +1740,171 @@ void editorDraw(void)
 	screenDrawOnTop();
 	setProjection(APSIS_TOP_W, APSIS_TOP_H);
 
-	s_placedVerts = 0;
-	s_ghostVerts  = 0;
+	const unsigned browserFirst = s_used;
+	drawBrowser();
+	const unsigned browserCount = s_used - browserFirst;
 
-	// The tint in drawParts reads s_stages.stage_of, so the list has to be current before
-	// any of this. It costs nothing on a frame where the craft has not changed.
-	stagesSync();
+	C3D_DrawArrays(GPU_TRIANGLES, browserFirst, browserCount);
+	metricsCountDraw(browserCount, APSIS_TOP_W * APSIS_TOP_H);
 
-	// Order IS layer order — there is no depth buffer (gfx/screen.h). Grid, then the
-	// craft on top of it, then the selection box on top of that, then the ghost last so
-	// it is never hidden by the thing it is about to attach to.
-	//
-	// The staging panel goes after the craft and before the ghost: it lives in the gutter
-	// the craft cannot reach, but a part dragged out to the left edge CAN cross it, and the
-	// panel losing its own rows behind a part being carried past would be worse than the
-	// part being briefly obscured by a panel that never moves.
-	const unsigned canvasFirst = s_used;
-	drawCanvas();
-	drawParts();
-	const unsigned stageFirst = s_used;
-	drawStages();
-	s_stageVerts = (int)(s_used - stageFirst);
-	drawSelection();
-	drawGhost();
-	const unsigned toastFirst = s_used;
-	drawToast();
-	s_toastVerts = (int)(s_used - toastFirst);
-	const unsigned canvasCount = s_used - canvasFirst;
-
-	C3D_DrawArrays(GPU_TRIANGLES, canvasFirst, canvasCount);
-	metricsCountDraw(canvasCount, APSIS_TOP_W * APSIS_TOP_H);
-
-	// 12.3. THE OVERWRITE CONFIRMATION — its own span, its own bind, its own draw call, for
-	// the reason CONFIRM_MAX_VERTS's comment gives: the font is a different texture from the
-	// atlas the span above this just drew from. Still the top screen, still before the target
-	// switches to the bottom one, so setProjection is not repeated.
-	//
-	// Nothing is emitted and nothing is drawn while s_saveConfirmArmed is false — nothing above
-	// this in the frame has anything to do with s_saveConfirmArmed, so an unarmed frame costs
-	// exactly what it cost before 12.3.
-	if (s_saveConfirmArmed) {
-		const unsigned confirmFirst = s_used;
-		drawConfirmPrompt();
-		const unsigned confirmCount = s_used - confirmFirst;
-		if (confirmCount > 0) {
+	// The rail's labels — their own span, their own bind, for the reason
+	// BROWSER_TEXT_MAX's comment gives: the font is a different texture from the atlas
+	// the span above just drew from. Then the atlas is bound back, because the canvas
+	// below reads sprites and ATLAS_WHITE off it.
+	if (browserCount > 0) {
+		const unsigned labelFirst = s_used;
+		drawBrowserLabels();
+		const unsigned labelCount = s_used - labelFirst;
+		if (labelCount > 0) {
 			textBind();
-			C3D_DrawArrays(GPU_TRIANGLES, confirmFirst, confirmCount);
-			metricsCountDraw(confirmCount, APSIS_TOP_W * APSIS_TOP_H);
-
-			// Re-bind the atlas: the palette below reads sprites and ATLAS_WHITE off it, and
-			// textBind above left unit 0 pointed at the font instead.
+			C3D_DrawArrays(GPU_TRIANGLES, labelFirst, labelCount);
+			metricsCountDraw(labelCount, APSIS_TOP_W * APSIS_TOP_H);
 			atlasBind();
 		}
 	}
 
-	// -- bottom screen: the palette -------------------------------------------------
+	s_paletteVerts = (int)browserCount;
+
+	// -- bottom screen: the build canvas --------------------------------------------
 	//
-	// C20 (7.5). On a frame where nothing the palette is drawn from has moved, everything
-	// below is skipped: no vertices are generated, no draw call is issued, no pixels are
-	// counted, and — decided one level up, in screenBeginFrame — the target is not even
-	// cleared. The panel keeps the picture it already has.
+	// C20 (7.5), re-keyed. On a frame where nothing the canvas is drawn from has moved —
+	// an idle editor, which is most of them — everything below is skipped: no vertices,
+	// no draw call, no pixels counted, and — decided one level up, in screenBeginFrame —
+	// the target is not even cleared. The picture keeps whatever it had.
 	//
-	// s_paletteVerts goes to ZERO on such a frame rather than holding its last value. It is
-	// documented as "vertices emitted on the last frame" and a skipped frame emitted none;
-	// leaving it at 156 would be the counter denying that the skip happened, on the one
-	// screen that has no console to contradict it.
+	// s_canvasVerts goes to ZERO on such a frame rather than holding its last value. It
+	// is documented as "vertices emitted on the last frame" and a skipped frame emitted
+	// none; leaving it at 1,500 would be the counter denying that the skip happened.
 	if (screenDrawOnBottom()) {
 		setProjection(APSIS_BOT_W, APSIS_BOT_H);
 
-		const unsigned palFirst = s_used;
-		drawPalette();
-		const unsigned palCount = s_used - palFirst;
+		// 13.x. THE SELECT MENU draws instead of the canvas while it is open. The canvas
+		// keeps the picture it had — the menu panel is near-opaque over it, which is all
+		// the "paused" reading this scene needs.
+		if (s_menuOpen) {
+			const unsigned mFirst = s_used;
+			for (int i = 0; i < SELMENU_COUNT; i++) {
+				UiRect r = { SELMENU_X, SELMENU_TOP + SELMENU_STEP * (float)i,
+				             SELMENU_W, SELMENU_H };
+				emit(uiDrawRect(&r, APSIS_BOT_H, 0.024f, 0.039f, 0.078f, 0.94f,
+				                &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+				emit(uiDrawOutline(&r, 2.0f, APSIS_BOT_H,
+				                   i == s_menuSel ? 0.941f : 0.541f,
+				                   i == s_menuSel ? 0.706f : 0.573f,
+				                   i == s_menuSel ? 0.161f : 0.620f, 1.0f,
+				                   &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+			}
+			const unsigned mCount = s_used - mFirst;
+			C3D_DrawArrays(GPU_TRIANGLES, mFirst, mCount);
+			metricsCountDraw(mCount, APSIS_BOT_W * APSIS_BOT_H);
 
-		C3D_DrawArrays(GPU_TRIANGLES, palFirst, palCount);
-		metricsCountDraw(palCount, APSIS_BOT_W * APSIS_BOT_H);
+			const unsigned mf = s_used;
+			for (int i = 0; i < SELMENU_COUNT; i++) {
+				s_used += textDraw(s_selMenuRow[i],
+				                   ((float)APSIS_BOT_W -
+				                    textWidth(s_selMenuRow[i], MENU_SCALE)) * 0.5f,
+				                   SELMENU_TOP + SELMENU_STEP * (float)i +
+				                       (SELMENU_H - textHeight(MENU_SCALE)) * 0.5f,
+				                   MENU_SCALE, APSIS_BOT_H,
+				                   i == s_menuSel ? 0.910f : 0.541f,
+				                   i == s_menuSel ? 0.941f : 0.573f,
+				                   i == s_menuSel ? 1.000f : 0.620f, 1.0f,
+				                   &s_vbo[s_used], (int)(MAX_VERTS - s_used));
+			}
+			char pct[16];
+			snprintf(pct, sizeof pct, "%d%%", (int)(configVolume() * 100.0f + 0.5f));
+			s_used += textDraw(pct,
+			                   ((float)APSIS_BOT_W - textWidth(pct, HINT_SCALE)) * 0.5f,
+			                   SELMENU_TOP + SELMENU_STEP * 1 + SELMENU_H + 2.0f,
+			                   HINT_SCALE, APSIS_BOT_H,
+			                   0.247f, 0.816f, 0.788f, 1.0f,
+			                   &s_vbo[s_used], (int)(MAX_VERTS - s_used));
 
-		s_paletteVerts = (int)palCount;
+			// 14.x. The metrics readout, under its own row the way the volume
+			// percentage sits under SOUND — one compact line of the same windowed
+			// means flight's overlay shows. It redraws live because a frame with the
+			// menu open marks the bottom screen dirty every update.
+			if (configMetrics()) {
+				char met[32];
+				snprintf(met, sizeof met, "FPS %.1f  WORK %.1fMS",
+				         (double)metricsFps(), (double)metricsWorkMs());
+				s_used += textDraw(met,
+				                   ((float)APSIS_BOT_W - textWidth(met, HINT_SCALE)) * 0.5f,
+				                   SELMENU_TOP + SELMENU_STEP * (SELMENU_COUNT - 1)
+				                       + SELMENU_H + 4.0f,
+				                   HINT_SCALE, APSIS_BOT_H,
+				                   0.247f, 0.816f, 0.788f, 1.0f,
+				                   &s_vbo[s_used], (int)(MAX_VERTS - s_used));
+			}
+			const unsigned mfc = s_used - mf;
+			if (mfc > 0) {
+				textBind();
+				C3D_DrawArrays(GPU_TRIANGLES, mf, mfc);
+				metricsCountDraw(mfc, APSIS_BOT_W * APSIS_BOT_H);
+			}
 
-		// Recorded only where the drawing really happened, so a frame that was owed a redraw
-		// and somehow did not get one cannot mark itself clean.
-		s_palDrawn = paletteState();
+			s_canvasVerts = 0;
+			return;
+		}
+
+		s_placedVerts = 0;
+		s_ghostVerts  = 0;
+
+		// The tint in drawParts reads s_stages.stage_of, so the list has to be current
+		// before any of this. It costs nothing on a frame where the craft has not changed.
+		stagesSync();
+
+		// Order IS layer order — there is no depth buffer (gfx/screen.h). Grid, then the
+		// craft on top of it, then the selection box on top of that, then the ghost last so
+		// it is never hidden by the thing it is about to attach to.
+		//
+		// The staging panel goes after the craft and before the ghost: a part dragged out
+		// to the left edge CAN cross under it, and the panel losing its own rows behind a
+		// carried part would be worse than the part being briefly obscured by a panel that
+		// never moves.
+		const unsigned canvasFirst = s_used;
+		drawCanvas();
+		drawParts();
+		const unsigned stageFirst = s_used;
+		drawStages();
+		s_stageVerts = (int)(s_used - stageFirst);
+		drawSelection();
+		drawGhost();
+		const unsigned toastFirst = s_used;
+		drawToast();
+		s_toastVerts = (int)(s_used - toastFirst);
+		const unsigned canvasCount = s_used - canvasFirst;
+
+		C3D_DrawArrays(GPU_TRIANGLES, canvasFirst, canvasCount);
+		metricsCountDraw(canvasCount, APSIS_BOT_W * APSIS_BOT_H);
+
+		// 12.3. THE OVERWRITE CONFIRMATION — its own span, its own bind, its own draw call,
+		// for the reason CONFIRM_MAX_VERTS's comment gives: the font is a different texture
+		// from the atlas the span above this just drew from. Still the bottom screen — the
+		// craft being asked about lives here now.
+		//
+		// Nothing is emitted and nothing is drawn while s_saveConfirmArmed is false — nothing
+		// above this in the frame has anything to do with s_saveConfirmArmed, so an unarmed
+		// frame costs exactly what it cost before 12.3.
+		if (s_saveConfirmArmed) {
+			const unsigned confirmFirst = s_used;
+			drawConfirmPrompt();
+			const unsigned confirmCount = s_used - confirmFirst;
+			if (confirmCount > 0) {
+				textBind();
+				C3D_DrawArrays(GPU_TRIANGLES, confirmFirst, confirmCount);
+				metricsCountDraw(confirmCount, APSIS_BOT_W * APSIS_BOT_H);
+			}
+		}
+
+		s_canvasVerts = (int)canvasCount;
+
+		// Recorded only where the drawing really happened, so a frame that was owed a
+		// redraw and somehow did not get one cannot mark itself clean.
+		s_canvasDrawn = canvasState();
 	} else {
-		s_paletteVerts = 0;
+		s_canvasVerts = 0;
 	}
-
-	s_canvasVerts = (int)canvasCount;
 }
 
 void editorExit(void)

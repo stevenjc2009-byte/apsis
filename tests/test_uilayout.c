@@ -207,67 +207,62 @@ void test_uilayout(void)
 		             uiPaletteScrollMax(&zero, N), 0.0f, 0.001f);
 	}
 
-	// ---- 7.5: the EDITOR's real palette, and what virtual scrolling does to it -------
+	// ---- 13.x: the EDITOR's real part-browser grid, and what virtual scrolling does -----
 	//
 	// Everything above uses a 56 px cell on a 200 px panel, which was the layout when 7.1
-	// wrote it. scene/editor.c does not: 7.2 cut the palette down to a DRAWER — one row of
-	// 66 px cells in an 82 px panel at y 24 — so the numbers that actually ship are these,
-	// and they are pinned here because 7.5's claim ("only visible palette entries generate
-	// geometry") is a claim about THAT layout and not about a test fixture.
+	// wrote it. scene/editor.c's browser does not: 13.x moved the part picker to the TOP
+	// screen — a category rail down the left edge and this grid beside it — so the numbers
+	// that actually ship are these, pinned because the culling claim ("only visible grid
+	// entries generate geometry") is a claim about THAT layout and not about a test
+	// fixture.
 	//
 	// The two facts this section exists to state plainly:
 	//
-	//   * With the part table at its current four entries the drawer does not scroll at all
-	//     — scrollMax is exactly 0 — so every cell is visible and the cull removes nothing.
-	//     That is why the device measurement for 7.5 is a C20 measurement and not a virtual
-	//     scrolling one: there is nothing off screen to leave undrawn.
-	//   * Add a fifth part and it changes in the same instant. Five cells is two rows, the
-	//     second row starts exactly at the panel's bottom edge, and the fifth cell stops
-	//     being drawn — without one line of scene/editor.c changing, because the draw loop
-	//     already runs over uiPaletteVisible's range rather than over 0..count.
+	//   * The grid is four columns of 66 px cells on a 312 px panel — the same cell the
+	//     drawer spent 7.x pinning, moved to the other screen. It owns x 80..392 of the
+	//     400 px screen; the rail has 4..72.
+	//   * Today's biggest category is two parts, so nothing scrolls; the scroll assertions
+	//     below use a 13-item grid so the arithmetic that WILL matter when a category
+	//     grows past three rows is exercised rather than assumed.
 	{
-		// x 0, y PAL_HEADER_H, 320 wide, PAL_PANEL_H tall; PAL_CELL 66, PAL_GAP 8.
-		const UiPaletteLayout E = { 0.0f, 24.0f, 320.0f, 82.0f, 66.0f, 66.0f, 8.0f };
+		// x 80, y 8, 312 wide, 224 tall; cells 66, gap 8.
+		const UiPaletteLayout B = { 80.0f, 8.0f, 312.0f, 224.0f, 66.0f, 66.0f, 8.0f };
 		int first = -1, last = -1;
 		UiRect r;
 
-		CHECK_EQ_INT("uilayout/editor: the drawer is 4 columns", uiPaletteCols(&E), 4);
-		CHECK_EQ_INT("uilayout/editor: 4 parts are one row", uiPaletteRows(&E, 4), 1);
+		CHECK_EQ_INT("uilayout/browser: the grid is 4 columns", uiPaletteCols(&B), 4);
+		CHECK_EQ_INT("uilayout/browser: 2 parts are one row", uiPaletteRows(&B, 2), 1);
 
-		// The cell centres every device run since 7.2 has tapped: x 41, 115, 189, 263 at
-		// y 65. Written out rather than derived, because a harness step is a literal and a
+		// The cell centres: x 121, 195, 269, 343 — one pitch of 74 apart — at y 49.
+		// Written out rather than derived, because a harness step is a literal and a
 		// layout change that moved these would otherwise be found by a screenshot.
 		for (int i = 0; i < 4; i++) {
-			CHECK_TRUE("uilayout/editor: cell rect exists",
-			           uiPaletteItemRect(&E, 4, i, 0.0f, &r));
-			CHECK_NEAR_F("uilayout/editor: cell centre x",
-			             r.x + r.w * 0.5f, 41.0f + (float)i * 74.0f, 0.001f);
-			CHECK_NEAR_F("uilayout/editor: cell centre y",
-			             r.y + r.h * 0.5f, 65.0f, 0.001f);
+			CHECK_TRUE("uilayout/browser: cell rect exists",
+			           uiPaletteItemRect(&B, 4, i, 0.0f, &r));
+			CHECK_NEAR_F("uilayout/browser: cell centre x",
+			             r.x + r.w * 0.5f, 121.0f + (float)i * 74.0f, 0.001f);
+			CHECK_NEAR_F("uilayout/browser: cell centre y",
+			             r.y + r.h * 0.5f, 49.0f, 0.001f);
 		}
 
-		// Four parts fit exactly: content height equals the panel, so there is no scroll.
-		CHECK_NEAR_F("uilayout/editor: 4 parts fill the drawer exactly",
-		             uiPaletteContentH(&E, 4), 82.0f, 0.001f);
-		CHECK_NEAR_F("uilayout/editor: 4 parts do not scroll",
-		             uiPaletteScrollMax(&E, 4), 0.0f, 0.001f);
-		CHECK_EQ_INT("uilayout/editor: all 4 parts are visible",
-		             uiPaletteVisible(&E, 4, 0.0f, &first, &last), 4);
-		CHECK_EQ_INT("uilayout/editor: the visible range covers the whole table", last, 4);
+		// A category that fits shows all of itself and never scrolls.
+		CHECK_NEAR_F("uilayout/browser: 2 parts do not scroll",
+		             uiPaletteScrollMax(&B, 2), 0.0f, 0.001f);
+		CHECK_EQ_INT("uilayout/browser: both parts are visible",
+		             uiPaletteVisible(&B, 2, 0.0f, &first, &last), 2);
 
-		// A fifth part is where the cull starts paying.
-		CHECK_EQ_INT("uilayout/editor: 5 parts are two rows", uiPaletteRows(&E, 5), 2);
-		CHECK_NEAR_F("uilayout/editor: 5 parts overflow the drawer by one pitch",
-		             uiPaletteScrollMax(&E, 5), 74.0f, 0.001f);
-		CHECK_EQ_INT("uilayout/editor: the fifth part is culled at the top",
-		             uiPaletteVisible(&E, 5, 0.0f, &first, &last), 4);
-		CHECK_EQ_INT("uilayout/editor: culled means the range stops at 4", last, 4);
+		// Thirteen items is four rows: content 8 + 4 x 74 = 304 against the 224 panel,
+		// so it overflows by exactly 80 and the fourth row starts culled.
+		CHECK_NEAR_F("uilayout/browser: 13 items overflow by 80",
+		             uiPaletteScrollMax(&B, 13), 80.0f, 0.001f);
+		CHECK_EQ_INT("uilayout/browser: 12 cells visible at the top",
+		             uiPaletteVisible(&B, 13, 0.0f, &first, &last), 12);
+		CHECK_EQ_INT("uilayout/browser: visible range ends past 11", last, 12);
 
-		// Scrolled to the end, the first four are the ones that cost nothing.
-		CHECK_EQ_INT("uilayout/editor: scrolled to the end, one cell is visible",
-		             uiPaletteVisible(&E, 5, 74.0f, &first, &last), 1);
-		CHECK_EQ_INT("uilayout/editor: and it is the fifth", first, 4);
-		CHECK_EQ_INT("uilayout/editor: and nothing past it", last, 5);
+		// Scrolled to the end, the ragged last row is what is left.
+		CHECK_EQ_INT("uilayout/browser: scrolled to the end",
+		             uiPaletteVisible(&B, 13, 80.0f, &first, &last), 9);
+		CHECK_EQ_INT("uilayout/browser: the range starts at 4", first, 4);
 	}
 
 	// ---- the red check ---------------------------------------------------------------
