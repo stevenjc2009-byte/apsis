@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "sim/craftfile.h"
+#include "sim/placement.h"
 #include "sim/stagelist.h"
 
 static PartTable s_table;
@@ -209,7 +210,7 @@ void test_craftfile(void)
 			{ "apsis-craft 1\npart tank_small 0 0 0 0 0 0\n",
 			  "a first part that is not the root is refused" },
 			{ "apsis-craft 1\npart tank_small -1 0 0 0 0 0\npart tank_small -1 0 4 0 0 0\n",
-			  "a second root is refused" },
+			  "a second root inside group 0 is refused — detach it as its own island" },
 			{ "apsis-craft 1\npart tank_small -1 0 0 0 0 0\npart tank_small 1 0 4 0 0 0\n",
 			  "a part that is its own parent is refused" },
 			{ "apsis-craft 1\npart tank_small -1 0 0 0 0 0\npart tank_small 5 0 4 0 0 0\n",
@@ -231,6 +232,46 @@ void test_craftfile(void)
 			CHECK_TRUE("and the craft was left empty", b.count == 0);
 			CHECK_TRUE("and the failure said why", err.msg[0] != '\0');
 		}
+	}
+
+	// ---- an island: a detached part round-trips --------------------------------------------
+	//
+	// FREE PLACEMENT. A part the editor left attached to nothing is written with parent -1
+	// and its own group id, and the file has to give both back — that pair is the whole
+	// representation of "this piece launches as its own body".
+	{
+		static const char *TXT =
+			"apsis-craft 1\n"
+			"part tank_small -1 0 0 0 0 0\n"
+			"part engine_small -1 6.5 -3.25 0.25 3 0\n";
+
+		Craft b;
+		CHECK_TRUE("an island parses",
+		           craftFileParse(&b, &s_table, TXT, strlen(TXT), &err));
+		CHECK_EQ_INT("both parts loaded", b.count, 2);
+		if (b.count == 2) {
+			CHECK_EQ_INT("the island's parent is nobody", b.part[1].parent, -1);
+			CHECK_EQ_INT("the island carries its own group", b.part[1].group, 3);
+			CHECK_NEAR_F("at the position it was dropped", b.part[1].offset.x, 6.5f, 1e-5f);
+			CHECK_NEAR_F("at the angle it was dropped", b.part[1].rot, 0.25f, 1e-5f);
+			CHECK_TRUE("and it is one connected group",
+			           craftGroupConnected(&b, 3));
+		}
+
+		// And the writer emits the same shape, so a saved island reloads as one.
+		Craft a;
+		craftInit(&a, &s_table);
+		craftSetRoot(&a, "tank_small");
+		const int isl = editorPlaceFree(&a, "engine_small", v2(6.5f, -3.25f), 0.25f);
+		CHECK_TRUE("setup: the island placed", isl >= 0);
+		a.part[isl].group = 3;   // pin the same id the hand-written file above used
+
+		const int n = craftFileWrite(&a, buf, sizeof buf);
+		CHECK_TRUE("the island serialises", n > 0);
+		CHECK_TRUE("and parses back into the same island",
+		           craftFileParse(&b, &s_table, buf, (size_t)n, &err));
+		CHECK_EQ_INT("parent survived", b.part[1].parent, -1);
+		CHECK_EQ_INT("group survived", b.part[1].group, 3);
 	}
 
 	// ---- the writer refuses to truncate --------------------------------------------------

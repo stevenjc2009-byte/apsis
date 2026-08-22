@@ -522,4 +522,117 @@ void test_placement(void)
 			CHECK_EQ_INT("device case: parented to the root", c.part[1].parent, 0);
 		}
 	}
+
+	// ---- FREE PLACEMENT: parts that attach to nothing --------------------------------------
+	//
+	// SFS-style: the pen lets go wherever it wants and the part goes there, connected or
+	// not. A disconnected part is an ISLAND — its own welded group — so flight already
+	// knows what to do with it: one body per group, and an island spawns beside the rocket
+	// and falls under gravity exactly like a separated booster.
+	{
+		Craft c;
+		craftInit(&c, &s_table);
+		craftSetRoot(&c, "tank_small");
+
+		const int isl = editorPlaceFree(&c, "engine_small", v2(6.0f, -3.0f), 0.25f);
+		CHECK_TRUE("free placement succeeds", isl >= 0);
+		CHECK_EQ_INT("free placement appends a slot", isl, c.count - 1);
+		if (isl >= 0) {
+			CHECK_NEAR_F("island centre x is where the pen let go",
+			             c.part[isl].offset.x, 6.0f, 1e-4f);
+			CHECK_NEAR_F("island centre y is where the pen let go",
+			             c.part[isl].offset.y, -3.0f, 1e-4f);
+			CHECK_NEAR_F("free placement keeps the drag angle",
+			             c.part[isl].rot, 0.25f, 1e-4f);
+			CHECK_TRUE("the island is NOT in the main tree's group",
+			           c.part[isl].group != c.part[0].group);
+			CHECK_TRUE("the island is one connected group",
+			           craftGroupConnected(&c, c.part[isl].group));
+			CHECK_EQ_INT("the island is one part", craftGroupCount(&c, c.part[isl].group), 1);
+			CHECK_EQ_INT("the main tree is untouched in group 0",
+			             c.part[0].group, CRAFT_GROUP_ROOT);
+		}
+
+		// A second island gets the next id, and carries its own rotation.
+		const int isl2 = editorPlaceFree(&c, "tank_half", v2(-5.0f, 2.0f), 0.5f);
+		CHECK_TRUE("a second island places", isl2 >= 0);
+		if (isl2 >= 0) {
+			CHECK_TRUE("the second island has its own group id",
+			           c.part[isl2].group != c.part[0].group &&
+			           c.part[isl2].group != c.part[isl].group);
+		}
+
+		// Refusals: unknown id, NULL craft, and an empty craft — the FIRST part is still
+		// the root at the origin, because craft space is defined by the root.
+		CHECK_EQ_INT("free placement refuses an unknown part id",
+		             editorPlaceFree(&c, "does_not_exist", v2(0.0f, 0.0f), 0.0f), -1);
+		CHECK_EQ_INT("free placement refuses a NULL craft",
+		             editorPlaceFree(NULL, "tank_small", v2(0.0f, 0.0f), 0.0f), -1);
+
+		{
+			Craft e;
+			craftInit(&e, &s_table);
+			CHECK_EQ_INT("free placement refuses an empty craft — set a root first",
+			             editorPlaceFree(&e, "tank_small", v2(1.0f, 1.0f), 0.0f), -1);
+		}
+
+		// THE CAP. Flight builds one body per group and WORLD_BODY_MAX bounds how many
+		// exist, so the editor refuses to make more groups than flight can fly. Fill the
+		// rest of the ids and the next island is refused rather than silently unflown.
+		{
+			int made = 0;
+			while (editorPlaceFree(&c, "rcs_block", v2((float)made, 8.0f + (float)made),
+			                       0.0f) >= 0)
+				made++;
+			CHECK_TRUE("the cap stopped making islands", made > 0);
+			CHECK_TRUE("the cap is the group budget minus the main tree",
+			           craftGroupMax(&c) == CRAFT_GROUP_MAX - 1);
+			CHECK_EQ_INT("the refused island added nothing", c.count, 3 + made);
+		}
+	}
+
+	// ---- DETACH AND RE-ATTACH: moving a subtree to empty space and back ---------------------
+	{
+		Craft c;
+		buildChain(&c);   // 0 engine (0,0) · 1 tank (0,2.75) · 2 decoupler (0,-1)
+		                  // 3 decoupler (0,5) · 4 rcs (0,5.5)
+
+		// Drag the top decoupler (slot 3, subtree {3,4}) into empty space.
+		const int moved = editorDetach(&c, 3, v2(4.0f, 4.0f));
+		CHECK_EQ_INT("detach moves the whole subtree", moved, 2);
+		CHECK_NEAR_F("detached root lands where the pen let go, x",
+		             c.part[3].offset.x, 4.0f, 1e-4f);
+		CHECK_NEAR_F("detached root lands where the pen let go, y",
+		             c.part[3].offset.y, 4.0f, 1e-4f);
+		CHECK_NEAR_F("the subtree is carried rigidly, x",
+		             c.part[4].offset.x, 4.0f, 1e-4f);
+		CHECK_NEAR_F("the subtree is carried rigidly, y",
+		             c.part[4].offset.y, 4.5f, 1e-4f);
+		CHECK_TRUE("the detached pair are their own group",
+		           c.part[3].group == c.part[4].group &&
+		           c.part[3].group != CRAFT_GROUP_ROOT);
+		CHECK_EQ_INT("the tree behind is untouched", c.part[1].group, CRAFT_GROUP_ROOT);
+		CHECK_TRUE("the island is connected",
+		           craftGroupConnected(&c, c.part[3].group));
+
+		// Refusals: the root defines craft space and cannot be detached; bad slots refuse.
+		CHECK_EQ_INT("detach refuses the root", editorDetach(&c, 0, v2(9.0f, 9.0f)), 0);
+		CHECK_EQ_INT("detach refuses an out-of-range slot",
+		             editorDetach(&c, 99, v2(9.0f, 9.0f)), 0);
+		CHECK_EQ_INT("detach refuses a NULL craft", editorDetach(NULL, 1, v2(0, 0)), 0);
+
+		// And back: snap the island onto the sibling decoupler's bottom node. The move
+		// re-welds the whole subtree into the host's group.
+		EditorSnap back;
+		CHECK_TRUE("re-attach finds the snap",
+		           editorFindSnapFor(&c, 3, v2(0.0f, -1.5f), 0.0f, 1.0f, &back));
+		const int removed = editorMove(&c, 3, &back, 0.0f);
+		CHECK_EQ_INT("re-attach moves the subtree", removed, 2);
+		CHECK_EQ_INT("re-attached root is back in the tree's group",
+		             c.part[3].group, CRAFT_GROUP_ROOT);
+		CHECK_EQ_INT("re-attached child too", c.part[4].group, CRAFT_GROUP_ROOT);
+		CHECK_TRUE("and the craft is one connected body again",
+		           craftGroupConnected(&c, CRAFT_GROUP_ROOT) &&
+		           craftGroupCount(&c, CRAFT_GROUP_ROOT) == 5);
+	}
 }

@@ -261,9 +261,20 @@ bool craftFileParse(Craft *c, const PartTable *table,
 		// visited set. A file claiming otherwise would not draw a strange rocket, it would
 		// hang in craftGroupConnected. The root is the one part allowed a parent of -1, and
 		// only the FIRST part may be the root — two roots is two rockets in one file.
+		//
+		// FREE PLACEMENT relaxes exactly one thing: a later part with parent -1 is an
+		// ISLAND the editor left detached, and it must carry its own group id — an island
+		// inside group 0 would be two disconnected pieces sharing one body id, which
+		// craftBodyInit refuses at launch. Refused here, where the file is the problem.
 		if (slot == 0) {
 			if (parent != -1) {
 				fail(err, line, "first part must be the root (parent -1)");
+				craftInit(c, table);
+				return false;
+			}
+		} else if (parent == -1) {
+			if (group == CRAFT_GROUP_ROOT) {
+				fail(err, line, "a detached part must be its own island group");
 				craftInit(c, table);
 				return false;
 			}

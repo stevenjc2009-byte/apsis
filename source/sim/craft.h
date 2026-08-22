@@ -70,6 +70,13 @@
 // The group every part starts in. There is exactly one until a decoupler fires (5.2).
 #define CRAFT_GROUP_ROOT 0
 
+// FREE PLACEMENT. How many welded groups one craft may hold: the main tree plus islands —
+// parts the editor left detached, each its own rigid body at flight. Flight builds ONE BODY
+// PER GROUP and bounds how many bodies exist (scene/world.c's WORLD_BODY_MAX), so the count
+// of groups is bounded here, where refusing is one ignored drop rather than an island that
+// silently never flies. world.c static-asserts the two agree.
+#define CRAFT_GROUP_MAX 8
+
 // 5.2. A `group` argument meaning "every part, whatever group it is in". The whole-craft
 // geometry functions below are the group ones called with this, rather than a second loop
 // with the filter left out — a filter that exists in one copy cannot be right in one and
@@ -201,6 +208,12 @@ int craftGroupOf(const Craft *c, int slot);
 
 // How many parts are in a group. Zero for a group id nothing uses.
 int craftGroupCount(const Craft *c, int group);
+
+// The highest group id any part carries, or -1 for an empty craft. Group ids are handed
+// out as "highest so far plus one", which keeps them contiguous from 0 — and contiguous is
+// what lets flight find every island by scanning 0..CRAFT_GROUP_MAX-1 instead of keeping
+// a list.
+int craftGroupMax(const Craft *c);
 
 // The group's ROOT — its only member whose parent is outside the group (or is -1). Returns
 // -1 if the group is empty or has more than one such member, which is the same thing as

@@ -99,6 +99,15 @@ int craftGroupCount(const Craft *c, int group)
 	return n;
 }
 
+int craftGroupMax(const Craft *c)
+{
+	int max = -1;
+	for (int i = 0; i < c->count; i++)
+		if (c->part[i].group > max)
+			max = c->part[i].group;
+	return max;
+}
+
 int craftGroupRoot(const Craft *c, int group)
 {
 	int root = -1;

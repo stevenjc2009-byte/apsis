@@ -28,10 +28,14 @@
 // and hands that pair to craftAttach. There is exactly one placement code path, the one
 // the flight craft was already built with, and "snapping" is choosing its arguments.
 //
-// A consequence worth stating: a drag that is not near any node pair does not place a
-// part at all. There is no free placement and no fallback to "wherever they let go".
-// SFS behaves the same way and for the same reason — a part attached to nothing is a part
-// that falls off the rocket on the pad.
+// A consequence worth stating, and the one deliberate change from 7.2's rule: a drag that
+// is not near any node pair now places the part WHERE THE PEN LET GO rather than nowhere.
+// A part attached to nothing is an ISLAND — its own welded group — and flight already
+// knows what to do with one: one body per group, so an island launches beside the rocket
+// and falls under gravity exactly like a separated booster. The 7.2 refusal existed because
+// "attached to nothing" had no meaning the physics could honour; free placement gives it
+// one. editorPlaceFree and editorDetach below are that path, and CRAFT_GROUP_MAX bounds
+// how many islands one craft may hold.
 //
 // ROTATION
 //
@@ -98,10 +102,29 @@ bool editorFindSnapFor(const Craft *c, int moving_slot, vec2 ghost, float rot,
 // rejected rather than silently placing the part somewhere else.
 int editorPlace(Craft *c, const char *part_id, const EditorSnap *snap, float rot);
 
+// FREE PLACEMENT. Place `part_id` with its centre at `pos`, attached to NOTHING: its own
+// welded group, so at flight it is its own body beside the rocket. Refuses an empty craft
+// — the FIRST part goes through the scene's set-root path instead — and refuses once
+// CRAFT_GROUP_MAX groups exist, because flight cannot fly a body for each. Returns the
+// new slot, or -1.
+int editorPlaceFree(Craft *c, const char *part_id, vec2 pos, float rot);
+
 // Re-attach `slot` — and rigidly carry its whole subtree — to the join in `snap`.
 // Returns the number of parts moved (always >= 1) or 0 on refusal. Refuses the root, a
 // snap whose to_slot is inside the moving subtree, and a to_slot >= slot (see above).
+//
+// Re-attaching an ISLAND is what welds it back on: every moved part that was in the
+// moving root's old group leaves with the host's group. Parts of the subtree that belonged
+// to some OTHER island keep their own group — dragging a tree part that has an island
+// hanging under it carries the island along without swallowing it.
 int editorMove(Craft *c, int slot, const EditorSnap *snap, float rot);
+
+// FREE DETACH. Move `slot` and its rigidly-carried subtree so the root of the moved piece
+// sits at `pos`, attached to nothing. If the subtree was the whole of its welded group it
+// keeps that group; otherwise it gets a fresh one (and refuses when CRAFT_GROUP_MAX ids
+// are gone). Refuses the root — slot 0 defines craft space — and any bad slot. Returns
+// parts moved, or 0 on refusal.
+int editorDetach(Craft *c, int slot, vec2 pos);
 
 // Turn `slot` and its subtree by `d` radians about `slot`'s own centre. The subtree turns
 // WITH it: a rotated tank carries its engine round, which is what a player dragging a

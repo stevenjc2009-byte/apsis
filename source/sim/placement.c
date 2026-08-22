@@ -140,6 +140,36 @@ int editorPlace(Craft *c, const char *part_id, const EditorSnap *snap, float rot
 	                     host->node[snap->to_node].name, add->node[snap->my_node].name, rot);
 }
 
+int editorPlaceFree(Craft *c, const char *part_id, vec2 pos, float rot)
+{
+	if (!c || !c->table)
+		return -1;
+	if (c->count == 0)
+		return -1;   // the first part is the root at the origin; craft space needs it
+	if (c->count >= CRAFT_PART_MAX)
+		return -1;
+
+	const Part *add = partFind(c->table, part_id);
+	if (!add)
+		return -1;
+
+	// One body per group in flight, and flight's body count is capped — so the number of
+	// groups is capped here, where a refusal is one ignored drop rather than an island
+	// that silently never flies.
+	if (craftGroupMax(c) + 1 >= CRAFT_GROUP_MAX)
+		return -1;
+
+	const int slot = c->count;
+	c->part[slot].part       = (int)(add - c->table->part);
+	c->part[slot].offset     = pos;
+	c->part[slot].rot        = rot;
+	c->part[slot].parent     = -1;   // attached to nothing, and the file format says so
+	c->part[slot].group      = craftGroupMax(c) + 1;
+	c->part[slot].stage_link = 0;
+	c->count = slot + 1;
+	return slot;
+}
+
 int editorMove(Craft *c, int slot, const EditorSnap *snap, float rot)
 {
 	if (!c || !c->table || !snap)
@@ -167,10 +197,17 @@ int editorMove(Craft *c, int slot, const EditorSnap *snap, float rot)
 	const float old_rot    = c->part[slot].rot;
 	const float d_rot      = rot - old_rot;
 
+	// Re-attaching an island welds it back on: everything in the moving root's OLD group
+	// leaves with the host's group. A subtree that carries parts of some OTHER island —
+	// an island hung under a tree part — keeps its own group, exactly as the filter on a
+	// staging split does.
+	const int old_group = c->part[slot].group;
+	const int new_group = c->part[snap->to_slot].group;
+
 	c->part[slot].offset = new_offset;
 	c->part[slot].rot    = rot;
 	c->part[slot].parent = snap->to_slot;
-	c->part[slot].group  = c->part[snap->to_slot].group;   // re-attached means re-welded
+	c->part[slot].group  = new_group;   // re-attached means re-welded
 
 	int moved = 1;
 	for (int i = slot + 1; i < c->count; i++) {
@@ -184,8 +221,50 @@ int editorMove(Craft *c, int slot, const EditorSnap *snap, float rot)
 		// new_offset exactly, so slot needs no special case either.
 		c->part[i].offset = v2Add(new_offset, v2Rot(v2Sub(c->part[i].offset, old_offset), d_rot));
 		c->part[i].rot   += d_rot;
+		if (c->part[i].group == old_group)
+			c->part[i].group = new_group;
 		moved++;
 	}
+	return moved;
+}
+
+int editorDetach(Craft *c, int slot, vec2 pos)
+{
+	if (!c || !c->table)
+		return 0;
+	if (slot <= 0 || slot >= c->count)
+		return 0;   // the root defines craft space and cannot be detached; bad slots too
+
+	// Does the subtree leave a group behind, or take the whole one with it? Detaching a
+	// middle piece of the main tree makes a NEW island; dragging an island by its own
+	// root just moves it, and reusing its id costs nothing.
+	const int old_group = c->part[slot].group;
+	int in_subtree = 0;
+	for (int i = slot; i < c->count; i++)
+		if (editorInSubtree(c, slot, i) && c->part[i].group == old_group)
+			in_subtree++;
+
+	int new_group = old_group;
+	if (in_subtree != craftGroupCount(c, old_group)) {
+		if (craftGroupMax(c) + 1 >= CRAFT_GROUP_MAX)
+			return 0;   // no id left for the island flight would have to build
+		new_group = craftGroupMax(c) + 1;
+	}
+
+	// Rigid carry with no rotation: the drag never turns anything, so this is the
+	// editorMove slide with d_rot fixed at zero.
+	const vec2 delta = v2Sub(pos, c->part[slot].offset);
+
+	int moved = 0;
+	for (int i = slot; i < c->count; i++) {
+		if (!editorInSubtree(c, slot, i))
+			continue;
+		c->part[i].offset = v2Add(c->part[i].offset, delta);
+		if (c->part[i].group == old_group)
+			c->part[i].group = new_group;
+		moved++;
+	}
+	c->part[slot].parent = -1;   // attached to nothing; descendants still point inside
 	return moved;
 }
 
