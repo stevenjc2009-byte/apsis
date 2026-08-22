@@ -26,7 +26,7 @@ include $(DEVKITARM)/3ds_rules
 #---------------------------------------------------------------------------------
 TARGET		:=	apsis
 BUILD		:=	build
-SOURCES		:=	source source/gfx source/debug source/scene source/shaders source/sim source/phys source/audio source/net
+SOURCES		:=	source source/gfx source/debug source/system source/scene source/shaders source/sim source/phys source/audio source/net
 DATA		:=	data
 INCLUDES	:=	source
 GRAPHICS	:=	gfx
