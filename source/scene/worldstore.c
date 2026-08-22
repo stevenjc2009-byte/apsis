@@ -6,6 +6,8 @@
 
 #include <3ds.h>
 
+#include "scene/slots.h"
+
 // See the header: ~46 KB does not go on a 32 KB stack. Save and load never overlap (the async
 // half is save-only, and worldStoreLoad is blocking-only — see the header), so one buffer serves
 // every path through this file.
@@ -23,12 +25,21 @@ static char s_buf[WORLDSAVE_MAX_BYTES];
 // exists, which is every save after the first, because the directory has existed since the run's
 // first frame wrote frames.csv into it. Only attempted once fopen has already failed, which is
 // the one case it was ever for.
+// The active world slot's flight state. 13.x: four named worlds at worlds/w1..w4; the
+// title picks the slot before the flight scene runs.
+static void slotPath(char *out, size_t len)
+{
+	snprintf(out, len, "sdmc:/apsis/worlds/w%d/world.sav", slotsActive() + 1);
+}
+
 static bool ioWrite(int len)
 {
-	FILE *f = fopen(WORLDSTORE_PATH, "wb");
+	char path[64];
+	slotPath(path, sizeof path);
+	FILE *f = fopen(path, "wb");
 	if (!f) {
 		mkdir("sdmc:/apsis", 0777);
-		f = fopen(WORLDSTORE_PATH, "wb");
+		f = fopen(path, "wb");
 		if (!f)
 			return false;
 	}
@@ -45,7 +56,9 @@ static bool ioWrite(int len)
 // The slot into s_buf. `*out_len` is only meaningful on true.
 static bool ioRead(size_t *out_len)
 {
-	FILE *f = fopen(WORLDSTORE_PATH, "rb");
+	char path[64];
+	slotPath(path, sizeof path);
+	FILE *f = fopen(path, "rb");
 	if (!f)
 		return false;
 
@@ -90,7 +103,9 @@ bool worldStoreLoad(WorldSave *w, Craft *c, const PartTable *table)
 
 bool worldStoreExists(void)
 {
-	FILE *f = fopen(WORLDSTORE_PATH, "rb");
+	char path[64];
+	slotPath(path, sizeof path);
+	FILE *f = fopen(path, "rb");
 	if (!f)
 		return false;
 	fclose(f);
@@ -101,7 +116,9 @@ void worldStoreDelete(void)
 {
 	// Not checked: the caller wants "no world on the card" either way, whether this removed a
 	// real file or found none to remove.
-	remove(WORLDSTORE_PATH);
+	char path[64];
+	slotPath(path, sizeof path);
+	remove(path);
 }
 
 // ---------------------------------------------------------------------------
