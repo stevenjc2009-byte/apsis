@@ -85,15 +85,16 @@ back. B and START both refuse while a download is running, on purpose.
 | Circle pad | Pan the camera |
 | L / R | Zoom in / out — surface to interplanetary |
 | L + R together | Switch which craft you are flying (clears any manoeuvre node) |
-| SELECT | Time warp **up** one step |
+| Y | Time warp **up** one step (C-stick up also works on a New 3DS) |
+| SELECT + Y | Toggle RCS on/off |
 | B | Time warp **down** one step |
-| START | Pause — **Resume**, **Save**, **Quit to title** |
+| START or SELECT | Pause — **Resume**, **Save**, **Options**, **Quit to title** |
 
 **The pause menu is where you save without ending the flight.** Up/down chooses, A
-selects, B resumes. The whole simulation stops while it is open, which is why the
-save can afford its ~50 ms, and the menu reports what the write actually returned
-rather than that it was attempted. Quitting saves too — leaving the flight scene
-always has.
+selects, B resumes. OPTIONS opens the sound row (LEFT/RIGHT adjusts). The whole
+simulation stops while it is open, which is why the save can afford its ~50 ms, and
+the menu reports what the write actually returned rather than that it was attempted.
+Quitting saves too — leaving the flight scene always has.
 
 **Manoeuvre nodes are on the touchscreen.** Tap anywhere outside the narrow
 left-hand time column to place a node on your current orbit. Drag horizontally for
@@ -106,25 +107,56 @@ Time warp refuses to go up when it would be unsafe — under thrust, deep in an
 atmosphere, or with a periapsis inside the air. That is not a bug; the ceiling is
 shown on the HUD as `x<level> <current>/<max>`.
 
+### Getting started
+
+The title screen's **PLAY** button opens the world list — four worlds. Tap an
+occupied world to open its rocket in the builder; tap an empty one to name it
+(on the touch keyboard) and CREATE it, which takes you straight into the
+builder. **DELETE** arms a delete pass: the next occupied world tapped is
+erased, and the arm clears after one use. The active world is what every save
+and every flight reads and writes.
+
+**OPTIONS** holds the sound volume (tap − or +; it applies immediately and is
+remembered) and the updater. **QUIT** leaves APSIS.
+
 ### Builder
+
+The build editor uses both screens for what each is good at. The **top screen is
+the part browser**: a slim category rail down the left edge (TANKS, ENGINES,
+UTILITY — a part's category comes from `data/parts.txt`), and the open
+category's parts in a grid beside it. Walk the rail with the D-pad, press A to
+open a category, move the cursor with the D-pad, and press A to pick a part up.
+The **bottom screen is the build canvas**, full time: what you touch is what
+moves, so placing and dragging parts is direct manipulation.
 
 | Input | Does |
 |---|---|
-| Stylus, drag from the palette | Place a new part |
-| Stylus, drag a placed part | Move it — parts snap to attach nodes. The root part is fixed |
+| D-pad up/down | Move through the category rail (wraps) |
+| A | Open the highlighted category / pick up the highlighted part |
+| D-pad left (on the leftmost grid column) | Back to the category rail |
+| Stylus, tap or drag empty canvas | Place the picked part — snapped to a node if one is in reach, otherwise placed **detached** |
+| Stylus, drag a placed part onto a node | Move it — parts snap to attach nodes. The root part is fixed |
+| Stylus, drag a placed part into empty space | Detach it (and everything under it) into its own piece |
 | Stylus, tap a part | Select it |
+| Stylus, tap a staging row | Select that row in the staging panel |
 | X | Rotate the selected part (or the one being dragged) by 15° |
 | Y | Mirror the selected part about the vertical axis |
-| B | Abandon the drag / clear the selection |
-| D-pad up/down | Move through the staging rows |
-| A | Link or unlink adjacent stages (merge/split) |
-| L | Save the craft to `sdmc:/apsis/craft.txt` — **asks first** if a save already exists |
+| B | Back to the rail / abandon the drag / clear the selection |
+| A (with a staging row selected) | Link or unlink adjacent stages (merge/split) |
+| L | Save the craft to the active world — **asks first** if a save already exists |
 | R | Load it back — **replaces** what is on the canvas |
+| SELECT | Menu: resume, sound volume, quit to title |
 | START | Back to the title screen |
 
 There is one save slot. If it is already occupied, L does not overwrite it straight
 away: the canvas asks *OVERWRITE SAVED CRAFT?* and waits for a second L to confirm
 or B to cancel. On an empty slot L just saves, because there is nothing to lose.
+
+A craft may hold up to seven detached pieces ("islands") alongside the rocket.
+Each launches as its own rigid body: it spawns where you built it and falls under
+gravity on its own, exactly like a separated booster. Islands do not share fuel,
+engines or staging with the rocket; snap a piece back onto a node pair to weld it
+into the rocket again.
 
 ---
 
@@ -132,8 +164,15 @@ or B to cancel. On an empty slot L just saves, because there is nothing to lose.
 
 | Part | Size | Mass | Numbers |
 |---|---|---|---|
+| Tank (tiny) | 2.0 × 1.0 m | 100 kg | 900 kg of fuel |
+| Tank (half) | 2.0 × 2.0 m | 200 kg | 1,800 kg of fuel |
 | Tank (small) | 2.0 × 4.0 m | 400 kg | 3,600 kg of fuel |
+| Tank (medium) | 2.0 × 6.0 m | 600 kg | 5,400 kg of fuel |
+| Tank (wide) | 4.0 × 4.0 m | 800 kg | 7,200 kg of fuel |
+| Nose cone | 2.0 × 2.0 m | 100 kg | inert — caps a stack |
 | Kestrel engine | 2.0 × 1.5 m | 300 kg | 120 kN, Isp 250 s sea level / 285 s vacuum, 5° gimbal |
+| Saker engine | 3.0 × 2.0 m | 450 kg | 180 kN, Isp 260 s sea level / 305 s vacuum, 4° gimbal |
+| Condor engine | 4.0 × 3.0 m | 700 kg | 300 kN, Isp 270 s sea level / 315 s vacuum, 3° gimbal |
 | Separator | 2.0 × 0.5 m | 100 kg | 4,000 N·s separation impulse |
 | RCS block | 2.0 × 0.5 m | 80 kg | 4 nozzles, 500 N each |
 
