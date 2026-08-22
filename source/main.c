@@ -345,6 +345,14 @@ int main(void)
 			if (editor && editorWantsTitle())
 				break;
 
+			// LAUNCH (P15): the builder's other request, honoured by the SAME break —
+			// without this the flag rose and nothing ever left the scene. One frame
+			// later, like QUIT above, so the tapped frame still draws. By now the save
+			// behind the flag has COMPLETED (editor.c arms it from craftStorePoll), so
+			// the world about to init loads exactly the craft that was on the canvas.
+			if (editor && editorWantsLaunch())
+				break;
+
 			// 13.x. SELECT opens the pause menu in flight too — it is the same menu START
 			// opens, offered on a second key because START's legend ("pauses") is not
 			// discoverable and a player looking for settings should not have to know it.
@@ -815,9 +823,19 @@ int main(void)
 			// this title, and the jump fires when the process exits. So ending the loop
 			// IS the relaunch. Looping back to the title instead would keep the player on
 			// the old build with a new one sitting installed on the card.
+			if (pick == TITLE_FLY)
+				screenExitBottomTarget();   // flight's bottom is a console again
 			scene = (pick == TITLE_FLY)   ? SCENE_WORLD
 			      : (pick == TITLE_BUILD) ? SCENE_EDITOR
 			                              : -1;
+		} else if (editor && editorWantsLaunch()) {
+			// LAUNCH (P15): the editor completed the save that puts THIS craft on the
+			// card, so hand control straight to the flight world instead of back to the
+			// title. fromTitle keeps its value: a title-reached editor comes back to the
+			// title on START in flight, exactly as TITLE_FLY does; a chord-booted
+			// measurement editor has no stylus and never raises the request.
+			screenExitBottomTarget();   // same restore: console before telemetry prints
+			scene = SCENE_WORLD;
 		} else {
 			scene = fromTitle ? SCENE_TITLE : -1;
 		}

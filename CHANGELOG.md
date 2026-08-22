@@ -6,6 +6,40 @@ All notable changes to APSIS. Format loosely follows
 
 ## [Unreleased]
 
+### Added
+
+- **LAUNCH button in the builder** (top-right of the bottom screen): tap it and the
+  craft on the canvas is saved to the active slot and flown immediately — no detour
+  through the title. The scene hands over only when the save has COMPLETED, because
+  worldInit reads the file back from SD; a failed save refuses to fly rather than
+  launching the previous build, and an empty canvas saves header-only, which reads
+  back as no craft — so LAUNCH from a blank canvas flies the demo stack on the pad.
+  The handover lands on the drawn launchpad: the pad geometry and the spawn plant
+  share one PAD_ANGLE constant, the slab's top face is exactly the surface the
+  physics plants on, and the camera opens a ~100 m window framing rocket, slab and
+  service tower.
+
+### Fixed
+
+- **Saves failed with the amber toast on any card without `sdmc:/apsis/worlds/`.**
+  The write-retry paths in craftstore.c and worldstore.c only ever re-created
+  `sdmc:/apsis` after a failed fopen, but since 13.x every save lives two levels
+  deeper at `worlds/wN/`, and 3DS mkdir does not create parents. slotsCreate and
+  slotsMigrateLegacy had the same single-level mkdir, so migration itself silently
+  did nothing on those cards. All four now go through one `slotsEnsureDir()` that
+  builds root, parent and slot in order; proven end-to-end in Azahar on a card
+  where no worlds/ tree existed (LAUNCH tap → directories created → save OK →
+  flight world).
+- **Flight's telemetry console rendered as noise after any visit to the builder or
+  title.** screenInitBottomTarget turns the bottom screen into a C3D render target
+  and re-enables double buffering, but nothing ever undid it: consoleInit's cached
+  framebuffer pointer went stale, printf wrote into memory nobody scans out (the
+  confetti half of the panel) while C3D kept presenting the last editor frame
+  (the frozen-UI other half). New `screenExitBottomTarget()` is the symmetric undo —
+  target deleted, single-buffered, console format restored and consoleInit re-run so
+  the cached pointer is current. main.c calls it on both world entries (TITLE_FLY
+  and LAUNCH), which also repairs FLY-from-title, broken the same way since 1.1.0.
+
 ## [1.4.0] - 2026-08-22
 
 ### Added

@@ -48,6 +48,12 @@ void editorExit(void);
 // the scene down. A request, not an exit — same contract as world.c's worldWantsExit.
 bool editorWantsTitle(void);
 
+// LAUNCH (P15). True only once the LAUNCH button's save has COMPLETED — worldInit loads
+// sdmc craft.txt fresh, so the request must not rise while that worker is still writing.
+// Same request contract as editorWantsTitle: main.c tears this scene down and starts
+// the flight world, which flies what was just saved.
+bool editorWantsLaunch(void);
+
 // How many categories the browser's rail is showing — the distinct `category` values
 // data/parts.txt declares, in rail order, empty ones dropped. Read at init, not typed
 // here: a part added to the data file appears in its category without this file changing.

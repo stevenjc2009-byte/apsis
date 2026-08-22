@@ -190,6 +190,24 @@ static const struct { const char *id; const char *label; } CATS[] = {
 #define ZOOM_BTN_GLYPH   6.0f    // half-length of the +/− bars
 #define ZOOM_BTN_GLYPH_T 1.0f    // half-thickness of them
 
+// LAUNCH (P15). The button that flies what is on the canvas, top-right of the bottom
+// screen — the one corner nothing else claims (zoom cluster owns bottom-right above
+// the ground band, staging panel the left gutter, toast bar the other corner).
+//
+// It is a REQUEST, not a scene switch: main.c owns the loop and no scene may tear the
+// shader/atlas down mid-frame (scene/editor.h), so tapping LAUNCH does what L always
+// did — craftStoreBeginSave, worker, toast — and only when the save COMPLETES does
+// s_wantLaunch rise for main.c to hand control to the world. That order is load-bearing:
+// worldInit loads sdmc craft.txt fresh (world.c), so launching before the worker finished
+// would fly the PREVIOUS build; and the save's own 13.1 semantics (world.sav deleted on
+// save) are exactly "fly the rocket I am looking at". An empty canvas is NOT an
+// error: it saves header-only, which reads back as no save, so LAUNCH flies the
+// demo stack the world scene has always shown with an empty card. Only a genuinely
+// busy worker (save/load already running) refuses, with the amber toast.
+#define LAUNCH_W      78.0f
+#define LAUNCH_H      28.0f
+#define LAUNCH_MARGIN  6.0f
+
 // How far inside the screen the DATUM may be pushed while panning. 16 px is a
 // thumb-width of the datum still visibly on-screen at any zoom.
 #define ZOOM_PAN_MARGIN 16.0f
@@ -658,6 +676,12 @@ static bool s_menuOpen;
 static int  s_menuSel;
 static bool s_wantTitle;
 
+// LAUNCH (P15) state. s_launchPending spans the save-worker window (tap → CRAFTSTORE_OK);
+// only completion promotes it to the request main.c reads. A failed save drops it —
+// flying a stale craft because SD hiccuped would be worse than not flying.
+static bool s_wantLaunch;
+static bool s_launchPending;
+
 #define SELMENU_COUNT 4
 #define SELMENU_X     60.0f
 #define SELMENU_W    200.0f
@@ -764,6 +788,12 @@ static void emit(int wrote) { s_used += (unsigned)wrote; }
 
 bool editorInit(void)
 {
+	// LAUNCH (P15): statics outlive the scene — a title→build return inside one
+	// process re-enters here with the last flight's flags still set, and a stale
+	// s_wantLaunch would re-launch the moment main.c looked at it.
+	s_wantLaunch    = false;
+	s_launchPending = false;
+
 	// 1.0.1. The shader belongs to screen.c and outlives every scene — see screenShader
 	// in gfx/screen.h for the Old 3DS crash that came of each scene owning its own.
 	s_locProjection =
@@ -890,6 +920,11 @@ unsigned editorCanvasSkips(void) { return screenBottomSkips(); }
 
 bool editorWantsTitle(void) { return s_wantTitle; }
 
+// LAUNCH (P15): read by main.c after editorExit, same contract as editorWantsTitle —
+// a request, not an exit. True only once the save that guarantees worldInit loads
+// THIS craft has completed.
+bool editorWantsLaunch(void) { return s_wantLaunch; }
+
 // ---------------------------------------------------------------------------
 // Input — 7.2
 // ---------------------------------------------------------------------------
@@ -988,6 +1023,19 @@ static int zoomButtonHit(float tx, float ty)
 	if (gy >= minus_y0 && gy <= minus_y1)
 		return -1;
 	return 0;
+}
+
+// LAUNCH (P15): pen inside the button's touch-space rect? The rect is DEFINED in
+// touch space (top-left origin, like the SELECT menu rows) because it is placed from
+// the screen corner, not relative to canvas geometry — no flip needed here, unlike
+// the zoom buttons above.
+static bool launchButtonHit(float tx, float ty)
+{
+	const float x1 = (float)APSIS_BOT_W - LAUNCH_MARGIN;
+	const float x0 = x1 - LAUNCH_W;
+	const float y0 = LAUNCH_MARGIN;
+	const float y1 = y0 + LAUNCH_H;
+	return tx >= x0 && tx <= x1 && ty >= y0 && ty <= y1;
 }
 
 // Which join the ghost would take, recomputed from scratch every frame the pen moves.
@@ -1156,6 +1204,29 @@ void editorUpdate(float dt)
 			// nothing to the craft from here — linking stays on A, one key, one intent.
 			s_stageRow = row;
 			audioPlay(AUDIO_SND_UI_TICK);
+		} else if (launchButtonHit(tx, ty)) {
+			// LAUNCH (P15): canvas chrome, answered before anything the craft owns —
+			// the same priority tier as the staging rows and the zoom cluster, for the
+			// same reason: a control must answer even when a part could sit under it.
+			//
+			// It is L's save path verbatim — begin the worker now, and only its
+			// COMPLETION (in the poll block below) raises s_wantLaunch, because
+			// worldInit reads the file back from SD: launching on press would fly the
+			// previous build. AN EMPTY CANVAS IS NOT AN ERROR: it saves header-only,
+			// which craftStoreLoad reads back as "no save" — so the world scene does
+			// what it has always done with no craft on the card and flies the demo
+			// stack. The button never dead-ends. Only a genuinely busy worker (save/
+			// load already running) refuses, with the amber toast.
+			audioPlay(AUDIO_SND_UI_TICK);
+			if (craftStoreBusy()) {
+				toast(false);
+			} else if (craftStoreBeginSave(&s_craft)) {
+				s_ioLoading = false;
+				toastBusy();
+				s_launchPending = true;
+			} else {
+				toast(false);
+			}
 		} else {
 			// GESTURES (P4): the zoom cluster is canvas CHROME, checked before anything
 			// the craft owns — the same priority the staging panel's rows get above, for
@@ -1478,6 +1549,8 @@ void editorUpdate(float dt)
 				stagesSync();
 			}
 			toast(r == CRAFTSTORE_OK);
+			if (r != CRAFTSTORE_OK)
+				s_launchPending = false;   // LAUNCH (P15): a failed save never flies
 			// On COMPLETION and not on the keypress, because that is when the player finds
 			// out whether it worked — the press only starts a worker. Nothing is played on a
 			// failure: BRANDING.md allows the UI two sounds and neither of them means "no",
@@ -1507,6 +1580,16 @@ void editorUpdate(float dt)
 				// 2026-08-19.
 				if (!s_ioLoading)
 					worldStoreDelete();
+
+				// LAUNCH (P15): the save this button started is now ON THE CARD, and
+				// 13.1 above has cleared any stale flight — this is the earliest frame
+				// on which worldInit is guaranteed to load the craft that is on screen.
+				// Raise the request; main.c breaks the scene at the top of the next
+				// frame, exactly as it does for QUIT TO TITLE.
+				if (s_launchPending && !s_ioLoading) {
+					s_launchPending = false;
+					s_wantLaunch    = true;
+				}
 			}
 		}
 	}
@@ -2149,6 +2232,49 @@ static void drawConfirmPrompt(void)
 	}
 }
 
+// ---------------------------------------------------------------------------
+// LAUNCH (P15) drawing.
+//
+// The PANEL goes in the atlas-bound chrome span like every other button-sized
+// control (uiDrawRect, touch-space rect, same fill/outline pairing as the
+// SELECT menu rows so all of this scene's tap targets read as one family).
+// The LABEL is font geometry — a second texture — so it rides its OWN span with
+// its own textBind, exactly as the overwrite confirmation above does; see that
+// function's note for why one bind per contiguous run is a rule and not a taste.
+// ---------------------------------------------------------------------------
+static void drawLaunchButton(void)
+{
+	UiRect r;
+	r.x = (float)APSIS_BOT_W - LAUNCH_MARGIN - LAUNCH_W;
+	r.y = LAUNCH_MARGIN;
+	r.w = LAUNCH_W;
+	r.h = LAUNCH_H;
+
+	emit(uiDrawRect(&r, APSIS_BOT_H, 0.024f, 0.039f, 0.078f, 0.94f,
+	                &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+	emit(uiDrawOutline(&r, 2.0f, APSIS_BOT_H,
+	                   0.541f, 0.573f, 0.620f, 1.0f,
+	                   &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+}
+
+// The label half — called from its own textBind'd span in editorDraw.
+static void drawLaunchLabel(void)
+{
+	static const char *const label = "LAUNCH";
+	const float scale = 1.0f;
+
+	// Centred INSIDE the button rect: centre x is BOT_W - MARGIN - W/2, and the y
+	// band uses the same centring rule as the SELECT menu's rows ((row.h - glyph
+	// height) / 2 below the row top).
+	const float cx  = (float)APSIS_BOT_W - LAUNCH_MARGIN - LAUNCH_W * 0.5f;
+	const float ty  = LAUNCH_MARGIN + (LAUNCH_H - textHeight(scale)) * 0.5f;
+
+	s_used += textDraw(label, cx - textWidth(label, scale) * 0.5f, ty,
+	                   scale, APSIS_BOT_H,
+	                   0.910f, 0.941f, 1.000f, 1.0f,
+	                   &s_vbo[s_used], (int)(MAX_VERTS - s_used));
+}
+
 // The part under the pen, drawn where it would LAND rather than where the pen is.
 //
 // The jump to the snapped position is the feedback — it is the only thing on screen that
@@ -2525,6 +2651,7 @@ void editorDraw(void)
 		// GESTURES (P4): canvas chrome after the craft — a dragged part slides under
 		// it, exactly as under the staging panel above.
 		drawZoomControls();
+		drawLaunchButton();   // LAUNCH (P15): panel + outline, atlas span like the zooms
 		drawSelection();
 		drawGhost();
 		const unsigned toastFirst = s_used;
@@ -2555,6 +2682,20 @@ void editorDraw(void)
 		}
 
 		s_canvasVerts = (int)canvasCount;
+
+		// LAUNCH (P15): the button's LABEL is font geometry — a different texture
+		// from the atlas span above — so it draws as its own one-bind run, same rule
+		// as the overwrite confirmation below.
+		{
+			const unsigned lf = s_used;
+			drawLaunchLabel();
+			const unsigned lc = s_used - lf;
+			if (lc > 0) {
+				textBind();
+				C3D_DrawArrays(GPU_TRIANGLES, lf, lc);
+				metricsCountDraw(lc, APSIS_BOT_W * APSIS_BOT_H);
+			}
+		}
 
 		// Recorded only where the drawing really happened, so a frame that was owed a
 		// redraw and somehow did not get one cannot mark itself clean.
