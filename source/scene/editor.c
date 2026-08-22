@@ -17,6 +17,7 @@
 #include "gfx/partdraw.h"
 #include "sim/camera.h"
 #include "sim/craft.h"
+#include "sim/mechanics.h"   // LEG PREVIEW (P14): MECH_LEG_REACH / MECH_LEG_SPREAD
 #include "sim/placement.h"
 #include "sim/part.h"
 #include "sim/stagelist.h"
@@ -255,9 +256,18 @@ static const struct { const char *id; const char *label; } CATS[] = {
 // the next power of two. 4096 vertices is 80 KB of linear memory, which the heap this
 // scene allocates from does not notice.
 //
-// 12.3 adds one more term below, kept SEPARATE from the 4096 above rather than folded
-// in — see the comment on CONFIRM_MAX_VERTS for why.
-#define MAX_VERTS_ATLAS 4096
+// 12.3 adds one more term below, kept SEPARATE from MAX_VERTS_ATLAS above rather than
+// folded in — see the comment on CONFIRM_MAX_VERTS for why.
+//
+// LEG PREVIEW (P14) RE-COUNTS THE SUM once more: every placed leg part now emits its
+// deployed-pose ghost beside the packed sprite — two struts and two foot pads, four
+// quads, six vertices each, the same shape the flight scene draws (LEG DEPLOY block in
+// scene/world.c) — so the worst case grows by CRAFT_PART_MAX x 24 = 3,840 for a craft
+// that is nothing but legs. 2,382 + 3,840 = **6,222**, over what 4096 holds, so the
+// budget moves to the next power of two: 8192 vertices is 160 KB of linear memory,
+// which the heap this scene allocates from still does not notice. A craft of all legs
+// is absurd; a budget that silently assumes it never happens is worse.
+#define MAX_VERTS_ATLAS 8192
 
 // 12.3 — THE OVERWRITE CONFIRMATION PROMPT.
 //
@@ -1736,6 +1746,164 @@ static void drawParts(void)
 	emit(s_placedVerts);
 }
 
+// ---------------------------------------------------------------------------
+// LEG PREVIEW (P14) — what the gear WILL look like, drawn beside what it IS.
+//
+// A packed legs_small sprite says nothing about what the part is FOR: its whole working
+// geometry hangs BELOW itself, and none of it exists in the atlas cell. The flight
+// scene draws deployed gear as flat ATLAS_WHITE geometry (the LEG DEPLOY block in
+// scene/world.c) scaled by the live animation fraction; this block draws THE SAME POSE
+// at f = 1 — full extension — ghosted at 35% alpha under every PLACED leg part, so the
+// builder can see where the feet will reach before committing to the mount.
+//
+// ONE POSE, TWO SCENES. The feet sit at
+//
+//     (+-MECH_LEG_SPREAD * half_w, hull bottom - MECH_LEG_REACH)
+//
+// part-local metres — exactly the f == 1 case of the flight emitter, from the same two
+// constants in sim/mechanics.h and the same hull bbox scan. If the two ever disagree
+// about where a foot lands, one of them has stopped describing the gear.
+//
+// WHY 35%: the same alpha drawParts already uses for a part being carried. The pose is
+// a PROMISE, not hardware — full opacity would read as geometry welded to the rocket,
+// and invisible-but-there would be no preview at all.
+//
+// UNLIT AND UNANIMATED on purpose: nothing is flying in here, so there is no fraction
+// to animate and no day-night to answer to — the parts beside it are drawn at their own
+// colours with no lighting either.
+// ---------------------------------------------------------------------------
+
+#define LEG_PREVIEW_ALPHA 0.35f
+
+// Strut half-thickness and pad half-sizes, metres — the SAME values the flight emitter
+// uses (LEG_STRUT_T / LEG_PAD_* in scene/world.c), because a preview that draws the
+// gear a different shape than flight will is a lie about hardware.
+#define LEG_PREVIEW_STRUT_T   0.06f
+#define LEG_PREVIEW_PAD_HALF  0.25f
+#define LEG_PREVIEW_PAD_HALF_T 0.06f
+
+// Hull shade / Hull dark, BRANDING.md — the SAME mechanism tones the flight emitter
+// uses (LEG_STRUT_* / LEG_PAD_* in scene/world.c); kept as literals here because the
+// ghost legitimately may diverge from the flight look without touching the sim.
+#define LEG_PREVIEW_STRUT_R 0.541f
+#define LEG_PREVIEW_STRUT_G 0.573f
+#define LEG_PREVIEW_STRUT_B 0.620f
+#define LEG_PREVIEW_PAD_R   0.227f
+#define LEG_PREVIEW_PAD_G   0.251f
+#define LEG_PREVIEW_PAD_B   0.286f
+
+static void legPreviewQuad(const float x[4], const float y[4], u32 col)
+{
+	if (s_used + 6 > MAX_VERTS_ATLAS)
+		return;   // whole quads only — half a strut is a fault, not a thinner strut
+
+	float u0, v0, u1, v1;
+	atlasCellUV(ATLAS_WHITE, &u0, &v0, &u1, &v1);
+
+	push(x[0], y[0], u0, v1, col);
+	push(x[1], y[1], u1, v1, col);
+	push(x[2], y[2], u1, v0, col);
+
+	push(x[0], y[0], u0, v1, col);
+	push(x[2], y[2], u1, v0, col);
+	push(x[3], y[3], u0, v0, col);
+}
+
+// A bar of half-thickness t between two PART-LOCAL points, carried through the mount
+// transform and the canvas mapping. Offsetting in metres BEFORE mapping is exact —
+// canvasCraftToScreenAt is linear — and keeps the thickness in the units the strut
+// lives in, so the preview matches flight at every zoom.
+static void legPreviewBar(vec2 o, float pr, vec2 a, vec2 b_, float t, u32 col)
+{
+	const vec2  a_c  = v2Add(o, v2Rot(a, pr));
+	const vec2  b_c  = v2Add(o, v2Rot(b_, pr));
+	const vec2  dvec = v2Sub(b_c, a_c);
+	const float len  = v2Len(dvec);
+	if (!(len > 0.0f))
+		return;
+
+	const float ppm = canvasPpm();
+	const float inv = 1.0f / len;
+	const vec2  n   = v2(-dvec.y * inv * t * ppm, dvec.x * inv * t * ppm);
+
+	float x[4], y[4];
+	canvasCraftToScreenAt(ppm, s_viewX, s_viewY, a_c.x, a_c.y, &x[0], &y[0]);
+	x[0] += n.x;  y[0] += n.y;
+	canvasCraftToScreenAt(ppm, s_viewX, s_viewY, b_c.x, b_c.y, &x[1], &y[1]);
+	x[1] += n.x;  y[1] += n.y;
+	canvasCraftToScreenAt(ppm, s_viewX, s_viewY, b_c.x, b_c.y, &x[2], &y[2]);
+	x[2] -= n.x;  y[2] -= n.y;
+	canvasCraftToScreenAt(ppm, s_viewX, s_viewY, a_c.x, a_c.y, &x[3], &y[3]);
+	x[3] -= n.x;  y[3] -= n.y;
+	legPreviewQuad(x, y, col);
+}
+
+// An axis-aligned PART-LOCAL rectangle through the mount transform — the pads' shape.
+static void legPreviewRect(vec2 o, float pr,
+                           float px0, float py0, float px1, float py1, u32 col)
+{
+	const float ppm = canvasPpm();
+	const vec2 c0 = v2Add(o, v2Rot(v2(px0, py0), pr));
+	const vec2 c1 = v2Add(o, v2Rot(v2(px1, py0), pr));
+	const vec2 c2 = v2Add(o, v2Rot(v2(px1, py1), pr));
+	const vec2 c3 = v2Add(o, v2Rot(v2(px0, py1), pr));
+
+	float x[4], y[4];
+	canvasCraftToScreenAt(ppm, s_viewX, s_viewY, c0.x, c0.y, &x[0], &y[0]);
+	canvasCraftToScreenAt(ppm, s_viewX, s_viewY, c1.x, c1.y, &x[1], &y[1]);
+	canvasCraftToScreenAt(ppm, s_viewX, s_viewY, c2.x, c2.y, &x[2], &y[2]);
+	canvasCraftToScreenAt(ppm, s_viewX, s_viewY, c3.x, c3.y, &x[3], &y[3]);
+	legPreviewQuad(x, y, col);
+}
+
+static void drawLegPreviews(void)
+{
+	const u32 strut_col = vertexPackRGBA(LEG_PREVIEW_STRUT_R, LEG_PREVIEW_STRUT_G,
+	                                     LEG_PREVIEW_STRUT_B, LEG_PREVIEW_ALPHA);
+	const u32 pad_col   = vertexPackRGBA(LEG_PREVIEW_PAD_R, LEG_PREVIEW_PAD_G,
+	                                     LEG_PREVIEW_PAD_B, LEG_PREVIEW_ALPHA);
+
+	for (int i = 0; i < s_craft.count; i++) {
+		const Part *p = &s_parts.part[s_craft.part[i].part];
+		if (!partIsLeg(p))
+			continue;
+
+		const vec2  o  = s_craft.part[i].offset;
+		const float pr = s_craft.part[i].rot;
+
+		// The hinge line: the part's hull bottom edge, bounding-boxed exactly as the
+		// flight emitter boxes it.
+		float x0 = 0.0f, x1 = 0.0f, yb = 0.0f;
+		for (int k = 0; k < p->hull_count; k++) {
+			const vec2 h = p->hull[k];
+			if (k == 0 || h.y < yb) yb = h.y;
+			if (k == 0 || h.x < x0) x0 = h.x;
+			if (k == 0 || h.x > x1) x1 = h.x;
+		}
+		const float bc     = 0.5f * (x0 + x1);
+		const float spread = 0.5f * (x1 - x0) * MECH_LEG_SPREAD;
+
+		const vec2 hinge_l = v2(x0, yb);
+		const vec2 hinge_r = v2(x1, yb);
+		const vec2 foot_l  = v2(bc - spread, yb - MECH_LEG_REACH);
+		const vec2 foot_r  = v2(bc + spread, yb - MECH_LEG_REACH);
+
+		legPreviewBar(o, pr, hinge_l, foot_l,
+		              LEG_PREVIEW_STRUT_T, strut_col);
+		legPreviewBar(o, pr, hinge_r, foot_r,
+		              LEG_PREVIEW_STRUT_T, strut_col);
+
+		legPreviewRect(o, pr,
+		               foot_l.x - LEG_PREVIEW_PAD_HALF, foot_l.y - LEG_PREVIEW_PAD_HALF_T,
+		               foot_l.x + LEG_PREVIEW_PAD_HALF, foot_l.y + LEG_PREVIEW_PAD_HALF_T,
+		               pad_col);
+		legPreviewRect(o, pr,
+		               foot_r.x - LEG_PREVIEW_PAD_HALF, foot_r.y - LEG_PREVIEW_PAD_HALF_T,
+		               foot_r.x + LEG_PREVIEW_PAD_HALF, foot_r.y + LEG_PREVIEW_PAD_HALF_T,
+		               pad_col);
+	}
+}
+
 // A box round the selected part. Four bars and not a frame primitive, for the same reason
 // the grid is bars: the PICA200 has no line primitive at all (gfx/screen.h).
 //
@@ -2347,6 +2515,10 @@ void editorDraw(void)
 		const unsigned canvasFirst = s_used;
 		drawCanvas();
 		drawParts();
+		// LEG PREVIEW (P14): deployed-pose ghosts ride the SAME span and bind as the
+		// placed parts they annotate — drawn after them, so a ghost overlaps its own
+		// sprite's bottom edge instead of sliding under it.
+		drawLegPreviews();
 		const unsigned stageFirst = s_used;
 		drawStages();
 		s_stageVerts = (int)(s_used - stageFirst);

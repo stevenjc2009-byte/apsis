@@ -261,6 +261,99 @@ static void test_leg_settles(void)
 	CHECK_NEAR_F("velocity fully arrested", v, 0.0f, 0.02f);
 }
 
+// -------------------------------------------------------------------------------
+// LEG DEPLOY (P14): the extension fraction's animation
+// -------------------------------------------------------------------------------
+
+static void test_leg_step(void)
+{
+	const float dt          = 1.0f / 60.0f;
+	const float cruise_step = MECH_LEG_RATE * dt;   // 1.5/60 = 0.025 of travel, exactly
+
+	// Outside the ease band the strut simply cruises: one substep buys RATE*dt of
+	// travel, deploying or retracting alike — folding is the same mechanism backwards,
+	// so the speeds must agree. Both starts are mid-travel so neither is inside the
+	// band (a retract from 0.1 would be — it is already near its stop).
+	CHECK_NEAR_F("deploying cruises at RATE per second",
+	             mechLegStep(0.50f, true, dt) - 0.50f, cruise_step, 0.000001f);
+	CHECK_NEAR_F("retracting cruises at the same speed",
+	             0.50f - mechLegStep(0.50f, false, dt), cruise_step, 0.000001f);
+
+	// And a retract that STARTS inside the band is eased exactly like the deploy case
+	// below: at remain = 0.10 one substep buys RATE * sqrt(0.10/EASE) * dt = 0.015811.
+	CHECK_NEAR_F("an early retract is eased too (hand-computed)",
+	             0.10f - mechLegStep(0.10f, false, dt),
+	             MECH_LEG_RATE * dt * sqrtf(0.10f / MECH_LEG_EASE), 0.000001f);
+
+	// The EASE-OUT, pinned as the physics story it tells rather than as a curve someone
+	// liked: inside the band the speed is uniform deceleration to zero AT the stop,
+	// v(remain) = RATE * sqrt(remain/EASE). At remain = 0.10 that is
+	// 1.5 * sqrt(0.10/0.25) = 0.9487 fractions/s, so one substep buys 0.015811.
+	const float late_a = mechLegStep(0.90f, true, dt);
+	CHECK_NEAR_F("ease is constant deceleration (hand-computed)",
+	             late_a - 0.90f,
+	             MECH_LEG_RATE * dt * sqrtf(0.10f / MECH_LEG_EASE), 0.000001f);
+
+	// ...and because that speed falls monotonically in the remaining distance,
+	// consecutive steps INSIDE the band each buy strictly less than the one before.
+	const float late_b = mechLegStep(late_a, true, dt);
+	const float late_c = mechLegStep(late_b, true, dt);
+	CHECK_TRUE("deltas shrink near the end",
+	           (late_b - late_a) < (late_a - 0.90f)
+	           && (late_c - late_b) < (late_b - late_a));
+
+	// Arrival. Hand-computed total: cruise covers 1 - EASE at RATE (30 substeps) and
+	// braking covers EASE under constant deceleration to zero (2*EASE/RATE analytic =
+	// another 20), so (1+EASE)/RATE = 0.833 s — 50 substeps at 60 Hz, plus at most the
+	// one frame the final snap lands in and a little float dust. A floor matters too:
+	// an implementation that snaps instantly would pass any ceiling-only check.
+	float f = 0.0f;
+	int   frames = 0;
+	while (f < 1.0f && frames < 400) {
+		f = mechLegStep(f, true, dt);
+		frames++;
+	}
+	CHECK_TRUE("deployment reaches EXACTLY 1.0", f == 1.0f);
+	CHECK_TRUE("arrival lands in the expected window", frames >= 45 && frames <= 53);
+
+	// Retracting mirrors deploying frame for frame: same rate, same ease, same window.
+	float r = 1.0f;
+	int   rframes = 0;
+	while (r > 0.0f && rframes < 400) {
+		r = mechLegStep(r, false, dt);
+		rframes++;
+	}
+	CHECK_TRUE("retract reaches EXACTLY 0.0", r == 0.0f);
+	CHECK_TRUE("retract timing mirrors deploy", rframes >= 45 && rframes <= 53);
+
+	// Never outside [0..1], whatever dt does. A warp frame hands craftBodyStep dt of
+	// whole seconds, and a slow-motion host run may feed 1/240ths; every combination of
+	// start fraction and target must stay inside the range the renderer scales with.
+	static const float dts[] = { 1.0f / 240.0f, dt, 0.05f, 0.5f, 3.0f };
+	bool in_range = true;
+	for (int ti = 0; ti < (int)(sizeof(dts) / sizeof(dts[0])); ti++) {
+		for (float s = 0.0f; s <= 1.0001f; s += 0.037f) {
+			float up   = s;
+			float down = s;
+			for (int k = 0; k < 64; k++) {
+				up   = mechLegStep(up, true,  dts[ti]);
+				down = mechLegStep(down, false, dts[ti]);
+				if (!(up >= 0.0f && up <= 1.0f)) in_range = false;
+				if (!(down >= 0.0f && down <= 1.0f)) in_range = false;
+			}
+		}
+	}
+	CHECK_TRUE("the fraction never leaves [0..1]", in_range);
+
+	// Holding: at either end stop the step is an exact no-Op however long dt is — this
+	// is what lets the draw path compare against literal 0/1 and skip geometry.
+	CHECK_NEAR_F("holds at deployed", mechLegStep(1.0f, true, 2.0f), 1.0f, 0.0f);
+	CHECK_NEAR_F("holds at packed", mechLegStep(0.0f, false, 2.0f), 0.0f, 0.0f);
+
+	// And a non-positive dt moves nothing — a paused frame is not a teleport.
+	CHECK_NEAR_F("zero dt is a no-op", mechLegStep(0.3f, true, 0.0f), 0.3f, 0.0f);
+}
+
 void test_mechanics(void)
 {
 	test_chute_gates();
@@ -269,4 +362,5 @@ void test_mechanics(void)
 	test_safe_speed_derivation();
 	test_leg_force();
 	test_leg_settles();
+	test_leg_step();
 }

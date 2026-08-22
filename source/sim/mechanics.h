@@ -17,10 +17,13 @@
 //
 // WHAT IS DELIBERATELY NOT HERE
 // ------------------------------
-// No canopy rendering, no per-leg visual extension, no cut-away/refail logic: a chute that
+// No canopy rendering, and no cut-away/refail logic: a chute that
 // opens stays open for the life of its body (staging a fresh split starts packed again),
 // and a leg that takes a hit has nothing to say about it — sim/damage.h already owns
 // breakage, and a second failure model is exactly the thing that file's header forbids.
+// The leg extension FRACTION (P14) is the one piece of gear state here, and it is still
+// a number rather than a drawing: this module advances it and hands it to whoever draws
+// the craft and to the one contact site in phys/craftbody.c, with no opinion about either.
 
 #pragma once
 
@@ -81,6 +84,15 @@
 // below THAT PART, which is the only geometry the part can honestly promise.
 #define MECH_LEG_REACH 0.8f
 
+// LEG DEPLOY (P14). Foot SPLAY at full extension, as a multiple of the leg part's own
+// half-width. The drawn feet land outside the hull silhouette so the deployed pose reads
+// as a splayed gear rather than as two telescoping pins, and they scale sideways with the
+// SAME fraction that drops them, so a half-folded leg slides out-and-down instead of
+// snapping open like an umbrella. Lives beside MECH_LEG_REACH because together they ARE
+// the gear's pose contract: the flight scene, the editor preview and anything after them
+// derive the feet from these two numbers plus the part's own hull, and nowhere else.
+#define MECH_LEG_SPREAD 1.4f
+
 // Spring stiffness per foot, N/m. Sized on the shipping upper assembly: data/parts.txt's
 // strength analysis calls ~7 m/s a survivable touchdown, and arresting 4300 kg arriving at
 // 7 m/s on TWO legs inside a comfortable stop distance means
@@ -100,6 +112,28 @@
 // almost four substeps wide. Damping tuned critical for the 4300 kg case would put that
 // bound UNDER one substep for the light craft and shake it apart numerically.
 #define MECH_LEG_DAMP_C 18000.0f
+
+// LEG DEPLOY (P14). Strut travel speed while deploying or retracting, in extension
+// FRACTIONS per second so it reads directly against the [0..1] fraction mechLegStep
+// advances: at 1.5/s a strut covers its full sweep in ~0.67 s of cruising. One number
+// drives both directions because folding is the same mechanism run backwards, and a gear
+// that snapped out twice as fast as it folded would be inventing an asymmetry nothing in
+// data/parts.txt declares. Slower than this reads as sluggish on a craft that may still
+// be falling while it deploys; faster starts to look like a teleport between frames.
+#define MECH_LEG_RATE 1.5f
+
+// The last slice of travel over which a leg BRAKES instead of cruising, as a fraction of
+// the sweep. Springs do not stop instantly and neither does the actuator winding them:
+// an extension that jumped from 0.9 to 1.0 between two frames would read on screen as a
+// snap and read in the physics as a foot jumping 8 cm under load in one substep. Inside
+// the band the strut decelerates UNIFORMLY to exactly zero speed AT the end stop — see
+// mechLegStep for the profile — so the whole cruise-plus-brake trip takes
+//
+//     (1 + MECH_LEG_EASE) / MECH_LEG_RATE  =  1.25/1.5  =  0.833 s
+//
+// either way. Stated as a fraction like MECH_LEG_RATE rather than in metres so the pair
+// stays meaningful if MECH_LEG_REACH ever grows.
+#define MECH_LEG_EASE 0.25f
 
 // -------------------------------------------------------------------------------
 // Parachute state machine
@@ -170,3 +204,23 @@ vec2 mechChuteDrag(const MechChuteState *cs, float full_area, vec2 vel, float rh
 // leg simply lets go. Zero penetration is zero force at any speed — the leg only exists
 // where it touches, which is what keeps the parked-craft path cheap.
 float mechLegGroundForce(float penetration_m, float closing_speed_ms);
+
+// LEG DEPLOY (P14). Advance one leg's continuous extension fraction `f` — 0.0 fully
+// packed, 1.0 fully out — by `dt` seconds toward its target, and return the new
+// fraction. PURE like everything above: no body, no part, no renderer, so the host
+// suite can drive the animation and phys/craftbody.c can advance it once per frame
+// while whoever draws the craft reads the result.
+//
+// WHY A FRACTION AND NOT THE BOOL. The legs switch is instant and the gear is not:
+// drawing from `legs_out` teleports every foot its full reach in one frame, which both
+// looks wrong and would let a foot arrive under terrain the solver never saw it cross.
+// The fraction is what turns the toggle into an animation, and its arrival is EXACT —
+// the step that would cross an end stop returns the stop itself, not a value near it —
+// so callers may compare against literal 0/1 to skip work.
+//
+// Outside MECH_LEG_EASE of the target the strut cruises at MECH_LEG_RATE; inside it,
+// speed decays with the square root of the remaining distance (constant deceleration),
+// which is the whole ease-out. A non-positive dt moves nothing — a paused frame must
+// not animate — and a fraction handed in outside [0..1] is clamped first, so a stale
+// save or a future bug gets pulled back into range rather than amplified.
+float mechLegStep(float f, bool deployed, float dt);

@@ -168,6 +168,15 @@ typedef struct {
 	vec2  leg_foot[CRAFT_PART_MAX];   // craft-local metres, one contact point per leg
 	bool  legs_out;
 
+	// LEG DEPLOY (P14). The animated twin of `legs_out`: this body's gear extension as
+	// ONE continuous fraction 0..1, advanced every frame by mechLegStep toward whatever
+	// `legs_out` commands. One fraction for the body rather than one per leg part for
+	// the reason `legs_out` is one switch — every leg is commanded together, so
+	// per-part fractions could never disagree unless a bug made them. Zero is packed,
+	// which is also what memset hands a fresh or split body, matching the chute rule:
+	// neither half of a separation inherits a canopy OR extended feet.
+	float leg_frac;
+
 	// Running totals, so a step does not re-add eighty numbers to learn what it already
 	// knew. `mass_now` and `fuel_left` are decremented by exactly the propellant the burn
 	// reported, which is the same arithmetic craftMassNow would redo from scratch;
@@ -394,12 +403,18 @@ int   craftBodyRcsBlocks(const CraftBody *cb);  // RCS parts in THIS group
 // altitude and airspeed of THIS body, right now — and returns whether a chute actually
 // opened, because a refused command is worth reporting to whoever pressed the button. It
 // is a no-op returning false on a body carrying no chute at all. The legs switch is free,
-// like the RCS one: it is read at the next substep.
+// like the RCS one: it is read at the next substep, and since LEG DEPLOY (P14) it is the
+// TARGET the animated fraction below chases rather than a pose the renderer reads raw.
 bool craftBodyDeployChute(CraftBody *cb);
 int  craftBodyChutes(const CraftBody *cb);      // chute parts in THIS group
 int  craftBodyChutePhase(const CraftBody *cb);  // MechChutePhase, as an int for the HUD
 void craftBodySetLegs(CraftBody *cb, bool out);
 bool craftBodyLegsOn(const CraftBody *cb);
+
+// LEG DEPLOY (P14). The body's current gear extension fraction, 0 packed to 1 deployed,
+// mid-animation in between. This is what the flight draw scales the struts and pads by
+// and nothing else may invent its own copy of the number.
+float craftBodyLegFraction(const CraftBody *cb);
 
 // Angular velocity, radians per second, positive counter-clockwise. Straight off the body:
 // the number the player is trying to null when they steer.

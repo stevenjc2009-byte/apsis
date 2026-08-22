@@ -87,3 +87,43 @@ float mechLegGroundForce(float penetration_m, float closing_speed_ms)
 	              + MECH_LEG_DAMP_C * closing_speed_ms;
 	return f > 0.0f ? f : 0.0f;
 }
+
+// -------------------------------------------------------------------------------
+// LEG DEPLOY (P14): the extension fraction
+// -------------------------------------------------------------------------------
+
+float mechLegStep(float f, bool deployed, float dt)
+{
+	// Pull a fraction that arrived from outside [0..1] back inside BEFORE moving it:
+	// everything below reasons in remaining distance, and a negative or oversized start
+	// would otherwise be carried further out of range by its own cruise step.
+	if (f < 0.0f) f = 0.0f;
+	if (f > 1.0f) f = 1.0f;
+
+	// A non-positive dt is a frame where time did not happen (a pause), so the strut
+	// must not either.
+	if (!(dt > 0.0f))
+		return f;
+
+	const float target = deployed ? 1.0f : 0.0f;
+	const float remain = fabsf(target - f);
+
+	// CRUISE: one dt's worth of travel at MECH_LEG_RATE. Inside the ease band this
+	// delta is then scaled by sqrt(remain/EASE) — constant DECELERATION to zero speed
+	// exactly at the stop, whose closed-form speed-at-distance is v = RATE *
+	// sqrt(remain/EASE). At the band edge the factor is 1, so cruise and brake join
+	// with no kink; at the stop the factor is 0, which is the point.
+	float d = MECH_LEG_RATE * dt;
+	if (remain < MECH_LEG_EASE)
+		d *= sqrtf(remain / MECH_LEG_EASE);
+
+	// ARRIVAL IS A BRANCH, NOT A LIMIT: any step that would cross an end stop lands ON
+	// it instead, so the fraction compares equal to literal 0/1 for the callers that
+	// gate work on it, and repeated steps at the stop are exact no-ops forever. This is
+	// also what bounds the easing's tail — a pure exponential fade would creep towards
+	// its target forever and never let the draw path skip.
+	if (d >= remain)
+		return target;
+
+	return f + (deployed ? d : -d);
+}

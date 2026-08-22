@@ -186,6 +186,14 @@
 // part of the ground's strip.
 #define PAD_MAX_VERTS (10 * 6)
 
+// LEG DEPLOY (P14). Two struts and two foot pads — four quads, six vertices each, 24
+// per extended leg. Sized against CRAFT_PART_MAX, not MAX_PARTS, because s_craft
+// already holds every flown body's parts in one CRAFT_PART_MAX array and legs cannot
+// outnumber parts; the emitter below viewport-culls per leg, so this is the absolute
+// ceiling and not the common frame. Emitted into the SAME span as the parts, which is
+// why it needs its own term here rather than hiding inside PART_MAX_VERTS's budget.
+#define LEG_DEPLOY_MAX_VERTS (24 * CRAFT_PART_MAX)
+
 // 10.7. The tutorial's one line, in the 10.5 font: at most TUT_TEXT_MAX glyphs, six
 // vertices each. A separate term rather than folded into the +6 because it is drawn from a
 // DIFFERENT texture (gfx/text.h) and therefore in its own span — a reader working out why
@@ -296,6 +304,7 @@
 
 #define MAX_VERTS (2 * MAX_RUNGS + STAR_MAX_VERTS + NEARSTAR_MAX_VERTS \
                    + PART_MAX_VERTS + PLUME_MAX_VERTS + PLASMA_MAX_VERTS \
+                   + LEG_DEPLOY_MAX_VERTS \
                    + TRAJ_MAX_VERTS + NODE_MAX_VERTS + MAP_MAX_VERTS \
                    + PAD_MAX_VERTS \
                    + TUT_MAX_VERTS + MARKER_LABEL_MAX_VERTS \
@@ -4378,6 +4387,206 @@ static void padEmit(void)
 	        1.0f, 0.604f, 0.235f);
 }
 
+// ---------------------------------------------------------------------------
+// LEG DEPLOY (P14) — the landing gear, DRAWN.
+//
+// Until now a leg part was only its sprite: the SELECT+X chord flipped a bool the
+// renderer never saw, so a "deployed" lander looked exactly like a packed one and
+// MECH_LEG_REACH existed only inside the solver. This block gives every extended leg
+// real geometry — two struts from its hull-bottom corners down to splayed feet, one pad
+// under each foot — scaled by craftBodyLegFraction's animated fraction, so the gear is
+// SEEN to run out over ~0.83 s (mechanics.h's cruise-plus-brake arithmetic) instead of
+// teleporting between frames.
+//
+// ONE POSE CONTRACT, THREE CONSUMERS. The feet sit at
+//
+//     (+-MECH_LEG_SPREAD * half_w * f, hull bottom - MECH_LEG_REACH * f)
+//
+// part-local metres, with f the same fraction phys/craftbody.c slides its contact point
+// by: at f == 1 the drawn pads sit exactly where the spring-damper pushes, and at any
+// other f the contact depth matches what is on screen because BOTH come from the one
+// fraction. The editor preview (scene/editor.c) derives the identical full-extension
+// pose from the same two constants — the numbers live in mechanics.h precisely so the
+// three cannot drift apart.
+//
+// WHY GEOMETRY AND NOT A SECOND SPRITE: the pose is CONTINUOUS in f, and sprites are
+// not — an atlas frame per animation step would cost art, VRAM and a pop per step for
+// less fidelity than six flat quads. Flat ATLAS_WHITE quads are also this file's proven
+// idiom for untextured structure (the LAUNCHPAD block above), needing no new texture:
+// BRANDING.md's greys exist as vertex colours already.
+//
+// COLOUR. Struts take Hull shade (#8A929E) and pads Hull dark (#3A4049): mechanism
+// tones off the SAME ramp as the hull they hang from, dark enough to read against both
+// sky and tank without becoming the hazard amber this palette reserves for things that
+// separate or explode. NOT day-night multiplied, unlike the terrain below them — the
+// part sprites beside them are unlit too, and gear that dimmed while its rocket did not
+// would be the wrong kind of honest.
+//
+// CULL AND BUDGET. One viewportAccepts circle per leg, radius from its own reach and
+// splay, rejects the whole pose before a single projection; LEG_DEPLOY_MAX_VERTS above
+// carries the absolute ceiling of that in the buffer sum.
+// ---------------------------------------------------------------------------
+
+#define LEG_STRUT_T     0.06f   // strut half-thickness, metres
+#define LEG_PAD_HALF_W  0.25f   // foot pad half-width, metres
+#define LEG_PAD_HALF_T  0.06f   // foot pad half-thickness, metres
+
+// Hull shade / Hull dark, BRANDING.md — see COLOUR above.
+#define LEG_STRUT_R     0.541f
+#define LEG_STRUT_G     0.573f
+#define LEG_STRUT_B     0.620f
+#define LEG_PAD_R       0.227f
+#define LEG_PAD_G       0.251f
+#define LEG_PAD_B       0.286f
+
+// Craft-space metres to renderer screen pixels for body b's draw transform — the same
+// floating-origin shape partdraw.c runs: subtract the camera ONCE in double, rotate the
+// craft-space point by the body angle, project.
+static void legProject(const vec2 *local, float rot, vec2 craft_pt,
+                       float *sx, float *sy)
+{
+	const vec2 rel = v2Add(*local, v2Rot(craft_pt, rot));
+	const vec2 c   = cameraProject(&s_cam, rel);
+	*sx = toScreenX(c.x);
+	*sy = toScreenY(c.y);
+}
+
+// Four projected corners out as one white-cell quad. Whole quads only: if the buffer
+// cannot take all six vertices, it takes none, because three vertices of a strut is not
+// a thinner strut but a rendering fault. Same rule partDrawBuild states with its own max.
+static void legPushQuad(const float x[4], const float y[4],
+                        float r, float g, float b)
+{
+	if (s_used + 6 > MAX_VERTS)
+		return;
+
+	float u0, v0, u1, v1;
+	atlasCellUV(ATLAS_WHITE, &u0, &v0, &u1, &v1);
+
+	push(x[0], y[0], u0, v1, r, g, b, 1.0f);
+	push(x[1], y[1], u1, v1, r, g, b, 1.0f);
+	push(x[2], y[2], u1, v0, r, g, b, 1.0f);
+
+	push(x[0], y[0], u0, v1, r, g, b, 1.0f);
+	push(x[2], y[2], u1, v0, r, g, b, 1.0f);
+	push(x[3], y[3], u0, v0, r, g, b, 1.0f);
+}
+
+// A bar of half-thickness t between two craft-space points — padBar's idea, rebuilt in
+// craft space because the perpendicular belongs to the METRES the strut lives in, not to
+// the pixels it lands on (projection is linear, so offsetting before projecting is the
+// same quad either way — but only one of those orders survives a future camera change).
+static void legBar(const vec2 *local, float rot,
+                   vec2 a, vec2 b_, float t, float r, float g, float bl)
+{
+	const vec2  dvec = v2Sub(b_, a);
+	const float len  = v2Len(dvec);
+	if (!(len > 0.0f))
+		return;   // a zero-length strut is a point, and no primitive draws points
+
+	// The left-hand perpendicular of the strut axis, scaled to half-thickness: the
+	// two offsets below are what turn a line into the quad a PICA200 can fill.
+	const float inv = 1.0f / len;
+	const vec2  n   = v2(-dvec.y * inv * t, dvec.x * inv * t);
+
+	float x[4], y[4];
+	legProject(local, rot, v2Add(a, n), &x[0], &y[0]);
+	legProject(local, rot, v2Add(b_, n), &x[1], &y[1]);
+	legProject(local, rot, v2Sub(b_, n), &x[2], &y[2]);
+	legProject(local, rot, v2Sub(a, n), &x[3], &y[3]);
+	legPushQuad(x, y, r, g, bl);
+}
+
+// An axis-aligned PART-LOCAL rectangle — a foot pad's shape — carried through the
+// part's mount transform and projected. The corners go out BL, BR, TR, TL to match
+// legPushQuad's triangle order.
+static void legRect(const vec2 *local, float rot, vec2 o, float pr,
+                    float px0, float py0, float px1, float py1,
+                    float r, float g, float b)
+{
+	float x[4], y[4];
+	legProject(local, rot, v2Add(o, v2Rot(v2(px0, py0), pr)), &x[0], &y[0]);
+	legProject(local, rot, v2Add(o, v2Rot(v2(px1, py0), pr)), &x[1], &y[1]);
+	legProject(local, rot, v2Add(o, v2Rot(v2(px1, py1), pr)), &x[2], &y[2]);
+	legProject(local, rot, v2Add(o, v2Rot(v2(px0, py1), pr)), &x[3], &y[3]);
+	legPushQuad(x, y, r, g, b);
+}
+
+// Every extended leg on body b, appended into the parts' span. Called from the parts
+// loop in worldDraw, which has already gate-kept the body at MAP_LOD_FULL — gear is a
+// detail of the hull it hangs from, exactly the argument the plume block makes.
+static void legEmit(int b)
+{
+	const CraftBody *cb = &s_body[b];
+	if (cb->leg_frac <= 0.0f)
+		return;   // fully packed: zero geometry, zero projections, the parked-craft path
+
+	const wvec2 d     = wvSub(s_bodyOrigin[b], s_cam.pos);
+	const vec2  local = v2((float)d.x, (float)d.y);
+	const float rot   = s_bodyRot[b];
+	const float fr    = cb->leg_frac;
+
+	for (int l = 0; l < cb->legs; l++) {
+		const int   i  = cb->leg[l];
+		const Part *p  = &s_parts.part[s_ship.part[i].part];
+		const vec2  o  = s_ship.part[i].offset;
+		const float pr = s_ship.part[i].rot;
+
+		// The hinge line is the part's own hull BOTTOM EDGE — taken from the same hull
+		// the physics welds with, bounding-boxed so any convex shape the art pipeline
+		// ships still produces two corners and a centre line.
+		float x0 = 0.0f, x1 = 0.0f, yb = 0.0f;
+		for (int k = 0; k < p->hull_count; k++) {
+			const vec2 h = p->hull[k];
+			if (k == 0 || h.y < yb) yb = h.y;
+			if (k == 0 || h.x < x0) x0 = h.x;
+			if (k == 0 || h.x > x1) x1 = h.x;
+		}
+		const float bc     = 0.5f * (x0 + x1);
+		const float spread = 0.5f * (x1 - x0) * MECH_LEG_SPREAD * fr;
+		const float drop   = MECH_LEG_REACH * fr;
+
+		// Pose, part-local metres: struts run corner-to-foot, pads sit centred ON the
+		// foot so the contact depth is visibly the thing touching.
+		const vec2 hinge_l = v2(x0, yb);
+		const vec2 hinge_r = v2(x1, yb);
+		const vec2 foot_l  = v2(bc - spread, yb - drop);
+		const vec2 foot_r  = v2(bc + spread, yb - drop);
+
+		// Whole-pose cull: one circle round everything this leg could emit, before any
+		// vertex exists. hypot(splay, drop) covers the farthest corner from the pose
+		// centre; the addenda cover pad and strut thickness past it. The test runs in
+		// CAMERA pixels about the screen centre — exactly what partDrawBuild hands
+		// viewportAccepts — not in the flipped screen space the quads below land in.
+		const float r_m = sqrtf(spread * spread + drop * drop)
+		                + LEG_PAD_HALF_W + LEG_PAD_HALF_T + LEG_STRUT_T;
+		const vec2 ccentre = v2Add(o, v2Rot(v2(bc, yb - drop * 0.5f), pr));
+		const vec2 ccam    = cameraProject(&s_cam,
+		                                   v2Add(local, v2Rot(ccentre, rot)));
+		if (!viewportAccepts(ccam, (float)((double)r_m / s_cam.mpp),
+		                     APSIS_TOP_W, APSIS_TOP_H))
+			continue;
+
+		legBar(&local, rot, v2Add(o, v2Rot(hinge_l, pr)),
+		       v2Add(o, v2Rot(foot_l, pr)),
+		       LEG_STRUT_T, LEG_STRUT_R, LEG_STRUT_G, LEG_STRUT_B);
+		legBar(&local, rot, v2Add(o, v2Rot(hinge_r, pr)),
+		       v2Add(o, v2Rot(foot_r, pr)),
+		       LEG_STRUT_T, LEG_STRUT_R, LEG_STRUT_G, LEG_STRUT_B);
+
+		// Pads last, on top of their own struts: there is no depth buffer, so the
+		// order IS the layering and each foot should read as one piece of hardware.
+		legRect(&local, rot, o, pr,
+		        foot_l.x - LEG_PAD_HALF_W, foot_l.y - LEG_PAD_HALF_T,
+		        foot_l.x + LEG_PAD_HALF_W, foot_l.y + LEG_PAD_HALF_T,
+		        LEG_PAD_R, LEG_PAD_G, LEG_PAD_B);
+		legRect(&local, rot, o, pr,
+		        foot_r.x - LEG_PAD_HALF_W, foot_r.y - LEG_PAD_HALF_T,
+		        foot_r.x + LEG_PAD_HALF_W, foot_r.y + LEG_PAD_HALF_T,
+		        LEG_PAD_R, LEG_PAD_G, LEG_PAD_B);
+	}
+}
+
 void worldDraw(void)
 {
 	C3D_BindProgram(screenShader());
@@ -4872,6 +5081,12 @@ void worldDraw(void)
 			                            &s_cam, APSIS_TOP_W, APSIS_TOP_H,
 			                            &s_vbo[s_used], (int)(MAX_VERTS - s_used));
 			s_used += (unsigned)n;
+
+			// LEG DEPLOY (P14): drawn gear rides the SAME span as the sprites it
+			// hangs from — one texture, one draw call, C19 untouched. The loop's own
+			// MAP_LOD_FULL gate above already did the body-level cull; legEmit culls
+			// per leg from here.
+			legEmit(b);
 		}
 
 		// The proxies, IN THE SAME RUN as the parts. They come from the same atlas cell, so

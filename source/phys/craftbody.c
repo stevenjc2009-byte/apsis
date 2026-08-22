@@ -679,7 +679,9 @@ static void applyFields(CraftBody *cb)
 	// drag's own guard applied to the COMBINED figure — a canopy opening at speed is
 	// quadratic in v exactly like the hull is, and the NaN it could produce is identical.
 	//
-	// THE LEGS are one spring-damper foot per deployed leg, pushed straight up the local
+	// THE LEGS are one spring-damper foot per extended leg (LEG DEPLOY (P14): extended
+	// means the animated fraction is non-zero, so a leg mid-fold still pushes), pushed
+	// straight up the local
 	// radial wherever a foot sits below the terrain — the same terrainRadiusAt sample at
 	// the point's own bearing that craftBodyGroundClearance uses, taken per FOOT rather
 	// than once for the lowest vertex. Applied at the foot, so a splayed gear rights the
@@ -707,9 +709,25 @@ static void applyFields(CraftBody *cb)
 		}
 	}
 
-	if (cb->legs_out) {
+	// LEG DEPLOY (P14). The gate is the ANIMATED fraction, not the switch: a leg that
+	// is half-way through folding is still half-way out and still pushes. Only the
+	// fully-packed pose skips this block, which keeps the parked-craft path cheap.
+	if (cb->leg_frac > 0.0f) {
 		for (int l = 0; l < cb->legs; l++) {
-			const vec2 rw = v2Rot(cb->leg_foot[l], a);   // origin -> foot, physics frame
+			// The contact point RIDES THE ANIMATION. `leg_foot` caches the FULLY
+			// deployed foot, static for the life of the body; the live foot is the
+			// hinge — the same point at frac 0 — slid back out along the part's own
+			// axis by frac of the reach. The hinge is recovered here instead of a
+			// third cached array because it is one subtract off numbers already in
+			// hand, for the one leg that is actually touching ground.
+			const CraftPart *cp = &cb->craft->part[cb->leg[l]];
+			const vec2 axis  = v2Rot(v2(0.0f, -1.0f), cp->rot);
+			const vec2 mount = v2Sub(cb->leg_foot[l],
+			                         v2Scale(axis, MECH_LEG_REACH));
+			const vec2 foot  = v2Add(mount,
+			                         v2Scale(axis, MECH_LEG_REACH * cb->leg_frac));
+
+			const vec2 rw = v2Rot(foot, a);   // origin -> foot, physics frame
 			const wvec2 fp = physFrameToWorld(&cb->frame, v2Add(v2(x, y), rw));
 
 			const double fr = wvLen(fp);
@@ -734,7 +752,7 @@ static void applyFields(CraftBody *cb)
 				// drag force above makes, run the other way.
 				const vec2 fup = v2Rot(up, -a);
 				b2cBodyApplyForceLocal(cb->body, fup.x * fleg, fup.y * fleg,
-				                       cb->leg_foot[l].x, cb->leg_foot[l].y, false);
+				                       foot.x, foot.y, false);
 			}
 		}
 	}
@@ -820,6 +838,13 @@ void craftBodyStep(CraftBody *cb, float dt)
 	// and sim/rails.h's rule is that rails bodies hold their state until handed back.
 	mechChuteUpdate(&cb->chute_state, dt);
 
+	// LEG DEPLOY (P14). The gear fraction rides the SAME tick, for the same reasons:
+	// it is a clock about the airframe rather than about solver iterations, and a rails
+	// body holds its pose until handed back — a craft that folded its legs and warped
+	// away must not finish folding invisibly. The ease constants live in mechanics.h;
+	// this line is only the advance.
+	cb->leg_frac = mechLegStep(cb->leg_frac, cb->legs_out, dt);
+
 	// 3. Fixed timestep with a leftover accumulator. See craftbody.h.
 	const float fuel_before = cb->fuel_left;
 	cb->accum += dt;
@@ -903,6 +928,8 @@ int  craftBodyChutes(const CraftBody *cb)     { return cb->chutes; }
 int  craftBodyChutePhase(const CraftBody *cb) { return (int)cb->chute_state.phase; }
 void craftBodySetLegs(CraftBody *cb, bool out){ cb->legs_out = out; }
 bool craftBodyLegsOn(const CraftBody *cb)     { return cb->legs_out; }
+// LEG DEPLOY (P14). The animated fraction the flight draw scales its geometry by.
+float craftBodyLegFraction(const CraftBody *cb) { return cb->leg_frac; }
 
 float craftBodySteer(const CraftBody *cb)        { return cb->steer; }
 bool  craftBodyRcsOn(const CraftBody *cb)        { return cb->rcs_on; }
