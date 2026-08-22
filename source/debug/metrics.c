@@ -268,6 +268,13 @@ unsigned metricsLayerVerts(MetricsLayer layer)
 	return s_layerVertsShown[layer];
 }
 
+// The latched window means, handed to draw sites outside the console. Read-only
+// views over exactly what metricsPrint prints — no second accumulation to keep
+// in step, so the overlay and the readout can never disagree.
+float metricsFps(void)     { return s_fps; }
+float metricsFrameMs(void) { return s_meanMs; }
+float metricsWorkMs(void)  { return s_workMs; }
+
 const char *metricsLayerName(MetricsLayer layer)
 {
 	if (layer >= MET_LAYER_COUNT)

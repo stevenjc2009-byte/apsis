@@ -24,6 +24,7 @@
 #include "parts_txt.h"
 #include "phys/craftbody.h"
 #include "scene/craftstore.h"
+#include "scene/config.h"
 #include "scene/worldstore.h"
 #include "sim/atmosphere.h"
 #include "sim/bodies.h"
@@ -214,6 +215,11 @@
 #define TUT_PANEL_ALPHA   0.85f
 #define TUT_PANEL_VERTS   6
 
+// 14.x. The metrics overlay's line pitch, from TUT_TEXT_Y to its second line.
+// One glyph cell is 8 px tall at scale 1; 12 px leaves four clear between the
+// lines, the same rhythm two console rows of text read at.
+#define MET_LINE_STEP     12.0f
+
 // 12.3. THE PAUSE MENU — the fix for "there is no way to save without leaving".
 //
 // It is on START, and START used to quit outright (main.c). That is not a control being
@@ -230,13 +236,21 @@
 // the term is here anyway because a vertex budget that relies on two features never
 // coinciding is one refactor away from being wrong.
 #define PAUSE_TEXT_MAX    28
-#define PAUSE_LINES       5
+// Title + one row per PAUSE_COUNT entry + the settings line while it is open +
+// the hint. One entry per possible PauseLine — a count below that is a stack
+// write past the array the first time the menu gains a row.
+#define PAUSE_LINES       8
 #define PAUSE_MAX_VERTS   (PAUSE_TEXT_MAX * 6 * 2 * PAUSE_LINES)
 
-#define PAUSE_COUNT       3
+// Five rows now: the metrics toggle joined the two settings rows. TOP moved up
+// from 104 so the fifth row ends where the fourth used to — its glyph ink
+// stops just above the hint at PAUSE_HINT_Y, and the open settings line still
+// lands at TOP + STEP*5 = 208, exactly where it sat with four rows. The step
+// itself is untouched, so the rows read exactly as densely as they always did.
+#define PAUSE_COUNT       5
 #define PAUSE_TITLE_Y     52.0f
 #define PAUSE_TITLE_SCALE 2
-#define PAUSE_TOP_Y       104.0f
+#define PAUSE_TOP_Y       78.0f
 #define PAUSE_STEP_Y      26.0f
 #define PAUSE_SCALE       2
 #define PAUSE_HINT_Y      198.0f
@@ -375,6 +389,11 @@ static bool s_savedOk;      // what that confirmation says — the write's real 
 // rocket into the most pieces, which is the run they most want back.
 _Static_assert(WORLD_BODY_MAX <= WORLDSAVE_BODY_MAX,
                "the debris budget outgrew the save format - raise WORLDSAVE_BODY_MAX");
+
+// FREE PLACEMENT. The editor refuses to make more groups than flight can build bodies for,
+// so every island is launchable. This is the check that stops the two numbers drifting.
+_Static_assert(CRAFT_GROUP_MAX <= WORLD_BODY_MAX,
+               "the editor can build more islands than flight has bodies for");
 
 // 8.6. Whether this build reads and writes sdmc:/apsis/world.sav at all.
 //
@@ -1891,6 +1910,27 @@ static bool buildFreshWorld(void)
 		s_heatBreak[i] = false;
 	}
 
+	// FREE PLACEMENT. Islands the editor left detached are their own welded groups, and
+	// each one launches as its own body beside the rocket — craftBodySplit continues
+	// body 0's motion, which on the pad is rest, so an island spawns where it was built
+	// and settles under gravity exactly like a separated booster. The editor's group cap
+	// (static assert above) guarantees every island finds a body slot.
+	for (int g = 1; g < CRAFT_GROUP_MAX && s_bodyCount < WORLD_BODY_MAX; g++) {
+		if (craftGroupCount(&s_ship, g) < 1)
+			continue;
+		if (!craftBodySplit(&s_body[s_bodyCount], &s_body[0], g))
+			return false;
+
+		s_bodyAge[s_bodyCount]   = s_bodySeq++;
+		s_rails[s_bodyCount].on  = false;
+		s_landed[s_bodyCount]    = (LandingState){ 0 };   // airborne until it settles
+		s_heat[s_bodyCount]      = heatInherit(&s_heat[0]);   // cold: nothing has flown yet
+		s_heatBreak[s_bodyCount] = false;
+		s_bodyOrigin[s_bodyCount] = craftBodyOrigin(&s_body[s_bodyCount]);
+		s_bodyRot[s_bodyCount]    = craftBodyDrawRot(&s_body[s_bodyCount]);
+		s_bodyCount++;
+	}
+
 	// 6.4. Real time, and it stays there until the player asks otherwise. A scene that
 	// started warped would advance the clock before the first frame had been drawn.
 	s_warpLevel = 0;
@@ -3083,14 +3123,24 @@ static bool handOffSOI(void)
 	return true;
 }
 
-// 12.3. The three rows, in the order a paused player wants them: the one that costs
-// nothing first, the one that writes to the card second, and the one that ends the flight
-// last — so a mis-aimed press lands on RESUME and not on QUIT.
+// 12.3. The rows, in the order a paused player wants them: the one that costs
+// nothing first, the one that writes to the card second, then the two settings —
+// sound, and the frame-time overlay — and the one that ends the flight last, so a
+// mis-aimed press lands on RESUME and not on QUIT.
+// OPTIONS opens the sound row below (13.x); it is a toggle, not a sub-menu.
+// METRICS is the same shape of thing: A flips configMetrics() and the overlay
+// over the live scene is the feedback, so there is nothing to open beneath it.
 static const char *const s_pauseRow[PAUSE_COUNT] = {
 	"RESUME",
 	"SAVE",
+	"OPTIONS",
+	"METRICS",
 	"QUIT TO TITLE",
 };
+
+// True while the pause menu is showing its settings row — the sound volume, adjusted
+// with LEFT/RIGHT. The menu stays open under it; there is no second screen to get lost in.
+static bool s_pauseOpts;
 
 // One drawn line of the menu. A table rather than five hand-written textDraw pairs so the
 // shadow pass and the text pass cannot drift apart — they read the same x, y and scale.
@@ -3115,10 +3165,22 @@ static void pauseUpdate(void)
 	if (step)
 		s_pauseSel = (s_pauseSel + step + PAUSE_COUNT) % PAUSE_COUNT;
 
+	// 13.x. The settings row. LEFT/RIGHT step the master volume by a tenth while it is
+	// open; each change applies to the mixer that frame and is written to config.txt.
+	if (s_pauseOpts && s_pauseSel == 2) {
+		const int vol = ((down & (KEY_RIGHT | KEY_CSTICK_RIGHT | KEY_CPAD_RIGHT)) ? 1 : 0) -
+		                ((down & (KEY_LEFT  | KEY_CSTICK_LEFT  | KEY_CPAD_LEFT))  ? 1 : 0);
+		if (vol != 0) {
+			configSetVolume(configVolume() + 0.1f * (float)vol);
+			audioPlay(AUDIO_SND_UI_TICK);
+		}
+	}
+
 	// B resumes as well as RESUME does. A menu you can only leave by finding the right row
 	// is a menu a player opens by accident and then has to think about.
 	if (down & KEY_B) {
 		s_paused = false;
+		s_pauseOpts = false;
 		return;
 	}
 
@@ -3128,6 +3190,7 @@ static void pauseUpdate(void)
 	switch (s_pauseSel) {
 	case 0:
 		s_paused = false;
+		s_pauseOpts = false;
 		break;
 
 	case 1:
@@ -3145,6 +3208,21 @@ static void pauseUpdate(void)
 		s_savedFlash = PAUSE_SAVED_FRAMES;
 		break;
 
+	case 2:
+		// OPTIONS toggles the settings row. Nothing else on the menu moves while it is
+		// open — the rows stay put so the highlight never jumps under the player's thumb.
+		s_pauseOpts = !s_pauseOpts;
+		audioPlay(AUDIO_SND_UI_TICK);
+		break;
+
+	case 3:
+		// METRICS, the OPTIONS row's sibling: one press, one flipped bit in
+		// config.txt. The tick is the acknowledgement — the overlay itself only
+		// shows over the live scene.
+		configSetMetrics(!configMetrics());
+		audioPlay(AUDIO_SND_UI_TICK);
+		break;
+
 	default:
 		// A request, not an exit. See s_wantExit.
 		s_wantExit = true;
@@ -3154,8 +3232,9 @@ static void pauseUpdate(void)
 
 void worldPauseOpen(void)
 {
-	s_paused    = true;
-	s_pauseSel  = 0;
+	s_paused     = true;
+	s_pauseSel   = 0;
+	s_pauseOpts  = false;
 	s_savedFlash = 0;
 }
 
@@ -3318,10 +3397,14 @@ void worldUpdate(float dt)
 			                      translating ? (float)pad_x : 0.0f,
 			                      translating ? (float)pad_y : 0.0f);
 
-		// Y toggles the whole system, edge-triggered — held at 60 Hz it would flicker on and
-		// off thirty times a second. Off by default (craftBodyInit memsets), so a craft with
-		// RCS blocks does not start burning them the first time the player nudges the pad.
-		if (act && (hidKeysDown() & KEY_Y))
+		// 13.x. Y is TIME WARP UP now — SELECT, its old key, opens the pause menu (main.c).
+		// The RCS toggle moves to the SELECT+Y chord: hold SELECT, tap Y. It stays
+		// edge-triggered for the same reason as before, and the chord cannot misfire while
+		// warping because warp-up reads Y only when SELECT is NOT held.
+		//
+		// C-stick up also steps warp up, for the New 3DS's extra stick; the Old 3DS has no
+		// C-stick, which is why Y carries the binding rather than relying on it.
+		if (act && (hidKeysHeld() & KEY_SELECT) && (hidKeysDown() & KEY_Y))
 			craftBodySetRcs(act, !craftBodyRcsOn(act));
 
 		// 6.4. TIME WARP, decided before the clock moves.
@@ -3334,14 +3417,16 @@ void worldUpdate(float dt)
 		//
 		// SELECT steps up and B steps down, both edge-triggered. Every other control is
 		// taken: the circle pad pans, X is the translate modifier, L and R zoom, the D-pad
-		// is throttle and steering, A stages, Y toggles RCS and START exits. B and SELECT
-		// were what was left. Edge-triggered because held at 60 Hz either one would run the
-		// whole nine-step ladder in under a sixth of a second.
+		// is throttle and steering, A stages, Y warps up (SELECT+Y toggles RCS) and START
+		// pauses. B and the C-stick were what was left. Edge-triggered because held at
+		// 60 Hz either one would run the whole nine-step ladder in under a sixth of a second.
 		const WarpLimit lim = warpLimitNow(dt);
 		s_warpMax = warpMaxLevel(&lim);
 
 		const u32 warpDown = hidKeysDown();
-		if (warpDown & KEY_SELECT)
+		if ((warpDown & KEY_Y) && !(hidKeysHeld() & KEY_SELECT))
+			s_warpLevel = warpStep(s_warpLevel, +1, &lim);
+		if (warpDown & KEY_CSTICK_UP)
 			s_warpLevel = warpStep(s_warpLevel, +1, &lim);
 		if (warpDown & KEY_B)
 			s_warpLevel = warpStep(s_warpLevel, -1, &lim);
@@ -3921,6 +4006,13 @@ void worldDraw(void)
 				continue;
 			if (s_plumeLen[b] <= 0)
 				continue;
+			// 14.x. The particles switch. config.txt's plumes line is the one graphics
+			// toggle that buys back real fill rate, and the gate sits HERE rather than
+			// inside gfx/plumedraw.c because plumedraw is geometry with no opinions —
+			// the editor may yet want it for preview flames. A gated body emits nothing
+			// and s_plumeVerts reads zero, which is the truth about the frame.
+			if (!configParticles())
+				continue;
 			const int n = plumeDrawBuild(&s_plume[s_plumeFirst[b]], s_plumeLen[b],
 			                             craftBodyThrottle(&s_body[b]),
 			                             craftBodyDensity(&s_body[b]),
@@ -4118,7 +4210,9 @@ void worldDraw(void)
 		// 12.3. The pause menu REPLACES the tutorial line rather than sharing the screen
 		// with it. Both are prompts, both are drawn in the same font, and a first-launch
 		// player who opens the menu would otherwise be reading two of them at once.
-		const char *tut = s_paused ? NULL : tutorialText(&s_tut);
+		// The metrics overlay (below) suppresses it for the same reason: it lives in
+		// exactly this slot while it is on.
+		const char *tut = (s_paused || configMetrics()) ? NULL : tutorialText(&s_tut);
 
 		// 1.0.1. THE BACKING PANEL, and it goes out BEFORE the font is bound.
 		//
@@ -4181,6 +4275,45 @@ void worldDraw(void)
 			         * (unsigned)(TUT_TEXT_SCALE * TUT_TEXT_SCALE);
 		}
 
+		// 14.x. THE METRICS OVERLAY. Two lines in the tutorial's slot, top-left, when
+		// config.txt's metrics switch is on — the readout of debug/metrics.c without
+		// claiming the bottom-screen console for it. It draws whether or not the game
+		// is paused so flipping METRICS in the pause menu shows its effect behind the
+		// menu immediately.
+		//
+		// The figures are the latched window means (see metrics.h) rather than a
+		// per-frame reading: a number that changes every frame cannot be read and its
+		// own drawing would be part of what it reports. Both lines ride THIS span, so
+		// they cost no extra font bind — one more reason to draw them here and not as
+		// their own pass after the submit below.
+		if (configMetrics()) {
+			char met[2][32];
+
+			snprintf(met[0], sizeof met[0],
+			         "FPS %5.2f  FRAME %5.2fMS", (double)metricsFps(),
+			         (double)metricsFrameMs());
+			snprintf(met[1], sizeof met[1],
+			         "WORK %5.2fMS", (double)metricsWorkMs());
+
+			for (int i = 0; i < 2; i++) {
+				const float my = TUT_TEXT_Y + MET_LINE_STEP * (float)i;
+				// Shadow first, text over it — the tutorial pass above, verbatim,
+				// including its colours: STAR on VOID (BRANDING.md).
+				s_used += (unsigned)textDraw(met[i],
+				                             TUT_TEXT_X + TUT_SHADOW_DX,
+				                             my + TUT_SHADOW_DY,
+				                             TUT_TEXT_SCALE, APSIS_TOP_H,
+				                             0.024f, 0.039f, 0.078f, 0.70f,
+				                             &s_vbo[s_used], (int)(MAX_VERTS - s_used));
+				s_used += (unsigned)textDraw(met[i], TUT_TEXT_X, my,
+				                             TUT_TEXT_SCALE, APSIS_TOP_H,
+				                             0.910f, 0.941f, 1.000f, 1.0f,
+				                             &s_vbo[s_used], (int)(MAX_VERTS - s_used));
+				cells += ((s_used - tutFirst) / 6)
+				         * (unsigned)(TUT_TEXT_SCALE * TUT_TEXT_SCALE);
+			}
+		}
+
 		// 12.3. THE PAUSE MENU. Centred, shadowed the same way and for the same measured
 		// reason: a near-white glyph on the daytime sky has almost no edge, and the menu can
 		// be opened at any altitude, over any terrain, in daylight or in shadow.
@@ -4209,6 +4342,22 @@ void worldDraw(void)
 				line[nline].r     = on ? 0.910f : 0.541f;   // STAR / SHADE, BRANDING.md
 				line[nline].g     = on ? 0.941f : 0.573f;
 				line[nline].b     = on ? 1.000f : 0.620f;
+				nline++;
+			}
+
+			// 13.x. The settings row, under the menu while it is open. The volume as a
+			// count out of ten — a bar would need the atlas sheet, and this span is one
+			// font bind on purpose (see the note above).
+			if (s_pauseOpts) {
+				char snd[40];
+				snprintf(snd, sizeof snd, "SOUND %d OF 10   LEFT/RIGHT",
+				         (int)(configVolume() * 10.0f + 0.5f));
+				line[nline].s     = snd;
+				line[nline].y     = PAUSE_TOP_Y + PAUSE_STEP_Y * (float)PAUSE_COUNT;
+				line[nline].scale = PAUSE_HINT_SCALE;
+				line[nline].r     = 0.247f;   // ORBIT
+				line[nline].g     = 0.816f;
+				line[nline].b     = 0.788f;
 				nline++;
 			}
 

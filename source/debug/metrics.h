@@ -79,6 +79,16 @@ void metricsCountDraw(unsigned verts, unsigned pixels);
 unsigned metricsLayerPixels(MetricsLayer layer);
 unsigned metricsLayerVerts(MetricsLayer layer);
 
+// The three top-line figures of the readout — fps, mean wall frame ms and mean
+// work ms — for draw sites that want the numbers WITHOUT the bottom-screen
+// console (the in-flight overlay). They are the same latched window means
+// metricsPrint shows, refreshed once per METRICS_WINDOW frames: a per-frame
+// figure would both flicker unreadably and make the instrument cost part of
+// what it measures.
+float metricsFps(void);
+float metricsFrameMs(void);
+float metricsWorkMs(void);
+
 // Lower-case layer name for console/CSV headers, e.g. "terrain".
 const char *metricsLayerName(MetricsLayer layer);
 
