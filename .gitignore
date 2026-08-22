@@ -20,6 +20,11 @@ apsis.bnr
 # in RELEASE-NOTES.md and PLAN.md.
 shots-*/
 
+# Transient probes, throwaway runners and synthetic fixtures. Scratch work is
+# either promoted into tests/ or tools/ with a commit of its own, or it does not
+# belong in the history.
+scratchpad/
+
 # The frame-time CSV the instrument writes, if a run is done inside the tree.
 *.csv
 
