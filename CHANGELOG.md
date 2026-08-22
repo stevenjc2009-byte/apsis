@@ -6,6 +6,181 @@ All notable changes to APSIS. Format loosely follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-08-22
+
+### Added
+
+- **Build-canvas zoom and pan (P4), plus browser part labels.** The build canvas
+  can now be zoomed (6–24 px per metre, √2 per tap) with a two-button cluster on
+  its bottom-right edge, and panned by dragging empty canvas when no part is
+  picked up — a gesture that previously did nothing, so no existing placement,
+  move or detach path changed. Two-finger pinch is deliberately absent: the 3DS
+  touch panel is resistive and single-touch, so any "pinch" would be theatre.
+  The live view is one new datum-pixel pair — `s_viewX`/`s_viewY` in `scene/editor.c`
+  — threaded through additive `canvasTouchToCraftAt` / `canvasCraftToScreenAt`
+  helpers in `sim/canvasmap.{c,h}`; `s_cam.mpp` stays the only scale authority
+  (`mpp_min`/`mpp_max` widened to the P4 range) and `s_cam.pos` never moves after
+  init, because `cameraUp()` derives from it and would tilt the build as it slid —
+  pan rides `partDrawBuild`'s origin argument instead. Zoom anchors the datum, pan
+  is clamped so the datum can never leave the screen (and clears the regolith band,
+  where the grid's horizontals stop and a parked datum's own axis line would be
+  culled), snap radius stays metric at
+  every zoom, and at the home view the mapping arithmetic reduces bit-for-bit to
+  what shipped before (pinned by 16 new assertions in tests/test_canvasmap.c:
+  datum pins, exact reduction and round trips at ppm 6/12/24). The part browser's
+  grid cells gain a label band: the part name uppercased and truncated to whole
+  glyphs that fit — no ellipsis exists in the ASCII-range font sheet, and none is
+  improvised — plus a "2X4"-style size line only when both dimensions are whole
+  metres and the text fits. The labels join MAX_VERTS_ATLAS's span, so the
+  accounting was re-done with them in it: the gestures wave's worst editor frame
+  is **2,382 vertices**, and `MAX_VERTS_ATLAS` moves from 2,048 to **4,096**
+  rather than pretend a budget that had already been crossed was still standing.
+
+- **Parachutes and landing legs (P6).** Two new utility parts: `parachute_small`
+  (2.0 × 1.0 m, 60 kg, 150 m² canopy, bottom node only — nothing stacks above a
+  chute) and `legs_small` (2.0 × 0.5 m, 120 kg, each deployed foot reaches 0.8 m
+  below the part). Both declare themselves with one number each — `chute` and
+  `legs` in `data/parts.txt` — following part.h's no-kind-field rule; the physics
+  lives in new pure module `sim/mechanics.{c,h}`: a PACKED → DROGUE (quarter
+  area) → FULL state machine whose drogue holds 2.5 s before the canopy comes out,
+  and a per-foot spring-damper (320 kN/m + 18 kN·s/m, tuned near-critical for a
+  light lander at the fixed 1/60 substep) that pushes straight up the local radial.
+  Deployment is gated, not queued: below 300 km altitude (above every atmosphere
+  in bodies.c, so the airspeed gate is the real one) and strictly under 250 m/s —
+  derived from heating.h's glow-onset power budget of 6750 W/kg, which puts the
+  reference hull's own drag power past glow only near 292 m/s at sea level. Chute
+  drag folds into `craftBodyDrag`, so reentry heating sees an open canopy exactly
+  as it sees hull drag. In flight: the stage button (A) asks any packed chute on
+  the surviving body to open after a separation, SFS-style; landing legs toggle
+  on the SELECT+X chord, edge-triggered like the RCS chord beside it. Forces are
+  applied inside craftbody.c's per-substep field pass (banner-marked CHUTES/LEGS
+  (P6)), sharing the density sample, the velocity rotate and the explicit-
+  integration momentum clamp the 4.5 hull drag already pays for.
+- **Docking ports (P7).** A new utility part, `docking_port` (1.0 × 0.5 m,
+  60 kg, top and bottom nodes — it docks through either face), declaring itself
+  with one number: `dock`, metres of magnetic capture reach per face, 3.0 as
+  shipped. Two bodies dock when each has an undocked port face pointing at the
+  other, they are inside that range, and they are closing at under 1 m/s. Capture
+  is not the merge: a soft weld first bleeds the pair toward their momentum-
+  conserving common velocity with a 62.5 ms exponential (about a quarter second to
+  effectively zero, so the eye reads a magnet and not a crash) while easing the
+  remaining gap closed at up to 1 m/s, split inversely to mass; when the two are
+  nearly touching and nearly still, new pure module `sim/docking.{c,h}` renumbers
+  the smaller body's group into the larger's — never allocating an id, so eight
+  groups in use weld to seven and CRAFT_GROUP_MAX holds — and rewrites the
+  incoming section's craft-space offsets through the relative body transform, so
+  the merged hull compiles exactly where the two craft physically met. Fuel
+  crosses with the parts. The graft honours craft.h's parent-below-index rule
+  (the craftfile parser enforces it too), which is what makes every dock survive
+  its own save: undocking is simply firing the decoupler chain that separates the
+  halves, and staging cuts the seam the magnets made without learning that docks
+  exist. A pair that just undocked stays locked against instant re-capture until
+  it has drifted beyond capture range once, and those links persist in
+  `world.sav` as additive `link` lines — version unchanged, the islands
+  precedent; a pre-docking save loads exactly as before. The flight scene's whole
+  docking footprint is one banner-marked block (`// DOCKING (P7)`) after the SOI
+  hand-off plus one call per save/load/fresh-world site.
+- **A sense of place (P3).** Both scenes gained environment art, all flat
+  `ATLAS_WHITE` quads off the existing atlas — no new textures. The builder's
+  canvas now hangs in a VAB interior drawn behind its grid: one wall wash, a
+  dado rail splitting two wall tones, five girders at fixed pixel columns, a
+  roof chord, and a three-step vignette running back toward Void. The wall
+  wash, dado, girders and roof chord are Hull-family grey at alpha ≤ 0.16 and
+  the vignette is VOID itself darkening in three steps, so the grid stays the
+  loudest layer either way (11 quads / 66 vertices; with this wave's art the
+  worst editor frame re-counts to 1,922 of the 2,048-vertex budget — see the
+  zoom-and-pan entry above for the gestures recount that follows it).
+  Flight now spawns onto a concrete launch pad — flush-topped slab, deck lip,
+  centre marking — with a lattice service tower beside it: mast, back rail,
+  three cross-braces, a maintenance arm reaching over the deck and a Burn-
+   orange beacon on top. Pad geometry is authored in pad-local metres, sampled
+   against `terrainRadiusAt` per corner so it sits on the actual ground, lit by
+   the same day/night term as the terrain, and gated by one `viewportAccepts`
+   circle so frames flown anywhere else emit nothing (10 quads / 60 vertices,
+   charged to MET_LAYER_TERRAIN by true shoelace area). The mast's inner face
+   stands 18 m screen-right of the spawn datum — sixteen metres of lateral
+   clearance on the ascent line — and the pad rides `adoptPrimary` like the
+   terrain, so it marks the spawn site of whichever world is loaded.
+- **Celestial rules (P8).** Three gaps between the system map and the flight
+  model close together, all decided in new pure module `sim/celestial_rules`
+  and only executed in scene/world.c's single banner-marked block near the
+  heating logic. **The Sun kill:** bodies.h gains a class — `star`, `gas`,
+  `cloud_top` and `kill_radius` per row — and the Sun ships star-classed with
+  its kill radius at twice the photospheric radius; inside it a craft sheds
+  one join per frame through 5.3's existing break machinery (the SAME
+  `s_heatBreak` handshake a HEAT_BURNUP raises), which puts any craft
+  buildable today under half a second and the 160-slot format cap at 2.7 s —
+  the spec's "~2 s regardless of shields", delivered by reusing one
+  destruction path rather than inventing a second. Rails are released first,
+  because breakJoints skips conics and a doomed craft coasting on rails would
+  otherwise sail through its own death sentence untouched. **Gas-giant
+  pass-through:** gas-class rows have no surface to crash into — inside
+  `cloud_top` a craft takes the row atmosphere's own heavy drag through
+  craftbody.c's existing drag path, and below `kill_radius` it dies by
+  pressure ("CRUSHED IN THE ATMOSPHERE"); solid rows keep every behaviour
+  they had, and no shipping row is gas-classed yet (appending giants couples
+  to worldsave.c's BODIES_COUNT-wide mission line, so it waits for the phase
+  that owns content) — the fields are live, host-tested, and the recommended
+  Jupiter/Saturn values are written where the table will take them.
+  **Death reasons:** deaths are repeatable events, not achievements, so they
+  ride the mission log RING as tags above the achievement bit-space (0x10+,
+  one range test for the parser) via `missionLogDeath` — "SOLAR HEAT" and
+  "CRUSHED IN THE ATMOSPHERE" come from celestial_rules itself, earned[]
+  never sees them, scores never change, and a pre-P8 save loads exactly as
+  before while a death-carrying save refuses loudly on an older build (the
+  docks precedent). **Trajectory markers:** sim/trajectory.c gains pure
+  marker maths — apoapsis at nu = PI on closed conics only, periapsis at
+  nu = 0 always, and the SOI hand-off from cos(nu*) = (p/soi − 1)/e with the
+  next crossing ahead chosen in travel direction, its side decided by the
+  sign of dr/dnu — and gfx/trajdraw.c projects them into octagonal rings
+  (Orbit cyan for the apses, Burn orange for the hand-off), culled per marker
+  by the grown-rectangle test; altitude labels ("AP 142 KM") format beside
+  the rings and ride the existing font span, so no extra bind and no extra
+   draw call. Host suite 2581 → **2664 passed / 0 failed** (+83, red-checked:
+   an off-by-one on the kill boundary produced exactly the boundary failure,
+   a swapped crossing direction exactly the two crossing failures); device
+   build clean, zero warnings.
+- **Plasma shockwave and parallax starfield (P9).** Two reentry/sky effects,
+  both built so their numbers come from the models they describe rather than from
+  the drawing code. **Shock stack:** when a body crosses the glow threshold it now
+  draws three stacked translucent quads (banner `// PLASMA (P9)` in world.c, next to
+  the plume loop) stepping back along −velocity from exactly where 8.4's fireball is
+  anchored — white-hot at the nose cooling to dull orange at the tail — with every
+  offset and alpha computed in `sim/heating.{c,h}` (`heatingPlasmaOffset`,
+  `heatingPlasmaAlpha`) so there is no second threshold: the stack ignites where the
+  glow does and fades with `heatingGlow`'s same ramp. Emission is gated by
+  `configParticles()` like the plumes, because pure fill with no information in it
+  must answer to the one switch that buys fill back. **Near starfield:** the Phase-3
+  sky gains a second DEPTH (banner `// STARFIELD (P9)`): twelve brighter sprites
+  sampled from ATLAS_STAR and pushed into the SAME span as the tiled field (one bind,
+  one draw call), drifting at STAR_NEAR_PARALLAX = 0.85× the tiled layer's
+  metres-per-pixel — i.e. ~1.18 px per far-layer pixel, which is what "nearer" looks
+  like — wrapped toroidally inside the screen rectangle so all twelve are on screen by
+  construction. Layout is deterministic (fixed seed, distinct from the tile's so near
+  sprites do not sit on far stars and flicker as the pair slides apart). The Phase-3
+  "one layer, not two" decision is recorded as superseded for THIS shape only: a
+  second full-screen blend stays rejected; a bounded dozen of point sprites costs less
+  fill than one split quad of the layer below it.
+  **Budget, measured:** plasma ≤3 quads = 18 verts worst case (gated, usually zero);
+  near stars 12 × 6 = 72 verts on every flight frame by construction; total added
+  **90 verts/frame worst case against the 120 allowed**. The tiled field keeps its own
+  ≤36 claim per layer; MET_LAYER_STARS now reports up to 108 for the combined span and
+  its pixel charge carries the sprites' own bounding squares (~≤450 px) instead of
+  letting them hide under the screen charge; the plasma quads are charged into
+  MET_LAYER_HEAT beside the fireball that leads them. MAX_VERTS grows by named terms
+  PLASMA_MAX_VERTS + NEARSTAR_MAX_VERTS (~1.8 KB of linearAlloc).
+  **Host tests:** new tests/test_pfx.c (+31 checks) pins the stack geometry (zero
+  anchor offset at k = 0, exact k·STEP·radius spacing antiparallel to flow, k clamps),
+  the alpha contract (zero at glow 0, exact leading value, strict monotone fade to
+  HEAT_PLASMA_TAIL, glow clamp), and the near layer (count/cap/degenerate returns,
+  bounds, determinism, drift direction matching the tiled field,
+  near/far ratio = 1/0.85 measured against starfieldBuild's unwrapped scroll, radius
+  feed parallax on y, and one full tile-width of travel closing the torus). Suite:
+  **2682 passed / 0 failed** across every suite that links (a parallel branch's
+  canvasmap work was mid-flight without its sim function, verified via a private
+  runner identical to test_main.c minus that one suite); device build clean, zero
+  warnings.
+
 ## [1.1.0] — 2026-08-22
 
 ### Added
@@ -340,3 +515,5 @@ checks (H1–H50) that a real console still has to answer.
 [1.0.1]: https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.0.1
 [1.0.0]: https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.0.0
 [1.1.0]: https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.1.0
+[1.2.0]: https://github.com/stevenjc2009-byte/apsis/releases/tag/v1.2.0
+[Unreleased]: https://github.com/stevenjc2009-byte/apsis/compare/v1.2.0...HEAD

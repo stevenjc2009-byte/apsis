@@ -21,7 +21,7 @@
 // build offers itself an update forever.
 //
 // An empty string is not treated as 0.0.0. See versionIsSet.
-#define APSIS_VERSION "1.1.0"
+#define APSIS_VERSION "1.2.0"
 
 // Whether the line above has been filled in. Everything that prints or compares the
 // version goes through this so there is one answer to "do we know what we are".

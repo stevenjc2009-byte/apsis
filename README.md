@@ -326,4 +326,4 @@ have to take on trust.
 
 ## Changelog
 
-[CHANGELOG.md](CHANGELOG.md). This is **1.0.1**.
+[CHANGELOG.md](CHANGELOG.md). This is **1.2.0**.
