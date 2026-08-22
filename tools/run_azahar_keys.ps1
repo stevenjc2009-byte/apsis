@@ -173,7 +173,11 @@ public class ApsisKeys {
             if (GetClientRect(h, out r)) { w = r.Right - r.Left; hgt = r.Bottom - r.Top; }
             bool vis = IsWindowVisible(h);
             AllDescendants.Add(string.Format("hwnd={0} vis={1} class={2} client={3}x{4}", h, vis, cls, w, hgt));
-            if (cls == TouchChildClass) {
+            // Qt versions the class suffix: Qt6111... became Qt6110... after an
+            // Azahar update (measured 2026-08-22: render child reported class
+            // "Qt6110QWindowOwnDCIcon"). Match ANY Qt<digits>QWindowOwnDCIcon and
+            // still let the largest-area rule pick the real surface.
+            if (System.Text.RegularExpressions.Regex.IsMatch(cls, @"^Qt\d+QWindowOwnDCIcon$")) {
                 long area = (long)w * hgt;
                 Candidates.Add(string.Format("hwnd={0} client={1}x{2}", h, w, hgt));
                 if (area > bestArea) { bestArea = area; best = h; }
