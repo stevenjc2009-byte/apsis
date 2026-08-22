@@ -24,6 +24,7 @@
 #include "sim/uilayout.h"
 #include "sim/vec2.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -71,6 +72,31 @@
 #define GRID_BORDER 2.0f
 #define GRID_ICON_PAD 8.0f
 
+// GESTURES (P4) — the label band under each grid cell's icon.
+//
+// The icon keeps the top GRID_CELL - LABEL_BAND_H of the cell (uiDrawSprite centres
+// within whatever rect it is given, so shrinking the rect shrinks and re-centres the
+// art without a new layout rule), and the bottom band carries up to two lines of
+// scale-1 text: the part LABEL, then — only if it fits — its size as "2X4".
+//
+// THE TRUNCATION RULE, stated because it is a rule and not an accident: a label is
+// cut at the last WHOLE glyph that fits inside the cell with LABEL_TEXT_PAD on each
+// side, and nothing marks the cut. No ellipsis glyph exists to mark it with — the
+// font sheet is ASCII 32..126 and "…" is not in it — and spending three dots' width
+// of the budget on decoration would truncate one character earlier for no
+// information. Truncation touches the DRAWN string only; saves and the craft model
+// always see the full id.
+//
+// At scale 1 the font advances 6 px per glyph, so 58 usable px hold 9 glyphs —
+// exactly HALF TANK, which is why the cell is 66 px. DOCKING PORT (12) cuts to
+// DOCKING P; ugly at the ninth glyph, honest, and documented rather than hidden.
+//
+// The SIZE line is omitted entirely unless both dimensions are whole metres AND the
+// text fits: KESTREL is 2.0 x 1.5 m and "2X1.5" is a lie about node pitch, while a
+// truncated size would be two wrong numbers instead of none.
+#define LABEL_BAND_H   24.0f    // two 12 px font lines, floor to ceiling
+#define LABEL_TEXT_PAD  4.0f
+
 // The categories the rail knows, in display order. A category with no parts does not
 // appear; a part whose category is not listed here falls back to UTILITY (the parser's
 // default too), so data can never name a rail entry this file cannot draw.
@@ -92,6 +118,13 @@ static const struct { const char *id; const char *label; } CATS[] = {
 #define CANVAS_AXIS      2.0f    // the two through-origin lines are drawn heavier
 #define CANVAS_GROUND_Y 24.0f    // the regolith band's top edge, pixels from the bottom
 
+// LAUNCHPAD/VAB (P3): the interior backdrop's girder columns, in absolute canvas
+// pixels. Fixed numbers, deliberately NOT derived from the screen size — the interior
+// is furniture, and furniture that reflows with the display is furniture nobody drew.
+#define VAB_GIRDER_COUNT 5
+#define VAB_GIRDER_X0   40.0f
+#define VAB_GIRDER_STEP 64.0f
+
 // THE BUILD DATUM — craft-space (0,0) — and why it is NOT the ground line.
 //
 // It was, for the first 7.2 device run, and that run is what found the problem: the root
@@ -107,6 +140,58 @@ static const struct { const char *id; const char *label; } CATS[] = {
 // moved to the top one, so the reachable band is back to everything the 7.1 layout had:
 // -4.0 m below the datum and +14 m above it.
 #define CANVAS_ORIGIN_Y 48.0f
+
+// ---------------------------------------------------------------------------
+// GESTURES (P4) — zoom and pan on the build canvas.
+//
+// THE HONEST PART FIRST: two-finger pinch is IMPOSSIBLE on this hardware. The 3DS
+// touch panel is resistive and reports ONE point — libctru's touchPosition has a
+// single px/py, and two fingers on the glass average to one midpoint somewhere
+// between them (sim/camera.h's Phase 3.6 note says the same for the flight scene).
+// Any "pinch" here would be faked from one finger plus imagination, so it is not
+// built. What IS built, deliberately boring:
+//
+//   * ZOOM — a two-button cluster on the canvas' bottom-right edge (+ above −),
+//     touch only. One tap is one step of √2 in or out, clamped to
+//     CANVAS_PPM_MIN..CANVAS_PPM_MAX pixels per metre. A ratio per step rather
+//     than a fixed step because the same argument camera.c makes for its exp()
+//     zoom applies at editor scale too: equal RATIOS feel equal, equal steps pile
+//     up at one end of the range. Three taps from CANVAS_PPM reach either clamp.
+//   * PAN — pen-down on empty canvas with NO part armed (s_selPart < 0) drags the
+//     view instead of doing nothing. Content follows the finger. A tap is a pan of
+//     zero pixels and changes nothing; an armed part still places exactly as
+//     before; grabbing a placed part still moves the part, never the view.
+//
+// ZOOM ANCHORS THE DATUM, not the screen centre: s_viewX/s_viewY do not move when
+// s_cam.mpp does. The datum is where the root part lives, and a rocket grows
+// upward from its root — scaling about anything else slides the build out from
+// under itself, which reads as a bug even though it is only a centre. Pan exists
+// precisely so the player can bring far parts back.
+//
+// PAN CLAMPS SO THE DATUM CANNOT LEAVE THE SCREEN: the view origin is held inside
+// a ZOOM_PAN_MARGIN border on every side. A datum pinned on-screen guarantees the
+// root is always findable, which is the one thing a build editor must never lose;
+// anything stricter would put an arbitrary fence around a big build.
+//
+// WHO OWNS WHAT: s_cam.mpp stays the single source of truth for scale (partDrawBuild
+// divides by it), and s_viewX/s_viewY are where craft (0,0) currently sits in GPU
+// pixels. s_cam.pos NEVER MOVES after init — see the GESTURES note in editorInit
+// for why that is load-bearing, not lazy.
+// ---------------------------------------------------------------------------
+
+#define CANVAS_PPM_MIN   6.0f    // widest: the whole 26 m build area fits twice over
+#define CANVAS_PPM_MAX  24.0f    // closest: a 0.5 m decoupler is 12 px of stylus target
+#define CANVAS_ZOOM_STEP 1.4142135623730951f   // √2 — equal-ratio steps, see above
+
+#define ZOOM_BTN_SIZE   26.0f
+#define ZOOM_BTN_MARGIN  6.0f    // clear of the screen's right edge...
+#define ZOOM_BTN_GAP      6.0f   // ...and of the ground band below
+#define ZOOM_BTN_GLYPH   6.0f    // half-length of the +/− bars
+#define ZOOM_BTN_GLYPH_T 1.0f    // half-thickness of them
+
+// How far inside the screen the DATUM may be pushed while panning. 16 px is a
+// thumb-width of the datum still visibly on-screen at any zoom.
+#define ZOOM_PAN_MARGIN 16.0f
 
 // ---------------------------------------------------------------------------
 // 7.3 — the staging panel
@@ -148,14 +233,31 @@ static const struct { const char *id; const char *label; } CATS[] = {
 // RE-COUNTED for 13.x, because the screens swapped. The same sum at the current caps:
 // browser rail 4 x (6 background + 24 outline) = 120, browser grid 8 visible cells x
 // (6 background + 24 outline + 6 icon) = 288, canvas grid ~180, 160 x 6 parts, staging
-// 192, selection and ghost 30, toast 6 = **1,856**. 2048 still clears it. The browser
+// 192, selection and ghost 30, toast 6 = 1,856 — and LAUNCHPAD/VAB (P3) adds the 11
+// flat backdrop quads = 66 vertices drawn behind the grid, for **1,922**. 2048 still
+// clears it. The browser
 // span and the canvas span share this one buffer even though they land on different
 // screens: the bottom-screen run is appended after the top-screen run within a single
 // frame, so it is the TOTAL that has to fit, not the larger of the two.
 //
-// 12.3 adds one more term below, kept SEPARATE from the 2048 above rather than folded in —
-// see the comment on CONFIRM_MAX_VERTS for why.
-#define MAX_VERTS_ATLAS 2048
+// RE-COUNTED AGAIN for GESTURES (P4), because three terms grew:
+//
+//   * The browser grid's true worst case is 16 visible cells, not 8 — a 224 px panel
+//     with a 74 px stride catches parts of four rows at the edges (uiPaletteVisible's
+//     half-open range), and GESTURES adds a 6-vertex label PLATE to every cell, so a
+//     cell costs 42 now: 16 x 42 = **672**.
+//   * The zoom cluster adds 2 x (6 background + up to 12 glyph bars) = **36**.
+//   * The canvas grid is walked from the LIVE view origin now, and at CANVAS_PPM_MIN
+//     a 320 px screen crosses ~28 verticals and ~19 horizontals: **~300**, not ~180.
+//
+// The rest stands: rail 120, backdrop 66, 160 x 6 parts 960, staging 192, selection +
+// ghost 30, toast 6. Total **2,382** — over what 2048 can hold, so the budget moves to
+// the next power of two. 4096 vertices is 80 KB of linear memory, which the heap this
+// scene allocates from does not notice.
+//
+// 12.3 adds one more term below, kept SEPARATE from the 4096 above rather than folded
+// in — see the comment on CONFIRM_MAX_VERTS for why.
+#define MAX_VERTS_ATLAS 4096
 
 // 12.3 — THE OVERWRITE CONFIRMATION PROMPT.
 //
@@ -198,7 +300,14 @@ static const struct { const char *id; const char *label; } CATS[] = {
 // pass: STAR white on the VOID the target is cleared to is about 18:1, so the labels are
 // legible without paying double vertices for it. CAT_MAX entries of up to 16 glyphs each,
 // one run per entry.
-#define BROWSER_TEXT_MAX   (CAT_MAX * 16 * 6)
+//
+// GESTURES (P4) adds the grid cells to the same span (same texture, same rule): up to
+// GRID_CELLS_VISIBLE_MAX cells x (a 9-glyph truncated label — see LABEL_BAND_H for why
+// nine — plus a size line that cannot exceed 8) glyph runs. The budget assumes every
+// cell draws both lines at full length; a real frame usually draws less.
+#define GRID_CELLS_VISIBLE_MAX 16
+#define BROWSER_TEXT_MAX   (((CAT_MAX * 16) + \
+                             (GRID_CELLS_VISIBLE_MAX * (9 + 8))) * 6)
 
 #define MAX_VERTS (MAX_VERTS_ATLAS + CONFIRM_MAX_VERTS + BROWSER_TEXT_MAX)
 
@@ -213,9 +322,15 @@ static const struct { const char *id; const char *label; } CATS[] = {
 // ---------------------------------------------------------------------------
 
 // How near a node pair has to be, in METRES, before a drop snaps to it. 0.6 m is 7 px at
-// CANVAS_PPM, a little under half a palette cell's icon — close enough that a snap is
+// CANVAS_PPM, a little under half a palette cell's icon - close enough that a snap is
 // clearly the join the player was aiming at, far enough that a resistive panel's jitter
 // does not lose it.
+//
+// GESTURES (P4): deliberately still METRIC at every zoom. In pixel terms the radius
+// shrinks to ~3.6 px at CANVAS_PPM_MIN and grows past the screen at CANVAS_PPM_MAX,
+// but a snap that reached further in CRAFT terms when zoomed out would place joins
+// the player never aimed at — the radius is a statement about rockets, not about
+// screens, so zoom does not amend it.
 #define SNAP_RADIUS_M 0.6f
 
 // One press of X turns the part 15 degrees. Twenty-four presses is a full turn, and the
@@ -268,6 +383,23 @@ static int s_selPart = -1;
 
 // The placed part the player last touched, for rotate and mirror. -1 for none.
 static int s_selSlot = -1;
+
+// ---- GESTURES (P4) state ----------------------------------------------------------------
+
+// Where craft (0,0) currently sits on the bottom screen, in GPU pixels (bottom-left
+// origin). The home view is the datum's old fixed spot; at those values every mapping
+// below is bit-for-bit the pre-P4 arithmetic (pinned by tests/test_canvasmap.c), which
+// is what keeps placement behaviour byte-compatible until the player actually zooms
+// or pans.
+static float s_viewX = APSIS_BOT_W * 0.5f;
+static float s_viewY = CANVAS_ORIGIN_Y;
+
+// A live pan gesture. Grabbed-onset touch pixels and the view they were holding, so
+// the view follows the DELTA rather than accumulating per-frame rounding — a slow
+// drag across two hundred frames must not drift two hundred roundings.
+static bool  s_panDrag;
+static float s_panGrabX, s_panGrabY;
+static float s_panFromX, s_panFromY;
 
 // ---- the part browser's state ----------------------------------------------------------
 
@@ -343,6 +475,11 @@ typedef struct {
 	bool  haveSnap;
 	float ghostX, ghostY;
 	float snapX, snapY;
+	// GESTURES (P4): the view is canvas state now. A zoom or a pan changes every pixel
+	// of the grid, so it has to be in this list or an idle-looking editor would keep
+	// showing the old view for free.
+	float viewX, viewY;
+	float zoomMpp;
 } CanvasState;
 
 static CanvasState canvasState(void);   // defined below, once the toast state exists
@@ -350,7 +487,8 @@ static CanvasState canvasState(void);   // defined below, once the toast state e
 // Seeded with values the real state cannot hold, so the first update always marks dirty
 // and the first frame always draws, without a separate "have we drawn yet" flag.
 static CanvasState s_canvasDrawn = {
-	-1, -1, -1, -1, -1, -1, false, -1, -1, false, 0.0f, 0.0f, 0.0f, 0.0f
+	-1, -1, -1, -1, -1, -1, false, -1, -1, false, 0.0f, 0.0f, 0.0f, 0.0f,
+	-1.0f, -1.0f, -1.0f
 };
 
 // Placed-part sprites that actually generated geometry on the last drawn frame. The other
@@ -361,7 +499,24 @@ static int s_palCellsDrawn;
 // flight scene uses (gfx/partdraw.h, whose header names the build editor as one of the
 // three callers it exists for). It never pans and never zooms — it is set once at init so
 // that craft-space (0,0) lands on the canvas origin and one metre is CANVAS_PPM pixels.
+//
+// GESTURES (P4) AMENDED THE SECOND SENTENCE, and the first is now the whole point:
+// s_cam.pos NEVER MOVES after init. sim/camera.h's cameraUp() is the RADIAL direction of
+// pos — a camera at (5, 6) looks up a 40-degree slope, not straight up — which is exactly
+// right for orbiting a planet and exactly wrong for a build canvas: panning by moving pos
+// would TILT the rocket as it slid. So zoom writes s_cam.mpp only, pan lives in
+// s_viewX/s_viewY, and partDrawBuild's `origin` argument carries the view offset instead
+// (canvasDrawOrigin below). With pos pinned to the +y axis, up stays (0,1) and right stays
+// (1,0) for the life of the scene.
 static Camera s_cam;
+
+// Live scale, in pixels per metre, derived from the one authoritative value: s_cam.mpp
+// (metres per pixel) is what partDrawBuild divides by, so this exists so no call site can
+// spell 1/mpp slightly differently from another.
+static float canvasPpm(void)
+{
+	return (float)(1.0 / s_cam.mpp);
+}
 
 // 7.2 counters, for the same reason 7.1's exist: there is no console in this scene, so
 // anything worth asserting has to be reachable from outside it.
@@ -455,6 +610,9 @@ static CanvasState canvasState(void)
 	s.ghostY     = s_ghost.y;
 	s.snapX      = s_snap.offset.x;
 	s.snapY      = s_snap.offset.y;
+	s.viewX      = s_viewX;
+	s.viewY      = s_viewY;
+	s.zoomMpp    = (float)s_cam.mpp;
 	return s;
 }
 
@@ -664,11 +822,16 @@ bool editorInit(void)
 	// rather than onto the middle of the screen, which is where partDrawBuild puts the
 	// camera's own position. Half the screen height minus the ground datum, converted to
 	// metres, is exactly that offset.
+	//
+	// GESTURES (P4): "fixed" now means POSITION-fixed, not zoom-fixed — see the s_cam
+	// block above for why pos must never move (cameraUp tilts with it) and where pan went
+	// instead. The clamps open from their old degenerate value to the P4 range; the +/−
+	// cluster steps between them and nothing else may write s_cam.mpp.
 	s_cam.pos     = wv(0.0, (double)canvasCamPosY((float)APSIS_BOT_H,
 	                         CANVAS_PPM, CANVAS_ORIGIN_Y));
 	s_cam.mpp     = 1.0 / (double)CANVAS_PPM;
-	s_cam.mpp_min = s_cam.mpp;
-	s_cam.mpp_max = s_cam.mpp;
+	s_cam.mpp_min = 1.0 / (double)CANVAS_PPM_MAX;   // closest: most px per metre
+	s_cam.mpp_max = 1.0 / (double)CANVAS_PPM_MIN;   // widest: fewest px per metre
 	s_cam.r_min   = 0.0;
 	s_cam.r_max   = 1.0e9;
 	s_cam.floor_fn        = NULL;
@@ -726,6 +889,7 @@ static void dragEnd(void)
 	s_dragPart = -1;
 	s_dragSlot = -1;
 	s_haveSnap = false;
+	s_panDrag  = false;   // GESTURES (P4): B and R cancel a pan the same as a drag
 }
 
 // Which staging row the pen is on, or -1. The rows live in GPU space (origin bottom
@@ -746,6 +910,74 @@ static int stageRowHit(float tx, float ty)
 			return k;
 	}
 	return -1;
+}
+
+// ---------------------------------------------------------------------------
+// GESTURES (P4) — zoom and pan plumbing.
+// ---------------------------------------------------------------------------
+
+// The view origin is clamped so the DATUM can never leave the screen (the GESTURES
+// banner gives the reasoning). Runs after every pan delta and every zoom step, because
+// a zoom changes how many pixels a metre is and can push an in-bounds datum out of
+// bounds by itself. The bottom bound clears the regolith band as well as the screen
+// edge: the grid's horizontals stop at the band's top edge, so a datum parked inside
+// the band would sit on screen while its own axis line was culled — on paper findable,
+// in practice invisible.
+static void clampCanvasView(void)
+{
+	if (s_viewX < ZOOM_PAN_MARGIN)                       s_viewX = ZOOM_PAN_MARGIN;
+	if (s_viewX > APSIS_BOT_W - ZOOM_PAN_MARGIN)         s_viewX = APSIS_BOT_W - ZOOM_PAN_MARGIN;
+	if (s_viewY < CANVAS_GROUND_Y + ZOOM_PAN_MARGIN)     s_viewY = CANVAS_GROUND_Y + ZOOM_PAN_MARGIN;
+	if (s_viewY > APSIS_BOT_H - ZOOM_PAN_MARGIN)         s_viewY = APSIS_BOT_H - ZOOM_PAN_MARGIN;
+}
+
+// One tap of the +/− cluster: √2 toward or away from the craft. dir > 0 zooms IN
+// (more pixels per metre). s_cam.mpp_min/max are the clamps camera.c already defined
+// the meaning of, so this mirrors cameraSetZoomRange's clamp rather than inventing a
+// second one. The VIEW ORIGIN does not move here: zoom anchors the datum (banner).
+// Returns whether anything changed, so the caller can keep its tick honest.
+static bool editorZoomStep(int dir)
+{
+	const double before = s_cam.mpp;
+	double mpp = (dir > 0) ? before / (double)CANVAS_ZOOM_STEP
+	                       : before * (double)CANVAS_ZOOM_STEP;
+
+	if (mpp < s_cam.mpp_min) mpp = s_cam.mpp_min;
+	if (mpp > s_cam.mpp_max) mpp = s_cam.mpp_max;
+
+	if (mpp == before)
+		return false;   // already at the clamp end
+
+	s_cam.mpp = mpp;
+	clampCanvasView();
+	return true;
+}
+
+// Which zoom button the pen is on: +1 for the plus, -1 for the minus, 0 for neither.
+// GPU-space rects flipped into touch space once, exactly as stageRowHit does above,
+// because both live in draw code's frame but get touched in the panel's frame.
+static int zoomButtonHit(float tx, float ty)
+{
+	const float gx = tx;
+	const float gy = (float)APSIS_BOT_H - ty;
+
+	const float x1 = (float)APSIS_BOT_W - ZOOM_BTN_MARGIN;
+	const float x0 = x1 - ZOOM_BTN_SIZE;
+
+	// Minus sits just above the ground band; plus stacks on top of it. GPU y grows
+	// upward, so "above" is the LARGER y band.
+	const float minus_y0 = CANVAS_GROUND_Y + ZOOM_BTN_GAP;
+	const float minus_y1 = minus_y0 + ZOOM_BTN_SIZE;
+	const float plus_y0  = minus_y1 + ZOOM_BTN_GAP;
+	const float plus_y1  = plus_y0 + ZOOM_BTN_SIZE;
+
+	if (gx < x0 || gx > x1)
+		return 0;
+	if (gy >= plus_y0 && gy <= plus_y1)
+		return 1;
+	if (gy >= minus_y0 && gy <= minus_y1)
+		return -1;
+	return 0;
 }
 
 // Which join the ghost would take, recomputed from scratch every frame the pen moves.
@@ -915,43 +1147,74 @@ void editorUpdate(float dt)
 			s_stageRow = row;
 			audioPlay(AUDIO_SND_UI_TICK);
 		} else {
-			float mx, my;
-			canvasTouchToCraft((float)APSIS_BOT_W, (float)APSIS_BOT_H,
-			                   CANVAS_PPM, CANVAS_ORIGIN_Y, tx, ty, &mx, &my);
-			const int slot = editorHitTest(&s_craft, v2(mx, my));
-			if (slot > 0) {
-				// Slot 0 is excluded on purpose: the root IS craft space's origin, so
-				// "moving" it would move every other part relative to nothing. It can
-				// still be selected, rotated and mirrored — those all act on the craft.
-				s_dragSlot = slot;
-				s_selSlot  = slot;
-				s_dragPart = -1;
-				s_ghostRot = s_craft.part[slot].rot;
+			// GESTURES (P4): the zoom cluster is canvas CHROME, checked before anything
+			// the craft owns — the same priority the staging panel's rows get above, for
+			// the same reason: UI that can be covered by a dragged part still has to
+			// answer when it is tapped.
+			const int zb = zoomButtonHit(tx, ty);
+			if (zb != 0) {
+				editorZoomStep(zb);   // silent at a clamp end — see editorZoomStep
 				audioPlay(AUDIO_SND_UI_TICK);
-			} else if (slot == 0) {
-				s_selSlot = 0;
-				audioPlay(AUDIO_SND_UI_TICK);
-			} else if (s_selPart >= 0) {
-				// Empty space with a browser part already picked: place THAT one, where
-				// the pen goes down. One pick places one part — the pick is spent on
-				// release — so a stray tap never spawns anything until a part has been
-				// deliberately chosen in the browser.
-				s_dragPart = s_selPart;
-				s_dragSlot = -1;
-				s_ghostRot = 0.0f;
+			} else {
+				float mx, my;
+				canvasTouchToCraftAt((float)APSIS_BOT_H, canvasPpm(), s_viewX, s_viewY,
+				                     tx, ty, &mx, &my);
+				const int slot = editorHitTest(&s_craft, v2(mx, my));
+				if (slot > 0) {
+					// Slot 0 is excluded on purpose: the root IS craft space's origin, so
+					// "moving" it would move every other part relative to nothing. It can
+					// still be selected, rotated and mirrored — those all act on the craft.
+					s_dragSlot = slot;
+					s_selSlot  = slot;
+					s_dragPart = -1;
+					s_ghostRot = s_craft.part[slot].rot;
+					audioPlay(AUDIO_SND_UI_TICK);
+				} else if (slot == 0) {
+					s_selSlot = 0;
+					audioPlay(AUDIO_SND_UI_TICK);
+				} else if (s_selPart >= 0) {
+					// Empty space with a browser part already picked: place THAT one, where
+					// the pen goes down. One pick places one part — the pick is spent on
+					// release — so a stray tap never spawns anything until a part has been
+					// deliberately chosen in the browser.
+					s_dragPart = s_selPart;
+					s_dragSlot = -1;
+					s_ghostRot = 0.0f;
+				} else {
+					// GESTURES (P4). Empty space and NOTHING armed: before this phase
+					// the branch did not exist — the pen simply did nothing here — so
+					// pan takes exactly this slot and no other. Every armed-part and
+					// placed-part path above is untouched, which is what keeps placement
+					// byte-compatible at any zoom: a gesture either grabs a part or
+					// moves the view, never both.
+					//
+					// A bare tap lands here too and pans by zero pixels; that is the
+					// honest reading of "a tap on empty space does nothing".
+					s_panDrag  = true;
+					s_panGrabX = tx;      s_panGrabY = ty;
+					s_panFromX = s_viewX; s_panFromY = s_viewY;
+				}
 			}
 		}
 
-		canvasTouchToCraft((float)APSIS_BOT_W, (float)APSIS_BOT_H,
-		                   CANVAS_PPM, CANVAS_ORIGIN_Y, tx, ty,
-		                   &s_ghost.x, &s_ghost.y);
+		canvasTouchToCraftAt((float)APSIS_BOT_H, canvasPpm(), s_viewX, s_viewY,
+		                     tx, ty, &s_ghost.x, &s_ghost.y);
 		recomputeSnap();
 	} else if (s_penDown && (held & KEY_TOUCH)) {
 		// A torn sample holds the ghost and the snap where they were. See tvalid above.
-		if (tvalid) {
-			canvasTouchToCraft((float)APSIS_BOT_W, (float)APSIS_BOT_H,
-			                   CANVAS_PPM, CANVAS_ORIGIN_Y, tx, ty,
-			                   &s_ghost.x, &s_ghost.y);
+		if (!tvalid) {
+			// hold everything exactly as it was
+		} else if (s_panDrag) {
+			// Content follows the finger. Touch x grows right like GPU x, but touch y
+			// grows DOWN while GPU y grows UP — so only the y delta flips sign. The view
+			// is recomputed from the GRAB frame each time, not accumulated, so no amount
+			// of panel jitter can drift the datum away from where the finger says.
+			s_viewX = s_panFromX + (tx - s_panGrabX);
+			s_viewY = s_panFromY - (ty - s_panGrabY);
+			clampCanvasView();
+		} else if (s_dragPart >= 0 || s_dragSlot >= 0) {
+			canvasTouchToCraftAt((float)APSIS_BOT_H, canvasPpm(), s_viewX, s_viewY,
+			                     tx, ty, &s_ghost.x, &s_ghost.y);
 			recomputeSnap();
 		}
 	} else if (up & KEY_TOUCH) {
@@ -1268,7 +1531,10 @@ void editorUpdate(float dt)
 		    now.ghostX     != s_canvasDrawn.ghostX ||
 		    now.ghostY     != s_canvasDrawn.ghostY ||
 		    now.snapX      != s_canvasDrawn.snapX ||
-		    now.snapY      != s_canvasDrawn.snapY)
+		    now.snapY      != s_canvasDrawn.snapY ||
+		    now.viewX      != s_canvasDrawn.viewX ||
+		    now.viewY      != s_canvasDrawn.viewY ||
+		    now.zoomMpp    != s_canvasDrawn.zoomMpp)
 			screenMarkBottomDirty();
 	}
 }
@@ -1293,18 +1559,87 @@ static void setProjection(int w, int h)
 // goes and everything else hangs off it.
 static void drawCanvas(void)
 {
-	const float w  = (float)APSIS_BOT_W;
-	const float h  = (float)APSIS_BOT_H;
-	const float ox = w * 0.5f;
-	const float oy = CANVAS_ORIGIN_Y;
+	const float w   = (float)APSIS_BOT_W;
+	const float h   = (float)APSIS_BOT_H;
+	const float ppm = canvasPpm();
 
-	const float step = CANVAS_GRID_M * CANVAS_PPM;
+	// GESTURES (P4): the grid hangs off the LIVE view origin, not the home one — it is
+	// the scale of the craft's world, so it pans and zooms with the craft. Everything
+	// below this point that LOOKS like furniture (the VAB interior, the ground band)
+	// deliberately does not: it is decor of the building, fixed to the glass.
+	const float vx = s_viewX;
+	const float vy = s_viewY;
 
-	// Verticals, walked outwards from the origin in both directions so the line ON the
-	// origin is drawn exactly once and lands exactly on it — starting from the left edge
+	const float step = CANVAS_GRID_M * ppm;
+
+	// ---------------------------------------------------------------------------
+	// LAUNCHPAD/VAB (P3) — the interior the canvas hangs in.
+	//
+	// Until now the build canvas was bare VOID with a grid on it: a diagram, not a
+	// place. FIRST in drawCanvas — so painter's order puts everything after it on
+	// top — this block draws the hangar the builder stands inside: one wall wash
+	// lifting the black, a dado rail splitting the wall into two tones, five
+	// vertical girders at fixed pixel columns, one roof chord, and a roof that
+	// loses light in three stepped bands toward the top edge.
+	//
+	// Everything here is a flat ATLAS_WHITE quad through fill() at a fixed pixel
+	// position. No new texture — the part atlas carries part art, and BRANDING.md's
+	// greys exist as vertex colours already; no animation, no allocation, and no
+	// state, which is why none of it appears in CanvasState above: a value that
+	// cannot change cannot make the C20 comparison wrong.
+	//
+	// THE LEGIBILITY CONTRACT: the grid stays the loudest thing on the screen.
+	// Every quad below is Hull-family grey at alpha <= 0.16, roughly a tenth of
+	// the grid ink that draws over it, and the vignette steps run back toward
+	// VOID — darkening only, never lightening — so a grid line near the roof has
+	// MORE contrast against its backdrop than one at the floor, not less.
+	//
+	// Eleven quads, sixty-six vertices; MAX_VERTS_ATLAS's accounting above carries
+	// them (1,856 -> 1,922 of 2,048).
+	// ---------------------------------------------------------------------------
+
+	// The wall wash — one plane lifted off pure black, full canvas width, from
+	// the ground band's top edge up.
+	fill(0.0f, CANVAS_GROUND_Y, w, h, 0.227f, 0.251f, 0.286f, 0.12f);
+
+	// The dado: a two-pixel rail across the wall. The cheapest credible
+	// architecture four vertices can buy, and what makes the wash read as a WALL
+	// with panels rather than as a fog.
+	fill(0.0f, 138.0f, w, 140.0f, 0.541f, 0.573f, 0.620f, 0.16f);
+
+	// The girders. Fixed columns (VAB_GIRDER_X0/STEP), not derived from the grid
+	// pitch: they are structure of the BUILDING, not scale of the CANVAS, and
+	// tying them to CANVAS_GRID_M would make architecture move when the grid
+	// resolution next changes. They start at the ground band so nothing pokes
+	// down into the regolith drawn over the bottom edge.
+	for (int g = 0; g < VAB_GIRDER_COUNT; g++) {
+		const float gx = VAB_GIRDER_X0 + (float)g * VAB_GIRDER_STEP;
+		fill(gx - 1.5f, CANVAS_GROUND_Y, gx + 1.5f, h, 0.541f, 0.573f, 0.620f, 0.10f);
+	}
+
+	// One roof chord — the bottom member of a truss the vignette above mostly
+	// eats. Enough to say "there is a roof" without drawing one.
+	fill(0.0f, 214.0f, w, 216.0f, 0.541f, 0.573f, 0.620f, 0.08f);
+
+	// The vignette, in three steps rather than a ramp. The PICA200 interpolates
+	// linearly across each quad, so a smooth fade would band anyway; three
+	// discrete plates read as intention where eight banded ones would read as a
+	// rendering fault. VOID itself is the tint, so this can only darken.
+	fill(0.0f, 150.0f, w, 190.0f, 0.024f, 0.039f, 0.078f, 0.28f);
+	fill(0.0f, 190.0f, w, 218.0f, 0.024f, 0.039f, 0.078f, 0.48f);
+	fill(0.0f, 218.0f, w, h,     0.024f, 0.039f, 0.078f, 0.68f);
+
+	// Verticals, walked outwards from the datum in both directions so the line ON the
+	// datum is drawn exactly once and lands exactly on it — starting from the left edge
 	// and stepping across would put the axis wherever the accumulated error left it.
-	for (int i = -(int)(ox / step) - 1; i <= (int)(ox / step) + 1; i++) {
-		const float x = ox + (float)i * step;
+	// GESTURES (P4): the walk bounds come from floorf() on BOTH sides now, because a
+	// panned datum is no longer w/2 and the two sides are no longer mirror images.
+	// Lines outside the screen (plus one axis-width of margin) are culled below, so at
+	// the default view this visits a few more indices than 13.x did but DRAWS the same
+	// lines.
+	for (int i = (int)floorf((0.0f - vx) / step) - 1;
+	     i <= (int)floorf((w - vx) / step) + 1; i++) {
+		const float x = vx + (float)i * step;
 		if (x < -CANVAS_AXIS || x > w + CANVAS_AXIS)
 			continue;
 		const float t = (i == 0) ? CANVAS_AXIS : CANVAS_LINE;
@@ -1312,14 +1647,15 @@ static void drawCanvas(void)
 		fill(x - t * 0.5f, 0.0f, x + t * 0.5f, h, 0.247f, 0.816f, 0.788f, a);
 	}
 
-	// Horizontals, now walked BOTH WAYS from the datum for the same reason the verticals
-	// are: the datum's own line has to land exactly on the datum. They stop at the ground
-	// band, because a grid drawn under the ground would be offering build space that is
-	// not there.
-	for (int i = -(int)((oy - CANVAS_GROUND_Y) / step) - 1;
-	     oy + (float)i * step <= h; i++) {
-		const float y = oy + (float)i * step;
-		if (y < CANVAS_GROUND_Y)
+	// Horizontals, walked both ways from the datum for the same reason the verticals
+	// are: the datum's own line has to land exactly on the datum. They stop at the
+	// ground band, because a grid drawn under the ground would be offering build space
+	// that is not there — the ground band stays screen-fixed even when the grid pans
+	// under it, so the cull is against the SCREEN band, not a world band.
+	for (int i = (int)floorf((CANVAS_GROUND_Y - vy) / step) - 1;
+	     i <= (int)floorf((h - vy) / step) + 1; i++) {
+		const float y = vy + (float)i * step;
+		if (y < CANVAS_GROUND_Y || y > h + CANVAS_AXIS)
 			continue;
 		const float t = (i == 0) ? CANVAS_AXIS : CANVAS_LINE;
 		const float a = (i == 0) ? 0.45f : 0.16f;
@@ -1345,6 +1681,25 @@ static void drawCanvas(void)
 // than the budget being argued about. It is only ever written and read inside drawParts, which
 // runs once a frame on the main thread, so making it static changes nothing about its lifetime
 // that matters.
+// ---------------------------------------------------------------------------
+// GESTURES (P4) — where partDrawBuild's `origin` argument has to point so that
+// craft (0,0) lands on the LIVE view origin (s_viewX, s_viewY).
+//
+// partDrawBuild projects (origin − cam->pos) about the screen centre, dividing by
+// s_cam.mpp. Solving for origin with pos PINNED at its init value gives exactly two
+// terms: the view offset from screen centre converted to metres, plus pos.y to undo
+// the datum offset baked into pos at init. At the home view both terms are exactly
+// zero and this returns wv(0, 0) — the value every pre-P4 call site passed as a
+// literal — which is the whole byte-compatibility argument for placements.
+//
+// Pan goes through HERE instead of through cam->pos because cameraUp() tilts with
+// pos; see the s_cam block in editorInit.
+static wvec2 canvasDrawOrigin(void)
+{
+	return wv(((double)s_viewX - (double)APSIS_BOT_W * 0.5) * s_cam.mpp,
+	          s_cam.pos.y + ((double)s_viewY - (double)APSIS_BOT_H * 0.5) * s_cam.mpp);
+}
+
 static PartSprite s_drawSprites[CRAFT_PART_MAX];
 
 static void drawParts(void)
@@ -1371,9 +1726,11 @@ static void drawParts(void)
 		ps[i].a = moving ? 0.35f : 1.0f;
 	}
 
-	// origin (0,0) and rot 0: the editor's craft is not in the world, it IS craft space.
-	// editorInit places the camera so that lands on the canvas origin.
-	s_placedVerts = partDrawBuild(ps, s_craft.count, wv(0.0, 0.0), 0.0f,
+	// origin: the view offset canvasDrawOrigin() computes — the editor's craft is not
+	// in the world, it IS craft space, and the camera must not tilt with a pan (see
+	// the s_cam block). editorInit places the camera so craft (0,0) is the datum.
+	// GESTURES (P4): the origin carries the pan; s_cam.mpp carries the zoom.
+	s_placedVerts = partDrawBuild(ps, s_craft.count, canvasDrawOrigin(), 0.0f,
 	                              &s_cam, APSIS_BOT_W, APSIS_BOT_H,
 	                              &s_vbo[s_used], (int)(MAX_VERTS - s_used));
 	emit(s_placedVerts);
@@ -1401,8 +1758,11 @@ static void drawSelection(void)
 	for (int k = 0; k < p->hull_count; k++) {
 		const vec2 corner = v2Add(o, v2Rot(p->hull[k], r));
 		float sx, sy;
-		canvasCraftToScreen((float)APSIS_BOT_W, CANVAS_PPM,
-		                    CANVAS_ORIGIN_Y, corner.x, corner.y, &sx, &sy);
+		// GESTURES (P4): the box goes through the LIVE view mapping, so it stays glued
+		// to the part at every zoom and every pan — the same mapping the touch handler
+		// inverts to find the part under the pen.
+		canvasCraftToScreenAt(canvasPpm(), s_viewX, s_viewY,
+		                      corner.x, corner.y, &sx, &sy);
 		if (k == 0) {
 			x0 = x1 = sx;
 			y0 = y1 = sy;
@@ -1500,6 +1860,52 @@ static void drawStages(void)
 			emit(uiDrawOutline(&row, 2.0f, h, 0.941f, 0.706f, 0.161f, 1.0f,
 			                   &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
 	}
+}
+
+// ---------------------------------------------------------------------------
+// GESTURES (P4) — the zoom cluster, bottom-right of the canvas: + above −, each a
+// flat SHADE plate with a glyph made of two (or one) ATLAS_WHITE bars.
+//
+// Drawn AFTER the craft and BEFORE the ghost, exactly where drawStages sits in the
+// order: canvas chrome that a dragged part slides UNDER rather than over — a part
+// briefly hidden by its own UI outranks UI that hides under a part being aimed.
+// Shapes, not text glyphs: "+" and "−" are bars through fill(), which keeps them in
+// the ATLAS span and costs no font bind; the minus is the plus's horizontal bar
+// alone, so the pair reads as one control with two states.
+//
+// A button at its clamp end draws its glyph DIMMED rather than disappearing: a
+// control that vanishes teaches nothing, while a greyed one says "this ends here".
+// ---------------------------------------------------------------------------
+static void drawZoomControls(void)
+{
+	const float bx1 = (float)APSIS_BOT_W - ZOOM_BTN_MARGIN;
+	const float bx0 = bx1 - ZOOM_BTN_SIZE;
+	const float cx  = (bx0 + bx1) * 0.5f;
+
+	// Minus sits just above the ground band; plus stacks on top of it (GPU y up).
+	const float my0 = CANVAS_GROUND_Y + ZOOM_BTN_GAP;
+	const float my1 = my0 + ZOOM_BTN_SIZE;
+	const float py0 = my1 + ZOOM_BTN_GAP;
+	const float py1 = py0 + ZOOM_BTN_SIZE;
+
+	// Clamp states, read once: plus is dead at the closest zoom (smallest mpp), minus
+	// at the widest. The epsilon is one step's worth of double rounding — mpp only
+	// ever arrives here already clamped, so exact compares would also do.
+	const bool plus_dead  = (s_cam.mpp <= s_cam.mpp_min);
+	const bool minus_dead = (s_cam.mpp >= s_cam.mpp_max);
+
+	fill(bx0, my0, bx1, my1, 0.227f, 0.251f, 0.286f, 0.85f);
+	fill(cx - ZOOM_BTN_GLYPH, (my0 + my1) * 0.5f - ZOOM_BTN_GLYPH_T,
+	     cx + ZOOM_BTN_GLYPH, (my0 + my1) * 0.5f + ZOOM_BTN_GLYPH_T,
+	     1.0f, 1.0f, 1.0f, minus_dead ? 0.30f : 0.95f);
+
+	fill(bx0, py0, bx1, py1, 0.227f, 0.251f, 0.286f, 0.85f);
+	fill(cx - ZOOM_BTN_GLYPH, (py0 + py1) * 0.5f - ZOOM_BTN_GLYPH_T,
+	     cx + ZOOM_BTN_GLYPH, (py0 + py1) * 0.5f + ZOOM_BTN_GLYPH_T,
+	     1.0f, 1.0f, 1.0f, plus_dead ? 0.30f : 0.95f);
+	fill(cx - ZOOM_BTN_GLYPH_T, (py0 + py1) * 0.5f - ZOOM_BTN_GLYPH,
+	     cx + ZOOM_BTN_GLYPH_T, (py0 + py1) * 0.5f + ZOOM_BTN_GLYPH,
+	     1.0f, 1.0f, 1.0f, plus_dead ? 0.30f : 0.95f);
 }
 
 // 7.4b — what the last L or R press actually did.
@@ -1606,7 +2012,7 @@ static void drawGhost(void)
 	g.b = 0.788f;
 	g.a = 0.75f;
 
-	s_ghostVerts = partDrawBuild(&g, 1, wv(0.0, 0.0), 0.0f, &s_cam,
+	s_ghostVerts = partDrawBuild(&g, 1, canvasDrawOrigin(), 0.0f, &s_cam,
 	                             APSIS_BOT_W, APSIS_BOT_H,
 	                             &s_vbo[s_used], (int)(MAX_VERTS - s_used));
 	emit(s_ghostVerts);
@@ -1675,9 +2081,21 @@ static void drawBrowser(void)
 		                   chosen ? 0.706f : (cursor ? 0.816f : 0.573f),
 		                   chosen ? 0.161f : (cursor ? 0.788f : 0.620f), 1.0f,
 		                   &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
-		emit(uiDrawSprite(&cell, GRID_ICON_PAD, s_paletteSprite[table_i], h,
+
+		// GESTURES (P4): the icon keeps the TOP of the cell — uiDrawSprite centres in
+		// whatever rect it is handed, so shrinking the rect re-centres the art without
+		// a new layout rule — and the bottom LABEL_BAND_H pixels become a VOID plate
+		// for the text drawn over them by drawBrowserLabels. The plate lives HERE, in
+		// the atlas span, because the text itself needs the font bind; a backing quad
+		// is the only way the two spans can agree on where the label sits.
+		const UiRect icon = { cell.x, cell.y, cell.w, cell.h - LABEL_BAND_H };
+		emit(uiDrawSprite(&icon, GRID_ICON_PAD, s_paletteSprite[table_i], h,
 		                  1.0f, 1.0f, 1.0f, 1.0f,
 		                  &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+		const UiRect band = { cell.x, cell.y + cell.h - LABEL_BAND_H,
+		                      cell.w, LABEL_BAND_H };
+		emit(uiDrawRect(&band, h, 0.024f, 0.039f, 0.078f, 0.82f,
+		                &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
 	}
 }
 
@@ -1685,6 +2103,12 @@ static void drawBrowser(void)
 // everything else on this screen comes from, so one bind has to cover one contiguous run
 // (the same rule the overwrite confirmation's span follows). STAR white on the VOID the
 // target clears to needs no shadow pass — see BROWSER_TEXT_MAX.
+//
+// GESTURES (P4): the open grid's cells join the same span. Each visible cell draws its
+// part LABEL — uppercased into a local buffer, because every string this scene draws is
+// caps and "HALF TANK" is what the cell promises — truncated to whole glyphs that fit
+// (the rule lives on LABEL_BAND_H), then its SIZE as a second line in SHADE grey, only
+// when both dimensions are whole metres AND the text fits.
 static void drawBrowserLabels(void)
 {
 	for (int u = 0; u < s_catCount; u++) {
@@ -1695,6 +2119,64 @@ static void drawBrowserLabels(void)
 		emit(textDraw(label, x, y, 1, APSIS_TOP_H,
 		              1.0f, 1.0f, 1.0f, 1.0f,
 		              &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+	}
+
+	if (!s_gridOpen)
+		return;
+
+	// The same visibility walk drawBrowser does — same layout, same scroll, so the two
+	// passes cannot disagree about which cells exist on screen.
+	const int n = s_catPartCount[s_catSel];
+	int first = 0, last = 0;
+	uiPaletteVisible(&s_grid, n, s_scroll, &first, &last);
+
+	for (int i = first; i < last; i++) {
+		UiRect cell;
+		if (!uiPaletteItemRect(&s_grid, n, i, s_scroll, &cell))
+			continue;
+
+		const Part *p = &s_parts.part[s_catParts[s_catSel][i]];
+
+		// Uppercase copy by hand rather than toupper(): three lines, no locale, and no
+		// <ctype.h> for exactly one fold. PART_LABEL_MAX bounds the loop, so a table
+		// without its NUL cannot run past the buffer.
+		char name[PART_LABEL_MAX];
+		int len = 0;
+		for (; len < PART_LABEL_MAX - 1 && p->label[len] != '\0'; len++) {
+			const char c = p->label[len];
+			name[len] = (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
+		}
+		name[len] = '\0';
+
+		// THE TRUNCATION RULE: cut at the last whole glyph that fits, mark nothing.
+		// See LABEL_BAND_H for why there is no ellipsis and why that is stated here
+		// instead of apologised for.
+		const float budget = cell.w - LABEL_TEXT_PAD * 2.0f;
+		while (len > 0 && textWidth(name, 1) > budget)
+			name[--len] = '\0';
+
+		if (len > 0) {
+			const float lx = cell.x + (cell.w - textWidth(name, 1)) * 0.5f;
+			emit(textDraw(name, lx, cell.y + cell.h - LABEL_BAND_H,
+			              1, APSIS_TOP_H, 1.0f, 1.0f, 1.0f, 1.0f,
+			              &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+		}
+
+		// The size line: "2X4" from width x height, ONLY when both are whole metres —
+		// KESTREL is 2.0 x 1.5 and rounding it would print a node pitch the part does
+		// not have. Omitted too when it would not fit; one wrong number is worse than
+		// none, and a truncated one is wrong twice.
+		float wi = 0.0f, hi = 0.0f;
+		if (modff(p->width, &wi) == 0.0f && modff(p->height, &hi) == 0.0f) {
+			char sz[12];
+			snprintf(sz, sizeof sz, "%.0fX%.0f", (double)p->width, (double)p->height);
+			if (textWidth(sz, 1) <= budget) {
+				const float sx = cell.x + (cell.w - textWidth(sz, 1)) * 0.5f;
+				emit(textDraw(sz, sx, cell.y + cell.h - textHeight(1),
+				              1, APSIS_TOP_H, 0.541f, 0.573f, 0.620f, 1.0f,
+				              &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+			}
+		}
 	}
 }
 
@@ -1868,6 +2350,9 @@ void editorDraw(void)
 		const unsigned stageFirst = s_used;
 		drawStages();
 		s_stageVerts = (int)(s_used - stageFirst);
+		// GESTURES (P4): canvas chrome after the craft — a dragged part slides under
+		// it, exactly as under the staging panel above.
+		drawZoomControls();
 		drawSelection();
 		drawGhost();
 		const unsigned toastFirst = s_used;

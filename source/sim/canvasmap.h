@@ -59,3 +59,40 @@ void canvasCraftToScreen(float screen_w, float ppm, float origin_y,
 // two mappings above agree on.  Returning this as a function makes that agreement
 // testable.
 float canvasCamPosY(float screen_h, float ppm, float origin_y);
+
+// ---------------------------------------------------------------------------
+// GESTURES (P4) — the same two questions, asked of a LIVE view.
+//
+// Zoom and pan exist now, which means "where is craft (0,0) on the screen" stopped
+// being a constant.  The two functions below are the generalised forms: they take
+// (ox, oy) — the GPU pixel the DATUM currently sits on, which the editor tracks as
+// its view state — and reduce EXACTLY to the two functions above when the caller
+// passes the default view (ox = screen_w/2, oy = origin_y).  "Exactly" is load-
+// bearing and pinned by tests/test_canvasmap.c: at the default view the editor's
+// placements must be bit-for-bit what they always were, because a saved craft is
+// craft-space metres and must not learn which zoom it was built at.
+//
+// WHY PAN IS AN (ox, oy) PAIR AND NOT JUST A ppm THREAD
+//
+// Threading the live zoom through `ppm` alone keeps zoom correct only while the
+// datum still sits at its home position.  The moment the player pans, every screen
+// coordinate gains an offset that NEITHER ppm NOR origin_y carries.  Folding the
+// offset into one point — the datum's on-screen pixel — keeps the invariant that
+// made this file exist: one mapping, two questions, exact inverses by construction,
+// now across zoom AND pan.  (The editor owns the pan arithmetic itself — pixel
+// deltas off the grab frame, clamped to keep the datum on-screen — because a clamp
+// is policy, and this file deliberately knows no policy.)
+// ---------------------------------------------------------------------------
+
+// Touch pixel -> craft metres, through the live view.  The exact generalisation of
+// canvasTouchToCraft above: same flip, same divide, different origin — so it needs
+// screen_h and NOT screen_w, because ox now carries what the horizontal centre used to.
+void canvasTouchToCraftAt(float screen_h, float ppm, float ox, float oy,
+                          float tx, float ty, float *mx, float *my);
+
+// Craft metres -> GPU pixel, through the live view.  The exact generalisation of
+// canvasCraftToScreen above, and its inverse by the same construction; neither screen
+// dimension survives, because "origin plus scaled offset" is all that is left of the
+// question once the origin is an argument.
+void canvasCraftToScreenAt(float ppm, float ox, float oy,
+                           float mx, float my, float *sx, float *sy);

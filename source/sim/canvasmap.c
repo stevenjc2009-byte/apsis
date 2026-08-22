@@ -27,3 +27,23 @@ float canvasCamPosY(float screen_h, float ppm, float origin_y)
 {
 	return (screen_h * 0.5f - origin_y) / ppm;
 }
+
+// ---------------------------------------------------------------------------
+// GESTURES (P4) — the live-view forms.  See canvasmap.h for why these exist and
+// why the reduction to the functions above must be exact, not approximate.
+// ---------------------------------------------------------------------------
+
+void canvasTouchToCraftAt(float screen_h, float ppm, float ox, float oy,
+                          float tx, float ty, float *mx, float *my)
+{
+	const float cy = screen_h - ty;   // touch y -> BOTTOM-origin canvas y, once
+	*mx = (tx - ox) / ppm;
+	*my = (cy - oy) / ppm;
+}
+
+void canvasCraftToScreenAt(float ppm, float ox, float oy,
+                           float mx, float my, float *sx, float *sy)
+{
+	*sx = ox + mx * ppm;
+	*sy = oy + my * ppm;
+}
