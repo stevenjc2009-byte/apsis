@@ -1,21 +1,23 @@
-// APSIS — the bitmap font runtime (Phase 10.5).
+// APSIS — the bitmap font runtime (Phase 10.5, crisp-text engine upgrade).
 //
-// A CONDENSED, uppercase-biased, numeric-heavy font — see BRANDING.md's "Font"
-// section and tools/gen_font.py's module docstring for why the digits were designed
-// first and how 0/O, 1/7 and 5/6/8 stay unambiguous at the 8 px cell height PLAN.md
-// asks for.
+// A TTF-derived glyph sheet — consola.ttf rasterized by tools/gen_font.py into
+// 16x24-TEXEL cells, uploaded once and sampled with GPU_NEAREST at FONT_SS texels per
+// screen pixel. See BRANDING.md's "Font" section for why digits come first and
+// gen_font.py's module docstring for how the sheet, data/font.bin and
+// source/gen/font_glyphs.h are produced from one pass over one face so they cannot
+// drift apart.
 //
 // ⚠ TEXT IS A SEPARATE TEXTURE FROM THE PART ATLAS. SAY WHY, AND SAY THE COST.
 // -------------------------------------------------------------------------------
 // source/gfx/atlas.h's whole design is ONE atlas bound once with zero texture changes
 // per frame — the Phase 1 spike exists to prove exactly that. This file breaks that
-// invariant on purpose rather than by accident, for one reason: the part atlas is
-// built by a DIFFERENT generator (tools/gen_atlas.py) that already owns its own
-// layout, its own painted cells and its own star tile, and folding a 65-glyph font
-// grid into that atlas would mean two independently-evolving generators fighting
-// over one shared rectangle — a change to either one risks silently shifting the
-// other's UVs. A second, font-only texture keeps the two generators, and the two
-// pieces of art they own, from ever needing to agree about layout.
+// invariant on purpose rather than by accident, for one reason: the part atlas is built
+// by a DIFFERENT generator (tools/gen_atlas.py) that already owns its own layout, its
+// own painted cells and its own star tile, and folding a 95-glyph font grid into that
+// atlas would mean two independently-evolving generators fighting over one shared
+// rectangle — a change to either one risks silently shifting the other's UVs. A second,
+// font-only texture keeps the two generators, and the two pieces of art they own, from
+// ever needing to agree about layout.
 //
 // THE COST, PLAINLY: any screen that draws text needs its own bind (textBind) and
 // its own C3D_DrawArrays call, separate from whatever atlasBind() covers that frame
@@ -49,14 +51,18 @@ void textExit(void);
 void textBind(void);
 
 // Writes up to `max` vertices for `s` and returns how many it wrote. Six vertices
-// per glyph (one quad) for every byte of `s` EXCEPT a space or a byte outside
-// [FONT_ASCII_FIRST, FONT_ASCII_LAST] — those write nothing and only advance the
-// cursor, because there is no texel cell to draw from at all. A byte that IS in
-// range but that this font leaves undrawn (see tools/gen_font.py's "holes" note —
-// $ & @ [ \ ] ^ _) still costs a quad; its cell is simply transparent, so it draws
-// as nothing rather than being special-cased, the same way an unpainted atlas cell
-// would be if one existed. Cheap enough not to be worth a second code path: those
-// codes do not appear in this game's HUD text.
+// per glyph (one quad) for every byte in [FONT_ASCII_FIRST, FONT_ASCII_LAST] that owns
+// ink; a space or a byte outside that range writes nothing and only advances the
+// cursor by FONT_DEFAULT_ADV_PX, because there is no texel rect to draw from at all.
+// Spacing is PROPORTIONAL now — each glyph advances by its own entry in the generated
+// FONT_ADV_PX table (Consolas happens to be monospaced, so they are all 6 px today,
+// but nothing here may assume it).
+//
+// `scale` maps to an INTEGER zoom (rounded to nearest, floored at 1) rather than being
+// used raw: with GPU_NEAREST a fractional zoom lands each screen pixel on a shifting
+// mix of glyph texels and stems shimmer along the string. Integral zooms reproduce the
+// sheet's own pixels one-for-one — that pairing of nearest filtering with integer
+// mapping IS the crisp-text design; see text.c's fontZoom() for the full argument.
 //
 // (x, y) is the TOP-LEFT of the line, +y DOWN — sim/uilayout's convention, same as
 // gfx/uidraw.h's UiRect. `screen_h` is the height of the target being drawn to —
@@ -69,24 +75,22 @@ void textBind(void);
 // the boundary between layout above and vertices below, and a flip anywhere else
 // would be a flip in two places.
 //
-// `scale` multiplies the font's native FONT_CELL_W x FONT_CELL_H cell in both axes —
-// 1.0 draws at native size (8 px tall). (cr, cg, cb, ca) tints every glyph's vertex
-// colour; the sheet itself carries no colour, only ink coverage (see
-// tools/gen_font.py's "ink is opaque white" note), the same convention
-// source/gfx/atlas.c's ATLAS_STAR and ATLAS_PLUME cells use.
+// (cr, cg, cb, ca) tints every glyph's vertex colour; the sheet itself carries no
+// colour, only white ink coverage, the same convention source/gfx/atlas.c's
+// ATLAS_STAR and ATLAS_PLUME cells use.
 int textDraw(const char *s, float x, float y, float scale, int screen_h,
              float cr, float cg, float cb, float ca,
              Vertex *out, int max);
 
-// The width `s` would occupy at `scale`, in pixels — a plain multiply, because this
-// font is FIXED-WIDTH (tools/gen_font.py's manifest documents why: nothing about a
-// condensed, numeric-heavy HUD font needs proportional spacing, so there is no
-// per-glyph advance table to sum). Counts every byte of `s`, including spaces, the
-// same as textDraw advances the cursor for one.
+// The width `s` would occupy at `scale`, in pixels — summed from the SAME per-glyph
+// advance table textDraw steps its pen by, so layout maths and drawn geometry cannot
+// disagree about where a string ends. Counts every byte of `s`, including spaces,
+// each at its table advance (out-of-range bytes at FONT_DEFAULT_ADV_PX).
 float textWidth(const char *s, float scale);
 
-// The height one line occupies at `scale`, in pixels — FONT_CELL_H * scale, rounded
-// the same way every other pixel-space caller in this project rounds: not at all
-// until the final int cast, so a caller stacking N lines can multiply this rather
-// than accumulate N roundings.
+// The height one line occupies at `scale`, in pixels — FONT_LINE_PX * zoom, where
+// FONT_LINE_PX comes from the generated manifest (12 px: the sheet cell divided by
+// FONT_SS). Rounded the same way every other pixel-space caller in this project
+// rounds: not at all until the final int cast, so a caller stacking N lines can
+// multiply this rather than accumulate N roundings.
 int textHeight(float scale);

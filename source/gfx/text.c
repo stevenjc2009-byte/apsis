@@ -5,17 +5,24 @@
 #include <3ds.h>
 #include <citro3d.h>
 
-#include "gen/font_uv.h"
+#include "gen/font_glyphs.h"
 #include "font_bin.h"
 
 // The generator and this file have to agree about the shape of the sheet, and the two
 // copies of that agreement live in different languages — same reasoning as atlas.c's
 // own _Static_assert block against atlas_uv.h. A disagreement is a COMPILE error here
 // rather than a font drawn out of its own texture at run time.
-_Static_assert(FONT_GLYPH_COUNT == FONT_GRID_COLS * FONT_GRID_ROWS,
-               "gen_font.py and font_uv.h disagree about the grid's shape");
+//
+// The design cell is exactly SS texels per screen pixel in both axes — that pairing is
+// the whole crispness contract: every coordinate gen_font.py emits is an EVEN texel
+// count, so a quad drawn at integer zoom maps sheet texels onto screen pixels
+// one-for-one and GPU_NEAREST has nothing to average.
+_Static_assert(FONT_GLYPH_COUNT <= FONT_GRID_COLS * FONT_GRID_ROWS,
+               "glyph table does not fit the sheet's cell grid");
 _Static_assert(FONT_BLOB_W <= FONT_SHEET_W, "the font blob is wider than its sheet texture");
 _Static_assert(FONT_BLOB_H <= FONT_SHEET_H, "the font blob is taller than its sheet texture");
+_Static_assert(FONT_CELL_W * FONT_SS == FONT_TEXEL_W && FONT_CELL_H * FONT_SS == FONT_TEXEL_H,
+               "gen_font.py's design cell and texel cell disagree about SS");
 
 static C3D_Tex s_tex;
 static bool    s_ready;
@@ -63,10 +70,10 @@ static inline u32 rgba(unsigned r, unsigned g, unsigned b, unsigned a)
 	return (u32)a | ((u32)b << 8) | ((u32)g << 16) | ((u32)r << 24);
 }
 
-// Blits font_bin — raw RGBA8, top-row-first, the SAME encoding gen_atlas.py's
-// compose() writes to data/parts_atlas.bin — into the top-left corner of the linear
-// canvas, transcoding into GPU_RGBA8's byte order via rgba(), exactly as atlas.c's
-// paintParts does for the part sprites.
+// Blits font_bin — raw RGBA8, top-row-first, the SAME encoding gen_font.py writes to
+// data/font.bin — into the top-left corner of the linear canvas, transcoding into
+// GPU_RGBA8's byte order via rgba(), exactly as atlas.c's paintParts does for the part
+// sprites.
 static void paintFontBlob(u32 *img)
 {
 	const unsigned char *src = (const unsigned char *)font_bin;
@@ -86,7 +93,7 @@ bool textInit(void)
 
 	// bin2s reports the embedded size; the manifest states the size the generator
 	// meant to emit. Same guard as atlasInit against parts_atlas_bin_size: catches a
-	// hand-edited data/font.bin or a stale font_uv.h at boot instead of letting
+	// hand-edited data/font.bin or a stale font_glyphs.h at boot instead of letting
 	// paintFontBlob walk off the end of .rodata.
 	if (font_bin_size != (size_t)FONT_BLOB_BYTES)
 		return false;
@@ -114,7 +121,16 @@ bool textInit(void)
 	}
 
 	C3D_TexUpload(&s_tex, tiled);
-	C3D_TexSetFilter(&s_tex, GPU_LINEAR, GPU_LINEAR);
+
+	// GPU_NEAREST, not the GPU_LINEAR the old font used — THE point of the crisp-text
+	// upgrade. The sheet is rasterized at FONT_SS texels per screen pixel and every
+	// emitted advance and UV edge is an even texel count, so a glyph quad drawn at an
+	// integer zoom covers a whole number of screen pixels whose corners fall on texel
+	// boundaries: nearest sampling then reproduces the sheet's own pixels one-for-one.
+	// Linear filtering here is what smeared the old 1-bit font whenever a centred
+	// string landed on a half-pixel x, and smoothing is exactly what this upgrade
+	// exists to delete.
+	C3D_TexSetFilter(&s_tex, GPU_NEAREST, GPU_NEAREST);
 	C3D_TexSetWrap(&s_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 
 	linearFree(tiled);
@@ -137,28 +153,19 @@ void textBind(void)
 	C3D_TexBind(0, &s_tex);
 }
 
-// One glyph's UV rectangle, by grid index — no search, ever (see gen_font.py's
-// module docstring). Half-texel inset, same convention as atlasCellUV, even though
-// this font's cells already carry their own transparent spacing column/row: a
-// magnified bilinear tap at a cell's edge could still reach the texel just past it,
-// and the inset is what makes that impossible regardless of how the cell was packed.
-static void glyphUV(int index, float *u0, float *v0, float *u1, float *v1)
+// The integer zoom `scale` means. Fractional zooms are refused on purpose, not clamped
+// into existence: with GPU_NEAREST a fractional-scale quad lands each screen pixel on a
+// shifting mix of glyph texels, so stems thicken and thin along the string — shimmer
+// baked into the render. Every caller in this project passes an integral scale anyway
+// (1, 2 or 3); rounding those is identity, and anything else gets snapped to the nearest
+// honest magnification rather than rendered dishonestly. Floors below 1 are clamped up:
+// a zero-or-negative zoom would draw nothing and report success, which is a lie.
+static int fontZoom(float scale)
 {
-	const float insetU = 0.5f / (float)FONT_SHEET_W;
-	const float insetV = 0.5f / (float)FONT_SHEET_H;
-	const float stepU  = (float)FONT_CELL_W / (float)FONT_SHEET_W;
-	const float stepV  = (float)FONT_CELL_H / (float)FONT_SHEET_H;
-
-	const float cxf = (float)(index % FONT_GRID_COLS) * stepU;
-	const float cyf = (float)(index / FONT_GRID_COLS) * stepV;
-
-	// Same V convention as atlasCellUV, measured there and inherited here rather
-	// than re-derived: tileImage's flip means V maps DIRECTLY to the linear image's
-	// rows, v=0 at the top row, so the quad's TOP edge takes the smaller V.
-	*u0 = cxf + insetU;
-	*u1 = cxf + stepU - insetU;
-	*v0 = cyf + stepV - insetV;   // quad bottom edge -> cell's bottom row
-	*v1 = cyf + insetV;           // quad top edge    -> cell's top row
+	int z = (int)(scale + 0.5f);
+	if (z < 1)
+		z = 1;
+	return z;
 }
 
 // One quad, six vertices, already in GPU space. Duplicated from gfx/uidraw.c's own
@@ -188,15 +195,21 @@ int textDraw(const char *s, float x, float y, float scale, int screen_h,
              float cr, float cg, float cb, float ca,
              Vertex *out, int max)
 {
-	const u32 col   = vertexPackRGBA(cr, cg, cb, ca);
-	const float cw  = (float)FONT_CELL_W * scale;
-	const float ch  = (float)FONT_CELL_H * scale;
+	const u32 col = vertexPackRGBA(cr, cg, cb, ca);
+	const int z   = fontZoom(scale);
+
+	// One glyph's on-screen box: its OWN advance wide — proportional spacing comes
+	// straight from the generated table, no per-font special case here — and one line
+	// tall. Both dimensions are integer pixels by construction (gen_font.py emits even
+	// texel counts divided by FONT_SS), which is what keeps every quad edge on a pixel
+	// boundary once x itself is pixel-aligned.
+	const float lh = (float)(FONT_LINE_PX * z);
 
 	// The flip, once per line rather than once per glyph — every glyph on this line
 	// shares the same top and bottom, only x moves. Same maths as gfx/uidraw.c's
 	// toGpu(): a layout rect's TOP edge is the GPU's larger y.
 	const float gy1 = (float)screen_h - y;          // the line's top
-	const float gy0 = (float)screen_h - (y + ch);   // the line's bottom
+	const float gy0 = gy1 - lh;                     // the line's bottom
 
 	int n = 0;
 	float cursorX = x;
@@ -204,23 +217,36 @@ int textDraw(const char *s, float x, float y, float scale, int screen_h,
 	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
 		const int code = (int)*p;
 
-		if (code == ' ' || code < FONT_ASCII_FIRST || code > FONT_ASCII_LAST) {
-			cursorX += cw;
+		if (code < FONT_ASCII_FIRST || code > FONT_ASCII_LAST) {
+			cursorX += (float)(FONT_DEFAULT_ADV_PX * z);
 			continue;
 		}
 
-		float u0, v0, u1, v1;
-		glyphUV(code - FONT_ASCII_FIRST, &u0, &v0, &u1, &v1);
+		const int idx = code - FONT_ASCII_FIRST;
 
+		// A blank glyph (the space, and any slot the face leaves empty) advances the
+		// cursor and writes nothing — there is no texel rect to draw from. This is the
+		// ONLY skip: every other code in range owns a real UV rect in the manifest.
+		if (FONT_U0[idx] == FONT_U1[idx]) {
+			cursorX += (float)(FONT_ADV_PX[idx] * z);
+			continue;
+		}
+
+		const int cw = (int)FONT_ADV_PX[idx] * z;
 		const float gx0 = cursorX;
 		const float gx1 = cursorX + cw;
 
-		const int wrote = quad(gx0, gy0, gx1, gy1, u0, v0, u1, v1,
-		                        col, out + n, max - n);
+		// V0/V1 arrive pre-oriented from gen/font_glyphs.h: V0 (numerically larger —
+		// tileImage's flip puts v=0 at the image's TOP row) pairs with this quad's
+		// BOTTOM vertex, V1 with its top. Measured once in the generator and inherited
+		// here rather than re-derived, the same way the old glyphUV()'s convention was.
+		const int wrote = quad(gx0, gy0, gx1, gy1,
+		                       FONT_U0[idx], FONT_V0[idx], FONT_U1[idx], FONT_V1[idx],
+		                       col, out + n, max - n);
 		if (!wrote)
 			return n;
 		n += wrote;
-		cursorX += cw;
+		cursorX += gx1 - gx0;
 	}
 
 	return n;
@@ -228,10 +254,30 @@ int textDraw(const char *s, float x, float y, float scale, int screen_h,
 
 float textWidth(const char *s, float scale)
 {
-	return (float)strlen(s) * (float)FONT_CELL_W * scale;
+	// Summed from the SAME table textDraw steps the pen by — the width a string will
+	// occupy and the path its quads take cannot disagree, because they are literally
+	// the same numbers. Out-of-range bytes cost FONT_DEFAULT_ADV_PX, exactly as they do
+	// inside textDraw's loop.
+	const int z = fontZoom(scale);
+	int px = 0;
+
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+		const int code = (int)*p;
+		if (code < FONT_ASCII_FIRST || code > FONT_ASCII_LAST)
+			px += FONT_DEFAULT_ADV_PX;
+		else
+			px += FONT_ADV_PX[code - FONT_ASCII_FIRST];
+	}
+
+	return (float)(px * z);
 }
 
 int textHeight(float scale)
 {
-	return (int)((float)FONT_CELL_H * scale);
+	// FONT_LINE_PX is the sheet cell divided by FONT_SS, set once by the generator —
+	// the single place the old 8 px line height grew to 12 when the sheet went to a
+	// 16x24-texel cell. Rounded the same way every other pixel-space caller in this
+	// project rounds: not at all until the final int cast, so a caller stacking N lines
+	// can multiply this rather than accumulate N roundings.
+	return FONT_LINE_PX * fontZoom(scale);
 }

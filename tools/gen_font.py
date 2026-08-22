@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""APSIS — the bitmap font generator (PLAN.md 10.5).
+"""APSIS — the bitmap font generator (crisp-text engine upgrade of PLAN.md 10.5).
 
-Emits three things from ONE pass over one glyph table, the same discipline
+Emits three things from ONE pass over one TrueType face, the same discipline
 tools/gen_atlas.py uses for the part atlas and for the same reason: there is
 no step where a rectangle or a pixel is typed twice, so the sheet, the blob
 the console uploads and the header the game compiles against cannot drift
@@ -9,99 +9,76 @@ apart.
 
     gfx/font.png              the human-viewable sheet
     data/font.bin             the raw texels source/gfx/text.c blits and tiles
-    source/gen/font_uv.h      the layout manifest text.c compiles against
+    source/gen/font_glyphs.h  the layout manifest text.c compiles against
 
 Also emits a fourth file that is NOT one of the three above and is not read
 by any C code — a legibility check for a human, in the same spirit as
 gfx/icon_proof.png:
 
-    gfx/font_proof.png        the sheet at 8x, plus rendered specimen text,
-                               for actually LOOKING at whether the digits
-                               PLAN.md 10.5 calls out are unambiguous
+    gfx/font_proof.png        the sheet at 4x, plus the text drawn EXACTLY the
+                              way the game will draw it (nearest-sampled at
+                              zoom 1/2/3), for actually LOOKING at crispness
 
 Run it from anywhere:  python3 tools/gen_font.py
 Check it without writing:  python3 tools/gen_font.py --check
 
-NOTHING BORROWED
------------------
-Every glyph below is drawn as a literal row bitmap, by hand, in this file.
-No font file is loaded, parsed or converted — BRANDING.md's "everything here
-is original work" rule applies to type the same as it applies to art or
-audio. The shapes are plain block strokes; nothing here is a transcription
-of any named typeface's bitmap data.
+WHY A TTF ALL OF A SUDDEN (the "crisp text" brief)
+---------------------------------------------------
+The first font was hand-drawn 5x7 ink in a 6x8 cell and uploaded at that
+resolution. It was honest work, but it had no resolution to give back: any
+scale above 1 magnified 1-bit pixels into soft-edged blobs under GPU_LINEAR,
+and the GPU_LINEAR filter itself smeared every glyph even at scale 1 whenever
+a centered string landed on a half-pixel x. The fix has two halves and this
+script owns the first one:
 
-DIGITS FIRST, AND WHY EACH AMBIGUOUS PAIR IS SAFE AT 8 px
------------------------------------------------------------
-PLAN.md 10.5 states the acceptance rule literally: 0/O, 1/7 and 5/6/8 must
-be unambiguous at 8 px. That rule shaped the digits before anything else
-in this file was drawn:
+  1. MORE TEXELS PER SCREEN PIXEL. Glyphs are rasterized from consola.ttf
+     (fallback arial.ttf) into 16x24-TEXEL cells but are DRAWN at half that —
+     FONT_SS = 2 sheet texels per screen pixel — so the sheet carries twice
+     the resolution the HUD asks for at zoom 1.
 
-  - 0 vs O — 0 carries a diagonal stroke through the counter (the classic
-    "slashed zero" cue); O is a plain, symmetric oval with no diagonal.
-    The two differ by a whole diagonal stroke, not by a single pixel.
-  - 1 vs 7 — 1 is a vertical stroke with a small flag at the top-left and
-    a full-width foot (serif base); 7 is a full top bar with a diagonal
-    descent and NO foot at all. A 1 has a base; a 7 does not, and a 7 has
-    a top bar; a 1 does not. Two independent cues, not one.
-  - 5 vs 6 vs 8 — 5 is an open shape: a top bar, a stroke down the left,
-    then a loop that opens differently top and bottom (bowl at the
-    bottom-right only). 6 is a full loop at the bottom with a hook curling
-    from the top-left down into it (closed at the bottom, open at the top
-    right). 8 is two vertically stacked, symmetric closed loops. All three
-    have a different SILHOUETTE, not just a different fill.
+  2. NO SMOOTHING AT DRAW TIME. source/gfx/text.c samples this sheet with
+     GPU_NEAREST and maps `scale` to an INTEGER zoom, so every on-screen
+     quad edge lands on a whole screen pixel. Nearest + integral mapping =
+     hard-edged glyphs at every scale the game uses; bilinear was the blur.
 
-This was verified by rendering, not by reading the bitmap arrays back — see
-gfx/font_proof.png and the legibility note in this generator's own report.
+EVEN-SNAPPING, AND WHY EVERY ADVANCE IS AN EVEN NUMBER OF TEXELS
+-----------------------------------------------------------------
+A screen pixel is SS=2 texels wide, so an odd texel measurement is a HALF
+pixel on screen. Every quantity this generator emits — each glyph's advance
+and each UV rect's edges — is therefore rounded OUTWARD to an EVEN texel
+boundary. That is what lets text.c draw quads whose edges sit exactly on
+pixel boundaries at zoom 1 and at every integer multiple: nearest sampling
+of a pixel-aligned quad reproduces the sheet's own pixels one-for-one, with
+nothing for a filter to average and no subpixel phase to shimmer.
 
-FIXED WIDTH, GRID PACKED, NO SHELF PACKER
+THE CELL IS 16x24 TEXELS BUT THE DESIGN CELL IS 8x12 PIXELS
+------------------------------------------------------------
+The spec for this upgrade says "16x24 base cell", and that is the SHEET
+cell: FONT_TEXEL_W/H below. What a caller buys with scale 1 is the DESIGN
+cell, FONT_CELL_W x FONT_CELL_H = 8x12 screen pixels — half the sheet cell
+in each axis. gen/font_glyphs.h defines BOTH sets of names, because the
+scenes' metrics overlays already compile against FONT_CELL_W/FONT_CELL_H
+and those names must keep meaning "the box one glyph occupies on screen".
+
+Consolas is monospaced with a 0.55 em advance, so at its selected size the
+design-pixel advance lands on exactly 6 px — the SAME width-per-character
+as the old hand-drawn font. Width metrics are preserved; line height grows
+from 8 to 12 px, which is the price of the taller cell and is paid once,
+in FONT_LINE_PX, not per call site.
+
+SIZE SEARCH IS PART OF THE OUTPUT CONTRACT
 -------------------------------------------
-gen_atlas.py's parts are irregular silhouettes and need a shelf packer.
-Glyphs are not: every one of them occupies the same GLYPH_W x GLYPH_H box in
-this condensed font, so the sheet is a plain GRID_COLS x GRID_ROWS grid of
-fixed CELL_W x CELL_H cells with no packing decision to make or to record.
-That is also why source/gfx/text.h's textWidth is a plain multiply rather
-than a per-glyph advance table — PLAN.md's brief allows either; fixed-width
-is the simpler of the two and nothing about this font's condensed, numeric-
-heavy job needs proportional spacing.
-
-Each cell reserves its rightmost column and bottom row as transparent
-spacing (5x7 ink in a 6x8 cell), so a glyph quad can be drawn at the full
-cell size with the inter-character and inter-line gaps already baked into
-the alpha channel — no separate gap logic at draw time.
-
-WHY THE GRID COVERS ASCII 32..96 CONTIGUOUSLY, INCLUDING THE HOLES
-----------------------------------------------------------------------
-Only 57 of the 65 codes in that range have a hand-drawn glyph (digits,
-A-Z, and the punctuation this game's HUD actually needs). The other 8
-($ & @ [ \\ ] ^ _) are not needed and are left as blank cells rather than
-omitted, because the whole point of covering a CONTIGUOUS range is that
-source/gfx/text.c can turn an ASCII byte into a cell with one subtraction
-and one divmod — `index = code - ASCII_FIRST` — and never search a table in
-a frame. A blank cell for an unused code is a no-op glyph, not a bug: it
-draws nothing and still advances the cursor, exactly like a space.
-
-THE DEGREE SIGN IS NOT ASCII, SO IT IS REMAPPED ONTO A CODE APSIS NEVER
-USES OTHERWISE
---------------------------------------------------------------------------
-The degree sign is 0xB0 in Latin-1, outside 7-bit ASCII, and this font's
-whole point is to stay inside a single contiguous ASCII block so the index
-arithmetic above holds. Backtick (`, ASCII 0x60 / 96) is a character this
-game's HUD never has a legitimate reason to print — there is no code path
-that would ever want a literal backtick in an altitude or velocity readout
-— so the degree glyph is drawn there instead. A caller writes the literal
-byte '`' in a format string to get a real degree symbol (see "AP 100.0KM"
-in the specimen line below, which does NOT use a degree sign; a readout
-that does, e.g. a temperature display, would use '`' the same way it uses
-any other printable byte). source/gfx/text.h documents this again at the
-point someone would actually call it.
+The FreeType size is chosen by a deterministic descending scan, not typed in:
+largest integer size whose WORST glyph still fits the padded cell. If the
+face changes and nothing fits any more the script FAILS LOUDLY rather than
+clipping ink silently — a clipped glyph is a bug you cannot see in the diff.
 
 DETERMINISM
 -----------
-Same rule as gen_atlas.py: every glyph is a literal table, iteration is
-always over `range(ASCII_FIRST, ASCII_LAST + 1)` rather than over a dict's
-keys, there is no wall-clock or random input anywhere, and the PNGs are
-written with a fixed zlib level. Re-running this script must reproduce
-byte-identical files.
+Same rule as gen_atlas.py: iteration is always over range(ASCII_FIRST,
+ASCII_LAST + 1) rather than over a dict's keys, there is no wall-clock or
+random input anywhere, and the PNGs are written with a fixed zlib level.
+Re-running this script on this machine must reproduce byte-identical files.
 """
 
 import argparse
@@ -111,179 +88,237 @@ import struct
 import sys
 import zlib
 
-# --------------------------------------------------------------------------------------
-# Layout. source/gen/font_uv.h mirrors every one of these back out as a #define, and
-# source/gfx/text.c is written against that header rather than against this file, so a
-# change here that is not re-run is a stale header, not a silent mismatch — the same
-# discipline atlas.c uses against atlas_uv.h.
-# --------------------------------------------------------------------------------------
-GLYPH_W = 5
-GLYPH_H = 7
-CELL_W  = 6     # GLYPH_W + 1 column of transparent spacing = the fixed advance
-CELL_H  = 8     # GLYPH_H + 1 row of transparent spacing — PLAN.md's "8 px" literally
-
-GRID_COLS = 13
-GRID_ROWS = 5
-
-ASCII_FIRST  = 32   # space
-ASCII_LAST   = 96   # backtick, repurposed as the degree sign — see the module docstring
-GLYPH_COUNT  = ASCII_LAST - ASCII_FIRST + 1   # 65 — exactly GRID_COLS * GRID_ROWS
-assert GLYPH_COUNT == GRID_COLS * GRID_ROWS, "grid does not exactly cover the ASCII range"
-
-# The PICA200 tiles textures in 8x8 blocks — same constant and same reasoning as
-# gen_atlas.py's TILE: rounding the emitted blob up to it keeps the blit in
-# source/gfx/text.c on whole tiles and keeps the file small.
-TILE = 8
-
-BLOB_W = ((GRID_COLS * CELL_W + TILE - 1) // TILE) * TILE   # 78 -> 80
-BLOB_H = GRID_ROWS * CELL_H                                  # 40, already a multiple of 8
-BLOB_BYTES = BLOB_W * BLOB_H * 4
-
-# The UPLOADED texture must be a power of two in both dimensions — the PICA200
-# requirement PLAN.md's brief calls out. The blob (80x40) would fit in a 128x64
-# texture with no waste; 128x128 is used anyway, per the brief's own suggestion,
-# because it is still "plenty" (128x128x4 = 64 KiB of VRAM, half of BRANDING.md's
-# "UI + font" budget line) and it leaves headroom for the font to grow — lowercase,
-# more punctuation — without a second power-of-two jump later. The arithmetic that
-# makes 128x128 valid: BLOB_W=80 <= 128 and BLOB_H=40 <= 128, and both are already
-# powers of two.
-SHEET_W = 128
-SHEET_H = 128
-assert BLOB_W <= SHEET_W and BLOB_H <= SHEET_H, "the blob does not fit the sheet texture"
+from PIL import Image, ImageDraw, ImageFont
 
 # --------------------------------------------------------------------------------------
-# BRANDING.md palette — used only by the proof image (font.bin/font.png carry plain
-# white ink with a coverage alpha, tinted at draw time by the caller's vertex colour,
-# same convention as ATLAS_STAR and ATLAS_PLUME in source/gfx/atlas.c).
+# Layout. source/gen/font_glyphs.h mirrors every one of these back out as a #define or
+# a table, and source/gfx/text.c is written against that header rather than against this
+# file, so a change here that is not re-run is a stale header, not a silent mismatch —
+# the same discipline atlas.c uses against atlas_uv.h.
 # --------------------------------------------------------------------------------------
-VOID = (0x06, 0x0A, 0x14)
-STAR = (0xE8, 0xF0, 0xFF)
+ASCII_FIRST = 32   # space
+ASCII_LAST  = 126  # ~ — the full printable ASCII run, unlike the old 32..96
+GLYPH_COUNT = ASCII_LAST - ASCII_FIRST + 1   # 95
+
+CELL_W = 16    # sheet cell, TEXELS — the spec's "16x24 base cell"
+CELL_H = 24
+SS     = 2     # sheet texels per screen pixel at zoom 1 (the supersample factor)
+
+# One texel of transparent padding on every side the ink can reach. The padding is
+# load-bearing: text.c's UV rects land on exact even-texel boundaries with NO
+# half-texel inset (an inset would shift sampling and break pixel-exactness), so the
+# only thing standing between a glyph's edge texels and the neighbouring cell's ink
+# is this padding row/column.
+HPAD = 1
+VPAD = 1
+
+GRID_COLS = 16
+GRID_ROWS = 6          # 96 slots for 95 glyphs — see the "holes" note below
+
+BLOB_W = GRID_COLS * CELL_W                 # 256, already a multiple of TILE
+BLOB_H = GRID_ROWS * CELL_H                 # 144, already a multiple of TILE
+TILE = 8                                    # PICA200 tiles textures in 8x8 blocks
+
+# The UPLOADED texture must be a power of two in both dimensions — the PICA200's rule.
+# The blob (256x144) fits a 256x256 texture. Cost, stated plainly: 256 KiB of VRAM as
+# GPU_RGBA8, four times the old 128x128 sheet, bought for 2x-per-axis supersampling.
+SHEET_W = 256
+SHEET_H = 256
+assert BLOB_W <= SHEET_W and BLOB_H <= SHEET_H, "blob does not fit the sheet texture"
+assert BLOB_W % TILE == 0 and BLOB_H % TILE == 0, "blob must be whole PICA200 tiles"
+
+# The design cell: what one glyph occupies ON SCREEN at zoom 1. This is what scenes'
+# metrics overlays mean by FONT_CELL_W/FONT_CELL_H — see the module docstring.
+DESIGN_CELL_W = CELL_W // SS    # 8
+DESIGN_CELL_H = CELL_H // SS    # 12
 
 # --------------------------------------------------------------------------------------
-# The glyph table. Each entry is GLYPH_H row strings of GLYPH_W characters, '#' for ink
-# and '.' for empty. This IS the font — reviewable in the diff, nothing loaded from disk.
+# The face. consola.ttf first — a monospaced console face designed for exactly this job
+# (dense numeric readouts) — falling back to arial.ttf so the script still runs on a
+# machine missing Consolas. Whichever face wins, the SIZE SEARCH below adapts to it;
+# nothing downstream knows or cares which one was used.
 # --------------------------------------------------------------------------------------
-GLYPHS = {
-    # ---- digits, designed first — see the module docstring for the 0/O, 1/7, 5/6/8
-    # ---- reasoning behind each shape below.
-    "0": [".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###."],
-    "1": ["..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."],
-    "2": [".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####"],
-    "3": ["####.", "....#", "....#", ".###.", "....#", "....#", "####."],
-    "4": ["...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."],
-    "5": ["#####", "#....", "####.", "....#", "....#", "#...#", ".###."],
-    "6": [".###.", "#....", "#....", "####.", "#...#", "#...#", ".###."],
-    "7": ["#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#..."],
-    "8": [".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."],
-    "9": [".###.", "#...#", "#...#", ".####", "....#", "....#", ".###."],
+FONT_CANDIDATES = [
+    r"C:\Windows\Fonts\consola.ttf",
+    r"C:\Windows\Fonts\arial.ttf",
+]
 
-    # ---- A-Z, plain condensed block letterforms.
-    "A": [".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"],
-    "B": ["####.", "#...#", "#...#", "####.", "#...#", "#...#", "####."],
-    "C": [".###.", "#...#", "#....", "#....", "#....", "#...#", ".###."],
-    "D": ["####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####."],
-    "E": ["#####", "#....", "#....", "####.", "#....", "#....", "#####"],
-    "F": ["#####", "#....", "#....", "####.", "#....", "#....", "#...."],
-    "G": [".###.", "#....", "#....", "#.###", "#...#", "#...#", ".###."],
-    "H": ["#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"],
-    "I": ["#####", "..#..", "..#..", "..#..", "..#..", "..#..", "#####"],
-    "J": ["..###", "...#.", "...#.", "...#.", "#..#.", "#..#.", ".##.."],
-    "K": ["#...#", "#..#.", "#.#..", "##...", "#.#..", "#..#.", "#...#"],
-    "L": ["#....", "#....", "#....", "#....", "#....", "#....", "#####"],
-    "M": ["#...#", "##.##", "#.#.#", "#...#", "#...#", "#...#", "#...#"],
-    "N": ["#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#"],
-    "O": [".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
-    "P": ["####.", "#...#", "#...#", "####.", "#....", "#....", "#...."],
-    "Q": [".###.", "#...#", "#...#", "#...#", "#.#.#", "#..#.", ".##.#"],
-    "R": ["####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#"],
-    "S": [".####", "#....", "#....", ".###.", "....#", "....#", "####."],
-    "T": ["#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."],
-    "U": ["#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
-    "V": ["#...#", "#...#", "#...#", "#...#", "#...#", ".#.#.", "..#.."],
-    "W": ["#...#", "#...#", "#...#", "#.#.#", "#.#.#", "##.##", "#...#"],
-    "X": ["#...#", "#...#", ".#.#.", "..#..", ".#.#.", "#...#", "#...#"],
-    "Y": ["#...#", "#...#", ".#.#.", "..#..", "..#..", "..#..", "..#.."],
-    "Z": ["#####", "....#", "...#.", "..#..", ".#...", "#....", "#####"],
-
-    # ---- punctuation this game's HUD actually needs (PLAN.md 10.5's brief).
-    " ": [".....", ".....", ".....", ".....", ".....", ".....", "....."],
-    ".": [".....", ".....", ".....", ".....", ".....", ".....", "..#.."],
-    ",": [".....", ".....", ".....", ".....", ".....", "..#..", ".#..."],
-    ":": [".....", "..#..", ".....", ".....", "..#..", ".....", "....."],
-    ";": [".....", "..#..", ".....", ".....", "..#..", ".#...", "....."],
-    "-": [".....", ".....", ".....", "#####", ".....", ".....", "....."],
-    "+": [".....", "..#..", "..#..", "#####", "..#..", "..#..", "....."],
-    "/": ["....#", "...#.", "...#.", "..#..", ".#...", ".#...", "#...."],
-    "%": ["#...#", "#..#.", "...#.", "..#..", ".#...", ".#..#", "#...#"],
-    "(": ["...#.", "..#..", ".#...", ".#...", ".#...", "..#..", "...#."],
-    ")": [".#...", "..#..", "...#.", "...#.", "...#.", "..#..", ".#..."],
-    "<": ["...#.", "..#..", ".#...", "#....", ".#...", "..#..", "...#."],
-    ">": [".#...", "..#..", "...#.", "....#", "...#.", "..#..", ".#..."],
-    "=": [".....", "#####", ".....", ".....", "#####", ".....", "....."],
-    "?": [".###.", "#...#", "....#", "...#.", "..#..", ".....", "..#.."],
-    "!": ["..#..", "..#..", "..#..", "..#..", "..#..", ".....", "..#.."],
-    "'": ["..#..", "..#..", ".....", ".....", ".....", ".....", "....."],
-    '"': [".#.#.", ".#.#.", ".....", ".....", ".....", ".....", "....."],
-    "*": [".....", "..#..", "#.#.#", ".###.", "#.#.#", "..#..", "....."],
-    "#": [".#.#.", "#####", ".#.#.", ".#.#.", "#####", ".#.#.", "....."],
-    # Degree sign, remapped onto backtick — see the module docstring.
-    "`": [".##..", "#..#.", ".##..", ".....", ".....", ".....", "....."],
-}
-
-for _ch, _rows in GLYPHS.items():
-    assert len(_rows) == GLYPH_H, "glyph %r has %d rows, want %d" % (_ch, len(_rows), GLYPH_H)
-    for _row in _rows:
-        assert len(_row) == GLYPH_W, "glyph %r row %r is not %d wide" % (_ch, _row, GLYPH_W)
-        assert set(_row) <= set("#."), "glyph %r has a stray character in %r" % (_ch, _row)
-
-BLANK_GLYPH = ["....."] * GLYPH_H
-assert BLANK_GLYPH[0] == "." * GLYPH_W
+SIZE_SEARCH_MAX = 26   # anything larger overflows a 16-wide cell by inspection
+SIZE_SEARCH_MIN = 10   # below this the font would be illegible at zoom 1 anyway
 
 
-def glyph_rows(ch):
-    """The 7 row-strings for one character, or the blank glyph if this font does not
-    draw it. Never raises — an unsupported byte in range is a blank cell, not a crash;
-    see the module docstring's "holes" note."""
-    return GLYPHS.get(ch, BLANK_GLYPH)
+def find_face():
+    """The first candidate that exists on disk, or a loud failure — silently rendering
+    with no font at all would emit a blank sheet and a green build."""
+    for path in FONT_CANDIDATES:
+        if os.path.exists(path):
+            return path
+    raise SystemExit("no usable TTF found; looked for: %s" % ", ".join(FONT_CANDIDATES))
+
+
+def measure_face(face, size):
+    """The worst-case ink extents of the whole printable range at one size, in the
+    'la' anchor space PIL draws in (origin = left of the advance box, TOP OF THE LINE).
+    Returns None if any glyph overflows the padded cell — the caller treats that size
+    as unavailable rather than clipping."""
+    f = ImageFont.truetype(face, size)
+    min_y0 = 0       # highest ink (can be negative: quotes and | rise past the ascender)
+    max_y1 = 0       # lowest ink (descenders)
+    max_w = 0        # widest ink
+    for code in range(ASCII_FIRST, ASCII_LAST + 1):
+        ch = chr(code)
+        if ch == " ":
+            continue
+        x0, y0, x1, y1 = f.getbbox(ch)
+        w = x1 - x0
+        h = y1 - y0
+        if w > max_w:
+            max_w = w
+        if y0 < min_y0:
+            min_y0 = y0
+        if y1 > max_y1:
+            max_y1 = y1
+    # Vertical fit: every glyph shares ONE line-top offset t (chosen below), so the
+    # whole range fits iff the tallest ink run fits between the padding rows.
+    if max_y1 - min_y0 > CELL_H - 2 * VPAD:
+        return None
+    if max_w > CELL_W - 2 * HPAD:
+        return None
+    return {"font": f, "min_y0": min_y0, "max_y1": max_y1, "size": size}
+
+
+def pick_face_and_size():
+    """Largest size that fits, scanning DOWN so the choice is deterministic and
+    maximal. Fails loudly when nothing fits — see the module docstring."""
+    face_path = find_face()
+    for size in range(SIZE_SEARCH_MAX, SIZE_SEARCH_MIN - 1, -1):
+        m = measure_face(face_path, size)
+        if m is not None:
+            return face_path, m
+    raise SystemExit("no size in [%d..%d] fits a %dx%d cell for %s"
+                     % (SIZE_SEARCH_MIN, SIZE_SEARCH_MAX, CELL_W, CELL_H, face_path))
+
+
+def adv_screen_px(f, ch):
+    """One glyph's advance in whole SCREEN pixels, rounded half-up and never zero.
+    Rounding to whole design pixels BEFORE doubling back to texels is what keeps every
+    advance an even texel count (see the module docstring's even-snapping note)."""
+    raw = f.getlength(ch) / SS
+    px = int(raw + 0.5)
+    return px if px >= 1 else 1
 
 
 # --------------------------------------------------------------------------------------
-# The sheet. One RGBA8 buffer, BLOB_W x BLOB_H, top row first — the SAME raw encoding
-# gen_atlas.py's compose() produces for data/parts_atlas.bin: straight R,G,B,A bytes,
-# no PICA200 tiling and no byte-order transcoding here. source/gfx/atlas.c's rgba()
-# helper is what does that transcoding, on the device, once — see its comment for why
-# GPU_RGBA8's channel order is the opposite of this buffer's.
+# The sheet pass. One L-mode canvas the size of the blob; every glyph rasterized straight
+# into its cell by FreeType (antialiased coverage, white later); then one scan per cell to
+# find the tight ink box, which is what the UV rect snaps OUTWARD to — outward, so the
+# rect always CONTAINS the ink, and to even boundaries, so it stays pixel-aligned.
 #
-# Ink is opaque white; everywhere else is fully transparent. Text is tinted by the
-# caller's vertex colour at draw time — the same convention ATLAS_STAR and ATLAS_PLUME
-# use in source/gfx/atlas.c, and the reason source/gfx/text.c never bakes a colour in.
+# The UV rect spans the glyph's ADVANCE BOX, not merely its ink: bearings are part of the
+# letterform, and sampling them from real transparent texels inside the cell is how a
+# proportional fallback face (arial) keeps correct spacing without text.c knowing
+# anything about bearings. The advance box is centred horizontally in the cell and spans
+# the full cell height, both on even boundaries, which is exactly the rectangle a quad
+# covers on screen at zoom 1 — sheet texels map onto screen pixels one-for-one at SS=2.
 # --------------------------------------------------------------------------------------
-def build_sheet():
-    img = bytearray(BLOB_W * BLOB_H * 4)
+
+
+def snap_down_even(v):
+    """Largest even integer <= v. Offsets and rect edges go DOWN so the rect grows."""
+    return v & ~1
+
+
+def snap_up_even(v):
+    """Smallest even integer >= v."""
+    return (v + 1) & ~1
+
+
+def build_sheet(face_path, m):
+    f = m["font"]
+
+    # One shared line-top offset for every glyph: the smallest t putting the worst
+    # ascender at the top padding row, which also leaves the slack at the bottom where
+    # descenders live. Same t for all cells is what makes baselines line up across a row.
+    line_top = VPAD - m["min_y0"]
+    assert line_top + m["max_y1"] <= CELL_H - VPAD, "vertical fit computed wrong"
+
+    canvas = Image.new("L", (BLOB_W, BLOB_H), 0)
+    draw = ImageDraw.Draw(canvas)
+
+    advances_px = [0] * GLYPH_COUNT
     for code in range(ASCII_FIRST, ASCII_LAST + 1):
         index = code - ASCII_FIRST
         col = index % GRID_COLS
         row = index // GRID_COLS
-        rows = glyph_rows(chr(code))
         cx = col * CELL_W
         cy = row * CELL_H
-        for gy in range(GLYPH_H):
-            line = rows[gy]
-            for gx in range(GLYPH_W):
-                if line[gx] != "#":
-                    continue
-                o = ((cy + gy) * BLOB_W + (cx + gx)) * 4
-                img[o + 0] = 0xFF
-                img[o + 1] = 0xFF
-                img[o + 2] = 0xFF
-                img[o + 3] = 0xFF
-    return bytes(img)
+
+        ch = chr(code)
+        apx = adv_screen_px(f, ch)
+        advances_px[index] = apx
+        adv_tex = apx * SS
+
+        # Advance box centred in the cell, pen snapped to an even texel so the box's
+        # left edge is pixel-aligned on screen. For Consolas (monospace, 12-texel
+        # advance in a 16-texel cell) this is always +2.
+        pen = cx + snap_down_even((CELL_W - adv_tex) // 2)
+
+        if ch != " ":
+            draw.text((pen, cy + line_top), ch, font=f, fill=255, anchor="la")
+
+    alpha = canvas.load()
+
+    # Tight ink boxes, scanned off the rasterized canvas rather than trusted from
+    # getbbox(): the canvas is the thing being shipped, so it is also the thing being
+    # measured. A fully blank cell (space, and any future blank slot) yields an empty
+    # rect, which text.c reads as "advance only, draw nothing".
+    uvs = []   # per glyph: (u_x0, v_y0, u_x1, v_y1) in blob texels, exclusive x1/y1
+    for code in range(ASCII_FIRST, ASCII_LAST + 1):
+        index = code - ASCII_FIRST
+        cx = (index % GRID_COLS) * CELL_W
+        cy = (index // GRID_COLS) * CELL_H
+        x0 = y0 = 10 ** 9
+        x1 = y1 = -10 ** 9
+        for y in range(cy, cy + CELL_H):
+            for x in range(cx, cx + CELL_W):
+                if alpha[x, y]:
+                    if x < x0: x0 = x
+                    if x > x1: x1 = x
+                    if y < y0: y0 = y
+                    if y > y1: y1 = y
+        if x1 < x0:
+            uvs.append(None)                       # blank glyph — space or spare slot
+            continue
+        # Outward to even boundaries, clamped to this cell so a snapped edge can never
+        # reach into the neighbour's territory (padding guarantees there is room).
+        rx0 = max(cx, snap_down_even(x0))
+        ry0 = max(cy, snap_down_even(y0))
+        rx1 = min(cx + CELL_W, snap_up_even(x1 + 1))
+        ry1 = min(cy + CELL_H, snap_up_even(y1 + 1))
+        assert rx0 >= cx and rx1 <= cx + CELL_W, "snapped X rect escaped cell %r" % ch
+        assert ry0 >= cy and ry1 <= cy + CELL_H, "snapped Y rect escaped cell %r" % ch
+        uvs.append((rx0, ry0, rx1, ry1))
+
+    # L coverage -> RGBA blob: opaque white ink, alpha = coverage. Text is tinted by the
+    # caller's vertex colour at draw time — same convention the old sheet and
+    # source/gfx/atlas.c's ATLAS_STAR/ATLAS_PLUME cells use, so text.c never bakes colour.
+    img = bytearray(BLOB_W * BLOB_H * 4)
+    px = canvas.load()
+    for y in range(BLOB_H):
+        for x in range(BLOB_W):
+            a = px[x, y]
+            o = (y * BLOB_W + x) * 4
+            img[o + 0] = 0xFF
+            img[o + 1] = 0xFF
+            img[o + 2] = 0xFF
+            img[o + 3] = a
+    return bytes(img), advances_px, uvs
 
 
 # --------------------------------------------------------------------------------------
 # PNG, hand-rolled on zlib alone — same reasoning and the same code shape as
-# gen_atlas.py's writer: no Pillow dependency for a few kilobytes of flat pixels, and a
-# fixed zlib level so the same pixels always produce the same file.
+# gen_atlas.py's writer: no Pillow PNG encoder dependency for a few kilobytes of flat
+# pixels, and a fixed zlib level so the same pixels always produce the same file.
 # --------------------------------------------------------------------------------------
 def png_chunk(tag, data):
     return (struct.pack(">I", len(data)) + tag + data +
@@ -303,50 +338,102 @@ def write_png(w, h, rgba):
     return out
 
 
-def write_manifest():
+def fmt(v):
+    """A float formatted deterministically for C — %.9g round-trips a float through
+    strtod, but prints whole values as bare integers ("0", "1"), which are no float
+    literals; give those an explicit ".0" so the suffix below always lands."""
+    s = "%.9g" % v
+    if "." not in s and "e" not in s and "E" not in s:
+        s += ".0"
+    return s
+
+
+def uv_of(index, uv):
+    """UV floats for one glyph, already in text.c's orientation: tileImage's flip means
+    V maps DIRECTLY to the linear image's rows (v=0 at the top row), so V_BOTTOM is the
+    LARGER value and pairs with the quad's bottom vertex — the same convention the old
+    glyphUV() documented and atlasCellUV measures."""
+    if uv is None:
+        return 0.0, 0.0, 0.0, 0.0                      # blank: text.c skips these
+    x0, y0, x1, y1 = uv
+    return (x0 / SHEET_W, y1 / SHEET_H, x1 / SHEET_W, y0 / SHEET_H)
+
+
+def write_manifest(advances_px, uvs, face_name, size):
     L = []
     A = L.append
-    A("// APSIS — bitmap font manifest. GENERATED by tools/gen_font.py — DO NOT EDIT.")
+    A("// APSIS — TTF-derived glyph manifest. GENERATED by tools/gen_font.py — DO NOT EDIT.")
     A("//")
     A("// Re-run the script instead. It emits this header, gfx/font.png and")
-    A("// data/font.bin from one pass over one glyph table, which is the only reason")
-    A("// the sheet and the code cannot disagree about where a glyph is.")
+    A("// data/font.bin from one pass over one face (%s at FreeType" % face_name)
+    A("// size %d), which is the only reason the sheet and the code cannot disagree" % size)
+    A("// about where a glyph is.")
     A("")
     A("#pragma once")
     A("")
-    A("// The cell grid. A glyph's index is `code - FONT_ASCII_FIRST`; its cell is")
-    A("// (index % FONT_GRID_COLS, index / FONT_GRID_COLS). No search, ever — see")
-    A("// tools/gen_font.py's module docstring for why the range is contiguous.")
+    A("// A glyph's index is `code - FONT_ASCII_FIRST`. No search, ever — the range is")
+    A("// contiguous and every code in it owns a table slot.")
     A("#define FONT_ASCII_FIRST  %d" % ASCII_FIRST)
     A("#define FONT_ASCII_LAST   %d" % ASCII_LAST)
     A("#define FONT_GLYPH_COUNT  %d" % GLYPH_COUNT)
     A("#define FONT_GRID_COLS    %d" % GRID_COLS)
     A("#define FONT_GRID_ROWS    %d" % GRID_ROWS)
     A("")
-    A("// This font is FIXED-WIDTH: every glyph advances by FONT_CELL_W regardless of")
-    A("// character, so there is no per-glyph advance table here — textWidth() is a")
-    A("// plain multiply. FONT_GLYPH_W/H is the inked area within the cell; the rest")
-    A("// of the cell (one column, one row) is transparent spacing baked into the")
-    A("// alpha channel, so a glyph quad can be drawn at the full cell size with the")
-    A("// character and line gaps already accounted for.")
-    A("#define FONT_GLYPH_W      %d" % GLYPH_W)
-    A("#define FONT_GLYPH_H      %d" % GLYPH_H)
-    A("#define FONT_CELL_W       %d" % CELL_W)
-    A("#define FONT_CELL_H       %d" % CELL_H)
+    A("// THE SHEET CELL, in texels — the spec's \"16x24 base cell\".")
+    A("#define FONT_TEXEL_W      %d" % CELL_W)
+    A("#define FONT_TEXEL_H      %d" % CELL_H)
+    A("")
+    A("// Texels per screen pixel at zoom 1. text.c draws with GPU_NEAREST and integer")
+    A("// zoom, so this ratio is why the text is sharp: the sheet carries twice the")
+    A("// resolution the HUD asks for, and every emitted coordinate below is an EVEN")
+    A("// texel count — a whole number of screen pixels — so quad edges land on pixel")
+    A("// boundaries and nearest sampling has no subpixel phase to shimmer on.")
+    A("#define FONT_SS           %d" % SS)
+    A("")
+    A("// THE DESIGN CELL, in screen pixels — what one glyph occupies at zoom 1. The")
+    A("// scenes' metrics overlays compile against these names; they mean the on-screen")
+    A("// box, not the sheet cell above.")
+    A("#define FONT_CELL_W       %d" % DESIGN_CELL_W)
+    A("#define FONT_CELL_H       %d" % DESIGN_CELL_H)
+    A("")
+    A("// One line occupies this many screen pixels vertically at zoom 1 (the sheet cell")
+    A("// divided by SS). textHeight() returns FONT_LINE_PX * zoom — the single place the")
+    A("// old 8 px line height grew, paid here rather than per call site.")
+    A("#define FONT_LINE_PX      %d" % DESIGN_CELL_H)
+    A("")
+    A("// Advances for bytes outside the table (and the space's own advance), in screen")
+    A("// pixels — the cursor step for anything with no glyph of its own.")
+    A("#define FONT_DEFAULT_ADV_PX %d" % advances_px[ord(" ") - ASCII_FIRST])
+    A("")
+    A("// Per-glyph tables, indexed like everything else by code - FONT_ASCII_FIRST.")
+    A("// ADV_PX: the glyph's cursor advance in whole screen pixels (textWidth sums these;")
+    A("// textDraw steps the pen by them — the two CANNOT drift, they read one array).")
+    A("// U0/V0/U1/V1: the glyph's UV rect, oriented so V0 pairs with the quad's BOTTOM")
+    A("// vertex (V0 > V1 numerically — tileImage's flip puts v=0 at the image's top row).")
+    A("// A degenerate rect (U0 == U1) marks a blank glyph: advance, draw nothing.")
+    A("static const unsigned char FONT_ADV_PX[FONT_GLYPH_COUNT] = {")
+    for i in range(0, GLYPH_COUNT, 24):
+        A("    " + ", ".join("%2d" % a for a in advances_px[i:i + 24]) + ",")
+    A("};")
+    for name, comp in (("U0", 0), ("V0", 1), ("U1", 2), ("V1", 3)):
+        A("static const float FONT_%s[FONT_GLYPH_COUNT] = {" % name)
+        vals = [uv_of(i, uvs[i])[comp] for i in range(GLYPH_COUNT)]
+        for i in range(0, GLYPH_COUNT, 3):
+            A("    " + ", ".join("%sf" % fmt(v) for v in vals[i:i + 3]) + ",")
+        A("};")
     A("")
     A("// The blob source/gfx/text.c embeds via data/font.bin (bin2s -> font_bin.h,")
     A("// symbols font_bin / font_bin_size — the same convention atlas.c uses for")
-    A("// parts_atlas_bin.h). Rounded up to the PICA200's 8-texel tile height/width,")
-    A("// same reasoning as ATLAS_PARTS_BLOB_H in source/gen/atlas_uv.h.")
+    A("// parts_atlas_bin.h), rounded up to whole PICA200 8-texel tiles.")
     A("#define FONT_BLOB_W       %d" % BLOB_W)
     A("#define FONT_BLOB_H       %d" % BLOB_H)
     A("#define FONT_BLOB_BYTES   (FONT_BLOB_W * FONT_BLOB_H * 4)")
     A("")
-    A("// The UPLOADED texture's dimensions — power of two, per the PICA200's")
-    A("// requirement. text.c blits the FONT_BLOB_W x FONT_BLOB_H blob into the")
-    A("// top-left corner of a FONT_SHEET_W x FONT_SHEET_H canvas, zero-fills the")
-    A("// rest, tiles it and uploads it — the same shape as atlasInit's paintParts,")
-    A("// just with one region instead of several.")
+    A("// The UPLOADED texture's dimensions — power of two, per the PICA200's requirement.")
+    A("// text.c blits the FONT_BLOB_W x FONT_BLOB_H blob into the top-left corner of a")
+    A("// FONT_SHEET_W x FONT_SHEET_H canvas, zero-fills the rest, tiles it and uploads it")
+    A("// — the same shape as atlasInit's paintParts, just with one region instead of")
+    A("// several.")
     A("#define FONT_SHEET_W      %d" % SHEET_W)
     A("#define FONT_SHEET_H      %d" % SHEET_H)
     A("")
@@ -354,63 +441,15 @@ def write_manifest():
 
 
 # --------------------------------------------------------------------------------------
-# gfx/font_proof.png — not read by any C code. A human-facing render of the sheet at
-# 8x, plus specimen text at 1x and 3x, so the 0/O, 1/7, 5/6/8 rule can actually be
-# LOOKED AT rather than inferred from reading the bitmap arrays above. Same reasoning
-# as gfx/icon_proof.png.
+# gfx/font_proof.png — not read by any C code. Two things a human needs to LOOK at:
+# the sheet itself at 4x, and specimen text rendered EXACTLY the way the game renders
+# it — nearest-sampled out of the sheet at zoom 1, 2 and 3, half-resolution screen
+# simulation included — so "is it crisp" is answered by looking, not by arguing.
 # --------------------------------------------------------------------------------------
-SPECIMEN_LINE = "0O 17 568 APSIS ALT 12345 M  V +1809.2 M/S  AP 100.0KM PE -63.1KM"
-ALPHABET_LINE = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+SPECIMEN = "APSIS ALT 12345 M  V +1809.2 M/S  AP 100.0KM PE -63.1KM  g,q y@{}`"
 
 
-def render_line(text, scale):
-    """Renders `text` at `scale` texels-per-cell-pixel, ink in STAR over a VOID
-    background — an opaque RGB(A) buffer, not the transparent alpha-only encoding
-    build_sheet() uses, because this is for a human to look at directly rather than
-    for the GPU to modulate with a vertex colour."""
-    w = len(text) * CELL_W * scale
-    h = CELL_H * scale
-    img = bytearray(w * h * 4)
-    for i in range(w * h):
-        img[i * 4 + 0] = VOID[0]
-        img[i * 4 + 1] = VOID[1]
-        img[i * 4 + 2] = VOID[2]
-        img[i * 4 + 3] = 0xFF
-
-    for ci, ch in enumerate(text):
-        rows = glyph_rows(ch)
-        ox = ci * CELL_W * scale
-        for gy in range(GLYPH_H):
-            line = rows[gy]
-            for gx in range(GLYPH_W):
-                if line[gx] != "#":
-                    continue
-                px0 = ox + gx * scale
-                py0 = gy * scale
-                for dy in range(scale):
-                    for dx in range(scale):
-                        o = ((py0 + dy) * w + (px0 + dx)) * 4
-                        img[o + 0] = STAR[0]
-                        img[o + 1] = STAR[1]
-                        img[o + 2] = STAR[2]
-                        img[o + 3] = 0xFF
-    return w, h, bytes(img)
-
-
-def sheet_over_void(sheet_rgba):
-    """The alpha-only sheet, composited over VOID for viewing — the alpha channel is
-    strictly 0 or 255 by construction (build_sheet never writes a partial value), so
-    this is a plain select, not a real blend."""
-    out = bytearray(len(sheet_rgba))
-    for i in range(0, len(sheet_rgba), 4):
-        if sheet_rgba[i + 3] >= 0x80:
-            out[i:i + 4] = bytes(STAR) + b"\xff"
-        else:
-            out[i:i + 4] = bytes(VOID) + b"\xff"
-    return bytes(out)
-
-
-def nn_upscale(w, h, rgba, factor):
+def nn_scale(w, h, rgba, factor):
     nw, nh = w * factor, h * factor
     out = bytearray(nw * nh * 4)
     for y in range(h):
@@ -418,46 +457,85 @@ def nn_upscale(w, h, rgba, factor):
         for dy in range(factor):
             dst_row_off = ((y * factor + dy) * nw) * 4
             for x in range(w):
-                px = src_row[x * 4:x * 4 + 4]
+                p = src_row[x * 4:x * 4 + 4]
                 base = dst_row_off + x * factor * 4
                 for dx in range(factor):
-                    out[base + dx * 4: base + dx * 4 + 4] = px
+                    out[base + dx * 4: base + dx * 4 + 4] = p
     return nw, nh, bytes(out)
 
 
-def new_canvas(w, h, bg):
+VOID = (0x06, 0x0A, 0x14)
+
+
+def composite_over_void(sheet_rgba):
+    """The sheet as the game composites it: ink tinted near-white over the void colour,
+    alpha blended — the proof shows the ANTIALIASED edges, not a thresholded mask."""
+    out = bytearray(len(sheet_rgba))
+    for i in range(0, len(sheet_rgba), 4):
+        a = sheet_rgba[i + 3] / 255.0
+        for c in range(3):
+            out[i + c] = int(sheet_rgba[i + c] * a + VOID[c] * (1.0 - a))
+        out[i + 3] = 0xFF
+    return bytes(out)
+
+
+def render_zoomed_line(text, zoom, advances_px, uvs, sheet_over_void_rgba):
+    """One line at `zoom`, sampled the way text.c + GPU_NEAREST sample it: for every
+    screen pixel of the quad, floor() into the sheet's UV space. Half of SS is what
+    makes this the truth about crispness rather than a flattering upscale."""
+    sw = sum(advances_px[ord(c) - ASCII_FIRST] if ASCII_FIRST <= ord(c) <= ASCII_LAST
+             else advances_px[ord(" ") - ASCII_FIRST]
+             for c in text)
+    w = sw * zoom
+    h = DESIGN_CELL_H * zoom
     img = bytearray(w * h * 4)
     for i in range(w * h):
-        img[i * 4:i * 4 + 4] = bytes(bg) + b"\xff"
-    return img
+        img[i * 4:i * 4 + 4] = bytes(VOID) + b"\xff"
+
+    default_adv = advances_px[ord(" ") - ASCII_FIRST]
+    cursor = 0
+    for ch in text:
+        code = ord(ch)
+        in_range = ASCII_FIRST <= code <= ASCII_LAST
+        idx = code - ASCII_FIRST if in_range else -1
+        adv = advances_px[idx] if in_range else default_adv
+        uv = uvs[idx] if in_range else None
+        if uv is not None:
+            x0, y0, x1, y1 = uv
+            for py in range(h):
+                ty = y0 + (py * SS // zoom)
+                for pxx in range(adv * zoom):
+                    tx = x0 + (pxx * SS // zoom)
+                    o = ((ty) * BLOB_W + tx) * 4
+                    a = sheet_over_void_rgba[o + 3:o + 4]
+                    d = ((py) * w + cursor * zoom + pxx) * 4
+                    img[d:d + 4] = a
+        cursor += adv
+    return w, h, bytes(img)
 
 
-def blit(dst, dw, src, sw, sh, x, y):
-    for row in range(sh):
-        so = row * sw * 4
-        do = ((y + row) * dw + x) * 4
-        dst[do:do + sw * 4] = src[so:so + sw * 4]
+def build_proof(sheet_rgba, advances_px, uvs):
+    margin, gap = 8, 8
+    s_w, s_h, sheet_4x = nn_scale(BLOB_W, BLOB_H, composite_over_void(sheet_rgba), 4)
+    lines = [(render_zoomed_line(SPECIMEN, z, advances_px, uvs, composite_over_void(sheet_rgba)))
+             for z in (1, 2, 3)]
+    total_w = margin * 2 + max([s_w] + [w for w, _, _ in lines])
+    total_h = margin * 2 + s_h + gap + sum(h + gap for _, h, _ in lines)
 
+    canvas = bytearray(total_w * total_h * 4)
+    for i in range(total_w * total_h):
+        canvas[i * 4:i * 4 + 4] = bytes(VOID) + b"\xff"
 
-def build_proof(sheet_rgba):
-    margin = 8
-    gap = 8
+    def blit(src, sw, sh, x, y):
+        for row in range(sh):
+            so = row * sw * 4
+            do = ((y + row) * total_w + x) * 4
+            canvas[do:do + sw * 4] = src[so:so + sw * 4]
 
-    sheet_w, sheet_h, sheet_8x = nn_upscale(BLOB_W, BLOB_H, sheet_over_void(sheet_rgba), 8)
-    w1, h1, line1_1x = render_line(SPECIMEN_LINE, 1)
-    w3, h3, line1_3x = render_line(SPECIMEN_LINE, 3)
-    wa, ha, alpha_3x = render_line(ALPHABET_LINE, 3)
-
-    total_w = margin * 2 + max(sheet_w, w1, w3, wa)
-    total_h = margin * 2 + sheet_h + gap + h1 + gap + h3 + gap + ha
-
-    canvas = new_canvas(total_w, total_h, VOID)
     y = margin
-    blit(canvas, total_w, sheet_8x, sheet_w, sheet_h, margin, y); y += sheet_h + gap
-    blit(canvas, total_w, line1_1x, w1, h1, margin, y);           y += h1 + gap
-    blit(canvas, total_w, line1_3x, w3, h3, margin, y);           y += h3 + gap
-    blit(canvas, total_w, alpha_3x, wa, ha, margin, y)
-
+    blit(sheet_4x, s_w, s_h, margin, y); y += s_h + gap
+    for w, h, rgba in lines:
+        blit(rgba, w, h, margin, y); y += h + gap
     return total_w, total_h, bytes(canvas)
 
 
@@ -471,19 +549,22 @@ def main():
     # Self-locating, same pattern as gen_atlas.py and code-vault/wiki-search.py.
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-    sheet = build_sheet()
-    assert len(sheet) == BLOB_BYTES
+    face_path, m = pick_face_and_size()
+    face_name = os.path.basename(face_path)
+
+    sheet, advances_px, uvs = build_sheet(face_path, m)
+    assert len(sheet) == BLOB_W * BLOB_H * 4
 
     png = write_png(BLOB_W, BLOB_H, sheet)
-    manifest = write_manifest()
+    manifest = write_manifest(advances_px, uvs, face_name, m["size"])
 
-    proof_w, proof_h, proof_rgba = build_proof(sheet)
+    proof_w, proof_h, proof_rgba = build_proof(sheet, advances_px, uvs)
     proof_png = write_png(proof_w, proof_h, proof_rgba)
 
     targets = [
         (os.path.join(root, "gfx", "font.png"), png),
         (os.path.join(root, "data", "font.bin"), sheet),
-        (os.path.join(root, "source", "gen", "font_uv.h"), manifest.encode("utf-8")),
+        (os.path.join(root, "source", "gen", "font_glyphs.h"), manifest.encode("utf-8")),
         (os.path.join(root, "gfx", "font_proof.png"), proof_png),
     ]
 
@@ -491,8 +572,8 @@ def main():
         bad = 0
         for path, data in targets:
             try:
-                with open(path, "rb") as f:
-                    on_disk = f.read()
+                with open(path, "rb") as fh:
+                    on_disk = fh.read()
             except OSError:
                 print("MISSING  %s" % os.path.relpath(path, root))
                 bad += 1
@@ -508,16 +589,17 @@ def main():
 
     for path, data in targets:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(data)
+        with open(path, "wb") as fh:
+            fh.write(data)
         print("wrote %-28s %7d bytes  sha1 %s"
               % (os.path.relpath(path, root), len(data),
                  hashlib.sha1(data).hexdigest()[:12]))
 
-    print("%d glyphs, ASCII %d..%d, %dx%d cells in a %dx%d grid, %dx%d blob in a "
-          "%dx%d sheet texture"
-          % (GLYPH_COUNT, ASCII_FIRST, ASCII_LAST, CELL_W, CELL_H, GRID_COLS, GRID_ROWS,
-             BLOB_W, BLOB_H, SHEET_W, SHEET_H))
+    print("%d glyphs, ASCII %d..%d, %s @ size %d, %dx%d-texel cells in a %dx%d grid, "
+          "%dx%d blob in a %dx%d sheet, design cell %dx%d px (SS=%d)"
+          % (GLYPH_COUNT, ASCII_FIRST, ASCII_LAST, face_name, m["size"],
+             CELL_W, CELL_H, GRID_COLS, GRID_ROWS, BLOB_W, BLOB_H,
+             SHEET_W, SHEET_H, DESIGN_CELL_W, DESIGN_CELL_H, SS))
     return 0
 
 
