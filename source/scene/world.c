@@ -33,6 +33,7 @@
 #include "sim/craft.h"
 #include "sim/daynight.h"
 #include "sim/debris.h"
+#include "sim/docking.h"    // DOCKING (P7): capture maths, weld, link table
 #include "sim/gravity.h"
 #include "sim/heating.h"
 #include "sim/landing.h"
@@ -270,7 +271,8 @@
 
 #define MAX_VERTS (2 * MAX_RUNGS + STAR_MAX_VERTS + PART_MAX_VERTS + PLUME_MAX_VERTS \
                    + TRAJ_MAX_VERTS + NODE_MAX_VERTS + MAP_MAX_VERTS \
-                   + TUT_MAX_VERTS + TUT_PANEL_VERTS + PAUSE_MAX_VERTS + 6)
+                   + TUT_MAX_VERTS + MARKER_LABEL_MAX_VERTS \
+                   + TUT_PANEL_VERTS + PAUSE_MAX_VERTS + 6)
 
 #define CIRCLE_FULL 150.0   // circle pad reading at full deflection, approximately
 
@@ -1844,6 +1846,10 @@ static void primaryCameraRange(void)
 // recovery path calls it on a scene applyWorld has already half-populated.
 static bool buildFreshWorld(void)
 {
+	// DOCKING (P7): a fresh world has never docked anything, even if the flight
+	// it replaces had.
+	dockingLinksClear();
+
 	for (int b = 0; b < s_bodyCount; b++)
 		craftBodyExit(&s_body[b]);
 	s_bodyCount = 0;
@@ -1981,6 +1987,9 @@ static void captureWorld(WorldSave *w)
 	w->switches    = s_switches;
 	w->breaks_gone = s_breaksGone;
 
+	// DOCKING (P7): the link table rides the save as `link` lines.
+	dockingLinksToSave(w);
+
 	for (int b = 0; b < s_bodyCount; b++) {
 		WorldSaveBody *sb = &w->body[b];
 
@@ -2051,6 +2060,10 @@ static bool applyWorld(const WorldSave *w)
 	// invented on their behalf.
 	s_mission = w->mission;
 	s_node    = w->node;
+
+	// DOCKING (P7): the saved docked pairs replace whatever this boot had, so a
+	// freshly loaded world's ports are occupied exactly as the save left them.
+	dockingLinksFromSave(w);
 
 	s_bodySeq   = w->body_seq;
 	s_warpLevel = w->warp_level;
@@ -3357,6 +3370,329 @@ void worldPauseOpen(void)
 bool worldPaused(void)    { return s_paused; }
 bool worldWantsExit(void) { return s_wantExit; }
 
+// ---------------------------------------------------------------------------
+// DOCKING (P7). Magnetic capture between loose bodies, a soft weld that kills
+// their relative motion over ~0.25 s before the merge, and the link table
+// that keeps a freshly undocked pair from snapping straight back together.
+//
+// WHY HERE AND NOT IN phys/: the capture decision is pure (sim/docking.h) and
+// host-tested; what lives in this block is only the plumbing around it —
+// deriving port poses from live bodies, blending Box2D velocities, and the one
+// dropBody/rebuild pair that turns two bodies into one. Everything this block
+// mutates, it mutates through functions that already existed.
+//
+// ONE WELD AT A TIME, on purpose: a second capture while the first is still
+// damping would mean three bodies sharing one momentum target, and a player
+// who can see the first pull finish cannot press fast enough to need more.
+// ---------------------------------------------------------------------------
+
+typedef struct {
+	int   grp_a, grp_b;      // the two sections, by GROUP id: indices shift under
+	                         // dropBody's swap-last, group ids do not
+	int   port_a, port_b;    // craft slots of the two ports doing the holding
+	int   face_a, face_b;    // which face of each port captured: 0 top, 1 bottom.
+	                         // Read off the geometry ONCE at capture rather than
+	                         // re-derived during the pull, because pre-weld the two
+	                         // sections' craft-space offsets no longer say where
+	                         // anything physically is - only the world poses do,
+	                         // and those move every frame.
+	float t;                 // seconds since capture, against DOCK_WELD_TIME
+} DockWeld;
+
+static DockWeld s_dockWeld = { -1, -1, -1, -1, 0, 0, 0.0f };
+
+static const char *const DOCK_FACE_NAME[2] = { "top", "bottom" };
+
+static bool dockingLive(int b)
+{
+	return !s_rails[b].on && !s_landed[b].landed;
+}
+
+// Index of the body flying `group`, or -1. Linear over eight entries once per
+// frame per lookup, because the alternative is keeping a second index that can
+// disagree with s_body[] every time expireDebris swaps.
+static int dockingBodyOfGroup(int group)
+{
+	for (int b = 0; b < s_bodyCount; b++)
+		if (s_body[b].group == group)
+			return b;
+	return -1;
+}
+
+// One port face's WORLD pose: where it is, how that point moves, which way it
+// captures, and how far its magnets reach. Faces are named by the node on them,
+// so a part whose hull is not symmetric about its own centre still poses right.
+static DockPortPose dockingPortPose(int b, int slot, const char *face)
+{
+	DockPortPose pose;
+	pose.pos = v2(0.0f, 0.0f);
+	pose.vel = v2(0.0f, 0.0f);
+	pose.axis = v2(0.0f, 1.0f);
+	pose.reach = 0.0f;
+
+	const CraftPart *cp   = &s_ship.part[slot];
+	const Part       *def = &s_parts.part[cp->part];
+	const int         ni  = partNodeIndex(def, face);
+	if (ni < 0)
+		return pose;
+
+	// Craft space -> world through the body's draw transform, the same mapping
+	// the weld rewrites offsets with, so what capture sees is exactly what a
+	// merge at this instant would bake in.
+	const wvec2 org = craftBodyOrigin(&s_body[b]);
+	const float rot = craftBodyDrawRot(&s_body[b]);
+	const vec2 local = v2Add(cp->offset, v2Rot(def->node[ni].pos, cp->rot));
+	pose.pos = v2Add(v2((float)org.x, (float)org.y), v2Rot(local, rot));
+
+	// The face points out of its own side of the ring: +Y for a top node, -Y for
+	// a bottom one, composed with the part's mounting turn and then the body's.
+	const float sign = (def->node[ni].pos.y >= 0.0f) ? 1.0f : -1.0f;
+	pose.axis = v2Rot(v2(0.0f, sign), cp->rot + rot);
+
+	// Velocity of THAT point, not the CoM's: v + omega x r, with r measured from
+	// the centre of mass because that is whose velocity Box2D reports.
+	wvec2 com, vel;
+	craftBodyComState(&s_body[b], &com, &vel);
+	const vec2 r = v2Sub(pose.pos, v2((float)com.x, (float)com.y));
+	pose.vel = v2Add(v2((float)vel.x, (float)vel.y),
+	                 v2Scale(v2(-r.y, r.x), craftBodyAngularRate(&s_body[b])));
+
+	pose.reach = def->dock_range;
+	return pose;
+}
+
+// The gap between the two welded ports' captured faces, and the unit vector
+// along it. Recomputed every frame rather than cached at capture: both bodies
+// are still free to move, and the pull must aim at where the faces are NOW.
+static vec2 dockingGapVec(const DockWeld *w, float *gap)
+{
+	const int ia = dockingBodyOfGroup(w->grp_a);
+	const int ib = dockingBodyOfGroup(w->grp_b);
+	if (ia < 0 || ib < 0) {
+		*gap = 0.0f;
+		return v2(0.0f, 1.0f); // caller aborts on the missing body before using this
+	}
+	const DockPortPose pa = dockingPortPose(ia, w->port_a, DOCK_FACE_NAME[w->face_a]);
+	const DockPortPose pb = dockingPortPose(ib, w->port_b, DOCK_FACE_NAME[w->face_b]);
+	const vec2 d = v2Sub(pb.pos, pa.pos);
+	*gap = v2Len(d);
+	return (*gap > 1e-4f) ? v2Scale(d, 1.0f / *gap) : v2(0.0f, 1.0f);
+}
+
+// The soft weld: blend the two bodies toward their common momentum and ease the
+// remaining gap closed, then merge when they have nearly stopped relative to
+// each other. THE DAMPING, documented: linear velocities approach the
+// momentum-conserving common velocity exponentially with time constant
+// DOCK_WELD_TIME/4, so after one DOCK_WELD_TIME about 98% of the relative
+// motion is gone — smooth to the eye, quick enough not to be flown away from.
+// Spin is damped toward the mass-weighted mean rate the same way (a proxy for
+// inertia weighting: neither body's inertia is worth an accessor here). The gap
+// closes along the port-to-port line at up to DOCK_APPROACH_SPEED, shared
+// inversely to mass so the merged centre of mass never accelerates.
+static void dockingStep(float dt)
+{
+	// ---- maintain the link table -------------------------------------------
+	//
+	// A link between ports now on DIFFERENT bodies means an undock happened
+	// (staging cut the seam). The pair stays locked against re-capture until
+	// they have genuinely departed — beyond capture range — at which point the
+	// link has done its job and future approaches may dock again.
+	for (int i = dockingLinkCount() - 1; i >= 0; i--) {
+		const DockLink *l = dockingLinkGet(i);
+		const int ga = s_ship.part[l->a_slot].group;
+		const int gb = s_ship.part[l->b_slot].group;
+		if (ga == gb)
+			continue; // still one body: docked, occupied, nothing to review
+		const int ba = dockingBodyOfGroup(ga);
+		const int bb = dockingBodyOfGroup(gb);
+		if (ba < 0 || bb < 0)
+			continue; // one half is not being simulated right now; keep the lock
+		// Face choice is irrelevant here and "top" is used for both sides on
+		// purpose: the departure test has a whole capture range of slack, and a
+		// port's two nodes differ by half its height - 0.25 m against a 3 m
+		// threshold. The pose function still needs a name to look up a node.
+		const DockPortPose pa = dockingPortPose(ba, l->a_slot, DOCK_FACE_NAME[0]);
+		const DockPortPose pb = dockingPortPose(bb, l->b_slot, DOCK_FACE_NAME[0]);
+		if (v2Len(v2Sub(pb.pos, pa.pos)) >
+		    ((pa.reach < pb.reach) ? pa.reach : pb.reach))
+			dockingLinkDrop(i); // properly departed: the pair may dock again someday
+	}
+
+	// ---- progress the active soft weld -------------------------------------
+	if (s_dockWeld.grp_a >= 0) {
+		s_dockWeld.t += dt;
+
+		const int ia = dockingBodyOfGroup(s_dockWeld.grp_a);
+		const int ib = dockingBodyOfGroup(s_dockWeld.grp_b);
+
+		// Anything that went onto rails, parked, or despawned mid-pull releases
+		// the magnet: docking a frozen body would be welding to a conic.
+		if (ia < 0 || ib < 0 || !dockingLive(ia) || !dockingLive(ib)) {
+			s_dockWeld.grp_a = -1;
+			return;
+		}
+
+		CraftBody *A = &s_body[ia];
+		CraftBody *B = &s_body[ib];
+
+		wvec2 ra, va, rb, vb;
+		craftBodyComState(A, &ra, &va);
+		craftBodyComState(B, &rb, &vb);
+		// The blend is float-layer physics, so the orbital doubles are narrowed
+		// ONCE here and widened again only at the setState call - the discipline
+		// -Wdouble-promotion enforces everywhere else in this file. Positions are
+		// not narrowed: setState holds them untouched, so nothing here reads them.
+		const vec2 va_f = v2((float)va.x, (float)va.y);
+		const vec2 vb_f = v2((float)vb.x, (float)vb.y);
+
+		const float ma = A->mass_now, mb = B->mass_now;
+		const float msum = (ma + mb > 0.0f) ? ma + mb : 1.0f;
+
+		const float k = 1.0f - expf(-dt / (DOCK_WELD_TIME * 0.25f));
+
+		// Each body's velocity target: the momentum-conserving common velocity,
+		// plus its share of the magnetic pull along the current port-to-port
+		// line. Shares are inverse to mass, so the pair's centre of mass never
+		// accelerates - the pull moves the halves together, not the assembly.
+		float gap = 0.0f;
+		const vec2 dir = dockingGapVec(&s_dockWeld, &gap);
+		const float pull = (gap * 4.0f < DOCK_APPROACH_SPEED)
+		                       ? gap * 4.0f
+		                       : DOCK_APPROACH_SPEED;
+		const float wa = mb / msum, wb = ma / msum;
+		// The momentum-conserving common velocity, mass-weighted: this is where
+		// the pair would drift if the magnets let go mid-pull.
+		const vec2 vc = v2((va_f.x * ma + vb_f.x * mb) / msum,
+		                   (va_f.y * ma + vb_f.y * mb) / msum);
+		const vec2 target_a = v2Add(vc, v2Scale(dir, pull * wa));
+		const vec2 target_b = v2Sub(vc, v2Scale(dir, pull * wb));
+		const vec2 new_va = v2Add(va_f, v2Scale(v2Sub(target_a, va_f), k));
+		const vec2 new_vb = v2Add(vb_f, v2Scale(v2Sub(target_b, vb_f), k));
+
+		// Spin bleeds toward the mass-weighted mean with the same exponential -
+		// a proxy for inertia weighting, which is not worth an accessor here:
+		// the settle test below does not need a perfect angular solution, only
+		// one that visibly stops.
+		const float om_a = craftBodyAngularRate(A);
+		const float om_b = craftBodyAngularRate(B);
+		const float om   = (om_a * ma + om_b * mb) / msum;
+		const float new_oma = om_a + (om - om_a) * k;
+		const float new_omb = om_b + (om - om_b) * k;
+
+		// ONE state write per body: position held, velocity and spin replaced.
+		craftBodySetState(A, ra,
+		                  (wvec2){ (double)new_va.x, (double)new_va.y },
+		                  craftBodyDrawRot(A), new_oma);
+		craftBodySetState(B, rb,
+		                  (wvec2){ (double)new_vb.x, (double)new_vb.y },
+		                  craftBodyDrawRot(B), new_omb);
+
+		// Settled? Merge. Nearly-touching and nearly-still are the conditions the
+		// soft weld exists to reach before the geometry becomes one body. The
+		// relative velocity is read from the PRE-write pair: one frame of lag is
+		// nothing at 0.05 m/s, and it keeps the test honest about the state the
+		// solver will actually be stepping from.
+		const vec2 rel = v2Sub(vb_f, va_f);
+		if (gap < 0.05f && v2Len(rel) < 0.05f &&
+		    fabsf(om_a - om_b) < 0.05f) {
+			const int keep_is_a = dockingPickSurvivor(ma, mb) == 0;
+			const int keep_grp = keep_is_a ? s_dockWeld.grp_a : s_dockWeld.grp_b;
+			const int gone_grp = keep_is_a ? s_dockWeld.grp_b : s_dockWeld.grp_a;
+			CraftBody *K = keep_is_a ? A : B;
+			CraftBody *D = keep_is_a ? B : A;
+			const int port_keep = keep_is_a ? s_dockWeld.port_a : s_dockWeld.port_b;
+			const int port_gone = keep_is_a ? s_dockWeld.port_b : s_dockWeld.port_a;
+
+			// Fuel crosses with the parts: the dying body's tank table is the
+			// authoritative state for its OWN slots (fuel.h), so the survivor
+			// copies those entries wholesale before the slots change hands.
+			for (int i = 0; i < s_ship.count; i++)
+				if (s_ship.part[i].group == gone_grp)
+					K->fuel.remaining[i] = D->fuel.remaining[i];
+
+			const bool ok = dockingWeld(&s_ship, keep_grp, gone_grp,
+			                            v2((float)craftBodyOrigin(K).x, (float)craftBodyOrigin(K).y),
+			                            craftBodyDrawRot(K),
+			                            v2((float)craftBodyOrigin(D).x, (float)craftBodyOrigin(D).y),
+			                            craftBodyDrawRot(D),
+			                            port_keep);
+			if (ok) {
+				// The survivor compiles across both sections; the dying body's
+				// world goes back to the pool via the one removal path that
+				// knows about s_active and the swap-last.
+				craftBodyRebuild(K);
+				dockingLinkAdd(port_keep, port_gone);
+				const int di = (int)(D - s_body);
+				const int ki = (int)(K - s_body);
+				if (di == s_active)
+					s_active = ki; // the player keeps flying: now one craft
+				dropBody(di);
+			}
+			// A refused weld just releases: no link recorded, sections drift.
+			s_dockWeld.grp_a = -1;
+			return;
+		}
+
+		// Two seconds without settling means the pull lost (something kept
+		// thrusting, or a fixture the settle test can never satisfy). Release
+		// rather than weld across a visible gap.
+		if (s_dockWeld.t > 8.0f * DOCK_WELD_TIME) {
+			s_dockWeld.grp_a = -1;
+			return;
+		}
+		return;
+	}
+
+	// ---- fresh captures ------------------------------------------------------
+	for (int i = 0; i < s_bodyCount; i++) {
+		if (!dockingLive(i))
+			continue;
+		for (int j = i + 1; j < s_bodyCount; j++) {
+			if (!dockingLive(j))
+				continue;
+
+			for (int si = 0; si < s_ship.count; si++) {
+				const Part *di_ = &s_parts.part[s_ship.part[si].part];
+				if (!partIsDockingPort(di_) || s_ship.part[si].group != s_body[i].group)
+					continue;
+				for (int sj = 0; sj < s_ship.count; sj++) {
+					const Part *dj_ = &s_parts.part[s_ship.part[sj].part];
+					if (!partIsDockingPort(dj_) || s_ship.part[sj].group != s_body[j].group)
+						continue;
+
+					// One dock per port, and a pair that JUST undocked stays
+					// locked until it has left range (maintained above).
+					if (dockingLinksOccupied(si) || dockingLinksOccupied(sj))
+						continue;
+					if (dockingLinksPaired(si, sj))
+						continue;
+
+					static const char *const faces[2] = { "top", "bottom" };
+					for (int fi = 0; fi < 2; fi++) {
+						const DockPortPose pa = dockingPortPose(i, si, faces[fi]);
+						for (int fj = 0; fj < 2; fj++) {
+							const DockPortPose pb = dockingPortPose(j, sj, faces[fj]);
+							if (!dockingCanCapture(&pa, &pb))
+								continue;
+							// Capture: the magnet engages. The faces that met are
+							// remembered so the pull aims at the same pair of
+							// nodes every frame after.
+							s_dockWeld.grp_a  = s_body[i].group;
+							s_dockWeld.grp_b  = s_body[j].group;
+							s_dockWeld.port_a = si;
+							s_dockWeld.port_b = sj;
+							s_dockWeld.face_a = fi;
+							s_dockWeld.face_b = fj;
+							s_dockWeld.t      = 0.0f;
+							return;
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 void worldUpdate(float dt)
 {
 	// 12.3. BEFORE ANY OF IT. Returning here is what freezes the scene: no physics step, no
@@ -3654,6 +3990,13 @@ void worldUpdate(float dt)
 		// than the eight-body table can physically produce.
 		for (int i = 0; i < SOI_HANDOFF_MAX && handOffSOI(); i++)
 			;
+
+		// DOCKING (P7): capture and the soft weld, after every body is at
+		// s_simTime and the list has stopped changing - the same stability the
+		// SOI hand-off demands, and for the same reason: a merge despawns a body
+		// through dropBody's swap-last, which must not reshuffle indices under a
+		// loop that is still walking them.
+		dockingStep(dt);
 	}
 
 	// 10.6. SOUND, after the physics and before anything draws — so a bang and the frame

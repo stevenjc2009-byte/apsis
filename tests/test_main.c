@@ -58,6 +58,7 @@ void test_bodies(void);
 void test_tutorial(void);
 void test_version(void);
 void test_canvasmap(void);
+void test_docking(void);
 void test_mechanics(void);
 void test_celestial(void);
 
@@ -150,6 +151,7 @@ int main(void)
 	test_tutorial();
 	test_version();
 	test_canvasmap();
+	test_docking();
 	test_mechanics();
 	test_celestial();
 

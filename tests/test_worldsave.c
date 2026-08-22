@@ -556,6 +556,110 @@ static void testCraftTravelsWithWorld(void)
 }
 
 // ---------------------------------------------------------------------------------------
+// 3b. P7's docked-port link lines: additive keys, so a save without them must parse exactly
+// as before, and a save with them must carry the pairs back untouched.
+// ---------------------------------------------------------------------------------------
+
+static void testDockLinks(void)
+{
+	static char buf[WORLDSAVE_MAX_BYTES];
+	static char buf2[WORLDSAVE_MAX_BYTES];
+
+	// ---- zero links is byte-compatible with the pre-docking format ----
+	{
+		WorldSave w;
+		Craft c;
+		buildGoodWorld(&w, &c, &s_table);
+		CHECK_EQ_INT("(setup) a good world carries no links", w.link_count, 0);
+
+		const int n = worldSaveWrite(&w, &c, buf, sizeof buf);
+		CHECK_TRUE("a link-free world serialises", n > 0);
+		CHECK_TRUE("a link-free world mentions no links",
+		           findWholeToken(buf, (size_t)n, "link") == NULL);
+	}
+
+	// ---- one link survives the round trip field-exactly ----
+	{
+		WorldSave w;
+		Craft c;
+		buildGoodWorld(&w, &c, &s_table);
+		w.link_count = 1;
+		w.link[0].a_slot = 1;
+		w.link[0].b_slot = 3;
+
+		const int n = worldSaveWrite(&w, &c, buf, sizeof buf);
+		CHECK_TRUE("the docked world serialises", n > 0);
+		CHECK_TRUE("its link line is present",
+		           findWholeToken(buf, (size_t)n, "link") != NULL);
+
+		WorldSave w2;
+		Craft c2;
+		WorldSaveError err;
+		const bool ok = worldSaveParse(&w2, &c2, &s_table, buf, (size_t)n, &err);
+		CHECK_TRUE("the docked world parses back", ok);
+		if (!ok)
+			return;
+		CHECK_EQ_INT("the pair count came back", w2.link_count, 1);
+		CHECK_EQ_INT("the pair's low slot came back", w2.link[0].a_slot, 1);
+		CHECK_EQ_INT("the pair's high slot came back", w2.link[0].b_slot, 3);
+	}
+
+	// ---- every way a link can be wrong ----
+	{
+		WorldSave w;
+		Craft c;
+		buildGoodWorld(&w, &c, &s_table);
+		w.link_count = 1;
+		w.link[0].a_slot = 1;
+		w.link[0].b_slot = 3;
+		const int n = worldSaveWrite(&w, &c, buf, sizeof buf);
+		CHECK_TRUE("(setup) the linked world serialises", n > 0);
+
+		// The WRITER side of each rule, exercised through the struct because the writer
+		// is what consistent() guards: a file nothing of ours could have written is a
+		// file this build should refuse to produce at all.
+		w.link[0].a_slot = 3;
+		w.link[0].b_slot = 1;
+		CHECK_TRUE("the writer refuses a backwards pair", worldSaveWrite(&w, &c, buf2, sizeof buf2) < 0);
+		w.link[0].a_slot = 2;
+		w.link[0].b_slot = 2;
+		CHECK_TRUE("the writer refuses a self-paired port", worldSaveWrite(&w, &c, buf2, sizeof buf2) < 0);
+		w.link[0].a_slot = 0;
+		w.link[0].b_slot = CRAFT_PART_MAX;
+		CHECK_TRUE("the writer refuses an out-of-range slot",
+		           worldSaveWrite(&w, &c, buf2, sizeof buf2) < 0);
+		w.link_count = WORLDSAVE_LINK_MAX + 1;
+		CHECK_TRUE("the writer refuses past the link cap", worldSaveWrite(&w, &c, buf2, sizeof buf2) < 0);
+
+		// The PARSER side, by patching the one link line in place — found by its key,
+		// not by a byte offset, so the rest of the file stays exactly what the writer
+		// produced.
+		memcpy(buf2, buf, (size_t)n + 1);
+		char *lk = strstr(buf2, "link ");
+		CHECK_TRUE("(setup) the link line was found", lk != NULL);
+		if (lk) {
+			memcpy(lk, "link 3 1\n", 9); // same length as "link 1 3\n"
+			checkRejected("a backwards link is refused", buf2, (size_t)n, &s_table);
+
+			memcpy(lk, "link 1 999\n", 11);
+			memmove(lk + 11, lk + 9, strlen(lk + 9) + 1);
+			checkRejected("an out-of-range port slot is refused", buf2,
+			              (size_t)n + 2, &s_table);
+		}
+
+		// Before the header completes is where no section may start.
+		char *nl = (char *)memchr(buf, '\n', (size_t)n);
+		CHECK_TRUE("(setup) the file has a first line", nl != NULL);
+		if (nl) {
+			snprintf(buf2, sizeof buf2, "%.*s\nlink 1 3\n%s",
+			         (int)(nl - buf), buf, nl + 1);
+			checkRejected("a link before the header is refused",
+			              buf2, strlen(buf2), &s_table);
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------------------
 // 4. Every way the file can be wrong. See the file header for how these are built without
 // knowing worldsave.c's exact text grammar.
 // ---------------------------------------------------------------------------------------
@@ -860,6 +964,7 @@ void test_worldsave(void)
 	testClear();
 	testRoundTrip();
 	testCraftTravelsWithWorld();
+	testDockLinks();
 	testRejections();
 	testWriteRefusesTruncation();
 	testWriteValidatesInput();
