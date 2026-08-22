@@ -7,6 +7,7 @@
 #include "sim/damage.h"
 #include "sim/engine.h"
 #include "sim/gravity.h"
+#include "sim/mechanics.h"
 #include "sim/rcs.h"
 #include "sim/thrust.h"
 #include "sim/weld.h"
@@ -154,8 +155,15 @@ static bool compileGroup(CraftBody *cb, float x, float y, float a)
 	// The group's engines, found once. See craftbody.h. 5.5 walks the same loop for the
 	// group's RCS blocks rather than a second pass: the two lists are found from the same
 	// part record, and a craft with neither still costs one walk instead of two.
+	//
+	// CHUTES/LEGS (P6) rides the same walk too. A leg's foot is the part's own hull LOWEST
+	// vertex minus MECH_LEG_REACH, rotated by the part's rot — cached here in craft
+	// coordinates because it is static for the life of the body, like the engine list.
 	cb->engines   = 0;
 	cb->rcs_count = 0;
+	cb->chutes    = 0;
+	cb->chute_area = 0.0f;
+	cb->legs      = 0;
 	for (int i = 0; i < cb->craft->count; i++) {
 		if (cb->craft->part[i].group != cb->group)
 			continue;
@@ -164,6 +172,22 @@ static bool compileGroup(CraftBody *cb, float x, float y, float a)
 			cb->engine[cb->engines++] = i;
 		if (partIsRcs(p))
 			cb->rcs[cb->rcs_count++] = i;
+		if (partIsChute(p)) {
+			cb->chute[cb->chutes++] = i;
+			cb->chute_area += p->chute_area;
+		}
+		if (partIsLeg(p)) {
+			float bottom = 0.0f;
+			for (int k = 0; k < p->hull_count; k++)
+				if (k == 0 || p->hull[k].y < bottom)
+					bottom = p->hull[k].y;
+
+			cb->leg[cb->legs] = i;
+			cb->leg_foot[cb->legs] = v2Add(cb->craft->part[i].offset,
+			                               v2Rot(v2(0.0f, bottom - MECH_LEG_REACH),
+			                                      cb->craft->part[i].rot));
+			cb->legs++;
+		}
 	}
 
 	weldSetMass(cb);
@@ -642,6 +666,85 @@ static void applyFields(CraftBody *cb)
 	}
 	cb->drag = v2Len(fd);
 	cb->rho  = rho;
+
+	// --- CHUTES/LEGS (P6) ------------------------------------------------------------
+	// The arrival gear, inside the same pass that just paid for rho, alt and vloc because
+	// both actuators eat exactly those numbers.
+	//
+	// THE CHUTE pulls opposite the velocity THROUGH ITS OWN MOUNT POINT, not through the
+	// centre of mass: a canopy above the stack is what makes a suspended craft hang
+	// nose-up instead of spinning under a central brake. Each canopy makes its own drag
+	// from its own declared area; the phase scaling (drogue quarter, full) comes from the
+	// one state machine on the body. The explicit-integration clamp below is the hull
+	// drag's own guard applied to the COMBINED figure — a canopy opening at speed is
+	// quadratic in v exactly like the hull is, and the NaN it could produce is identical.
+	//
+	// THE LEGS are one spring-damper foot per deployed leg, pushed straight up the local
+	// radial wherever a foot sits below the terrain — the same terrainRadiusAt sample at
+	// the point's own bearing that craftBodyGroundClearance uses, taken per FOOT rather
+	// than once for the lowest vertex. Applied at the foot, so a splayed gear rights the
+	// craft instead of merely arresting it. wake is FALSE for both forces, like gravity
+	// and hull drag above them: a craft asleep on its gear must stay asleep, and anything
+	// arriving fast enough to need these forces was never asleep to begin with.
+	vec2 chute_drag[CRAFT_PART_MAX];
+	float chute_mag = 0.0f;
+	for (int cIdx = 0; cIdx < cb->chutes; cIdx++) {
+		const int   i = cb->chute[cIdx];
+		const Part *p = &cb->craft->table->part[cb->craft->part[i].part];
+		chute_drag[cIdx] = mechChuteDrag(&cb->chute_state, p->chute_area, vloc, rho);
+		chute_mag += v2Len(chute_drag[cIdx]);
+	}
+	float chute_scale = 1.0f;
+	if (chute_mag > 0.0f) {
+		const float cmax = mass * v2Len(vloc) / CRAFTBODY_STEP;
+		if (chute_mag > cmax)
+			chute_scale = cmax / chute_mag;
+
+		for (int cIdx = 0; cIdx < cb->chutes; cIdx++) {
+			const vec2 f = v2Scale(chute_drag[cIdx], chute_scale);
+			const vec2 o = cb->craft->part[cb->chute[cIdx]].offset;
+			b2cBodyApplyForceLocal(cb->body, f.x, f.y, o.x, o.y, false);
+		}
+	}
+
+	if (cb->legs_out) {
+		for (int l = 0; l < cb->legs; l++) {
+			const vec2 rw = v2Rot(cb->leg_foot[l], a);   // origin -> foot, physics frame
+			const wvec2 fp = physFrameToWorld(&cb->frame, v2Add(v2(x, y), rw));
+
+			const double fr = wvLen(fp);
+			if (!(fr > 0.0))
+				continue;
+			const double th = atan2(fp.y, fp.x);
+			const float pen = (float)(terrainRadiusAt(cb->terrain, th) - fr);
+			if (pen <= 0.0f)
+				continue;
+
+			// The foot's own velocity — body v plus omega x r — dotted against local up,
+			// negated, is how fast the strut is being closed. The damper needs THAT, not
+			// the craft's speed, or a spinning craft damps phantom motion.
+			const vec2 vf = v2(vx - w * rw.y, vy + w * rw.x);
+			const vec2 up = physFrameDirToLocal(&cb->frame,
+			                                    wv(fp.x / fr, fp.y / fr));
+			const float closing = -v2Dot(vf, up);
+			const float fleg = mechLegGroundForce(pen, closing);
+			if (fleg > 0.0f) {
+				// `up` is a PHYSICS-frame direction; ApplyForceLocal wants the craft's
+				// own frame and will rotate it back itself — the same round trip the
+				// drag force above makes, run the other way.
+				const vec2 fup = v2Rot(up, -a);
+				b2cBodyApplyForceLocal(cb->body, fup.x * fleg, fup.y * fleg,
+				                       cb->leg_foot[l].x, cb->leg_foot[l].y, false);
+			}
+		}
+	}
+
+	// The HUD number — and sim/heating.h's heat input, which reads craftBodyDrag — sees
+	// the chute's drag folded in with the hull's. That is not bookkeeping convenience:
+	// opening a canopy really does dump kinetic energy into the air as fast as the hull
+	// does, and the safe-speed gate in mechanics.h exists precisely so deployment never
+	// happens where that extra power would glow.
+	cb->drag += chute_mag * chute_scale;
 }
 
 // 5.3. Did anything let go during the substep that just ran?
@@ -710,6 +813,13 @@ void craftBodyStep(CraftBody *cb, float dt)
 	                          - cb->terrain->radius);
 	cb->density = cb->atmo ? (float)atmosphereDensity(cb->atmo, (double)alt) : 0.0f;
 
+	// CHUTES/LEGS (P6). One state-machine tick per frame with this frame's dt — not per
+	// substep, because the 2.5 s drogue timer is about the AIR the canopy flies in and
+	// not about how many solver iterations the frame could afford. A body on rails never
+	// reaches this line, which is right: nothing moves up there for a canopy to act on,
+	// and sim/rails.h's rule is that rails bodies hold their state until handed back.
+	mechChuteUpdate(&cb->chute_state, dt);
+
 	// 3. Fixed timestep with a leftover accumulator. See craftbody.h.
 	const float fuel_before = cb->fuel_left;
 	cb->accum += dt;
@@ -773,6 +883,26 @@ void craftBodySetTranslate(CraftBody *cb, float x, float y)
 }
 
 void craftBodySetRcs(CraftBody *cb, bool on) { cb->rcs_on = on; }
+
+// CHUTES/LEGS (P6). Deployment runs the mechanics.h gates against THIS body's live
+// altitude and airspeed — the same numbers the HUD would show the player — and refuses
+// rather than queues, so an ascent stage press can never arm a canopy it would shred.
+// A body with no chute part has nothing to deploy and says so through the return value.
+bool craftBodyDeployChute(CraftBody *cb)
+{
+	if (!cb || cb->chutes <= 0)
+		return false;
+
+	float vx, vy, w;
+	b2cBodyGetVelocity(cb->body, &vx, &vy, &w);
+	const float speed = sqrtf(vx * vx + vy * vy);
+	return mechChuteTryDeploy(&cb->chute_state, craftBodyAltitude(cb), speed);
+}
+
+int  craftBodyChutes(const CraftBody *cb)     { return cb->chutes; }
+int  craftBodyChutePhase(const CraftBody *cb) { return (int)cb->chute_state.phase; }
+void craftBodySetLegs(CraftBody *cb, bool out){ cb->legs_out = out; }
+bool craftBodyLegsOn(const CraftBody *cb)     { return cb->legs_out; }
 
 float craftBodySteer(const CraftBody *cb)        { return cb->steer; }
 bool  craftBodyRcsOn(const CraftBody *cb)        { return cb->rcs_on; }

@@ -3407,6 +3407,27 @@ void worldUpdate(float dt)
 		if (act && (hidKeysHeld() & KEY_SELECT) && (hidKeysDown() & KEY_Y))
 			craftBodySetRcs(act, !craftBodyRcsOn(act));
 
+		// CHUTES/LEGS (P6). Everything this feature adds to flight input is inside this
+		// one marked block; nothing above or below it changed.
+		//
+		// LEGS on the SELECT+X chord, edge-triggered exactly like the RCS chord above it.
+		// There is no unbounded key left to take — see 6.6's "A CHORD BECAUSE NOTHING
+		// ELSE IS LEFT" — and X alone is the translate modifier, whose co-fire here is
+		// harmless: a tap of the chord carries no circle-pad demand, so nothing
+		// translates while the legs toggle, and the translation demand set earlier this
+		// frame is overwritten by nothing.
+		if (act && (hidKeysHeld() & KEY_SELECT) && (hidKeysDown() & KEY_X))
+			craftBodySetLegs(act, !craftBodyLegsOn(act));
+
+		// CHUTE on the STAGE BUTTON, SFS muscle memory: the same press that fires a
+		// decoupler asks any packed canopy on the surviving body to open. The mechanics.h
+		// gates make that safe to lean on — too high or too fast REFUSES, so every ascent
+		// stage press is a silent no-op and a descent press under 250 m/s opens the
+		// drogue. `act` is already the post-staging body (refreshed above, after
+		// fireStage may have rebuilt it).
+		if (act && (hidKeysDown() & KEY_A))
+			craftBodyDeployChute(act);
+
 		// 6.4. TIME WARP, decided before the clock moves.
 		//
 		// The ceiling first, then the buttons, then a final clamp. The last step is not
@@ -4061,7 +4082,6 @@ void worldDraw(void)
 	// -- submit -------------------------------------------------------------------
 	if (starCount) {
 		C3D_DrawArrays(GPU_TRIANGLES, starFirst, starCount);
-		metricsCountDrawLayer(MET_LAYER_STARS, starCount, APSIS_TOP_W * APSIS_TOP_H);
 	}
 	if (atmoCount) {
 		C3D_DrawArrays(GPU_TRIANGLES, atmoFirst, atmoCount);

@@ -58,6 +58,7 @@ void test_bodies(void);
 void test_tutorial(void);
 void test_version(void);
 void test_canvasmap(void);
+void test_mechanics(void);
 
 int main(void)
 {
@@ -148,6 +149,7 @@ int main(void)
 	test_tutorial();
 	test_version();
 	test_canvasmap();
+	test_mechanics();
 
 	printf("\ntests: %d passed, %d failed\n", g_tests_passed, g_tests_failed);
 	exit(g_tests_failed ? 1 : 0);

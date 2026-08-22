@@ -68,6 +68,7 @@
 #include "sim/frame.h"
 #include "sim/fuel.h"
 #include "sim/groundwin.h"
+#include "sim/mechanics.h"
 #include "sim/terrain.h"
 #include "sim/weld.h"
 #include "sim/wvec2.h"
@@ -145,6 +146,27 @@ typedef struct {
 	// still be steering it, which is the same rule the engine list follows.
 	int rcs[CRAFT_PART_MAX];
 	int rcs_count;
+
+	// CHUTES/LEGS (P6). The group's arrival gear, found in that same walk — chute slots
+	// with their summed FULL canopy area, leg slots with each foot's position in CRAFT
+	// coordinates (the part's offset, plus its hull bottom minus MECH_LEG_REACH, rotated
+	// by the part's own rot). The feet are cached like the engine list rather than walked
+	// per substep, for the reason that list exists: applyFields has no business re-deriving
+	// static geometry sixty times a second.
+	//
+	// ONE STATE MACHINE PER BODY (`chute_state`), not one per part: every chute on the
+	// craft is commanded together, they all open into the same air, and per-part phases
+	// would buy a distinction nothing downstream can see. `legs_out` is likewise one switch
+	// for every leg on this body. A body built by craftBodySplit starts packed again — the
+	// separated half has not earned a canopy it never asked for.
+	int chute[CRAFT_PART_MAX];
+	int chutes;
+	float chute_area;    // m^2, summed over this body's chutes at FULL deployment
+	MechChuteState chute_state;
+	int   leg[CRAFT_PART_MAX];
+	int   legs;
+	vec2  leg_foot[CRAFT_PART_MAX];   // craft-local metres, one contact point per leg
+	bool  legs_out;
 
 	// Running totals, so a step does not re-add eighty numbers to learn what it already
 	// knew. `mass_now` and `fuel_left` are decremented by exactly the propellant the burn
@@ -367,6 +389,17 @@ bool  craftBodyRcsOn(const CraftBody *cb);
 float craftBodyGimbal(const CraftBody *cb);     // radians, largest actual deflection
 int   craftBodyRcsOpen(const CraftBody *cb);    // nozzles that fired on the last substep
 int   craftBodyRcsBlocks(const CraftBody *cb);  // RCS parts in THIS group
+
+// CHUTES/LEGS (P6). `craftBodyDeployChute` runs the sim/mechanics.h gates itself —
+// altitude and airspeed of THIS body, right now — and returns whether a chute actually
+// opened, because a refused command is worth reporting to whoever pressed the button. It
+// is a no-op returning false on a body carrying no chute at all. The legs switch is free,
+// like the RCS one: it is read at the next substep.
+bool craftBodyDeployChute(CraftBody *cb);
+int  craftBodyChutes(const CraftBody *cb);      // chute parts in THIS group
+int  craftBodyChutePhase(const CraftBody *cb);  // MechChutePhase, as an int for the HUD
+void craftBodySetLegs(CraftBody *cb, bool out);
+bool craftBodyLegsOn(const CraftBody *cb);
 
 // Angular velocity, radians per second, positive counter-clockwise. Straight off the body:
 // the number the player is trying to null when they steer.
