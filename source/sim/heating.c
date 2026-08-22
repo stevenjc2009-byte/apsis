@@ -101,3 +101,45 @@ float heatingGlow(const HeatPolicy *p, const HeatState *hs)
 	if (g > 1.0f)    return 1.0f;
 	return g;
 }
+
+// -- PLASMA (P9). See the stack's note in heating.h. --------------------------------
+
+vec2 heatingPlasmaOffset(vec2 fwd, float radius, int k)
+{
+	if (k < 0)
+		k = 0;
+	if (k > HEAT_PLASMA_QUADS - 1)
+		k = HEAT_PLASMA_QUADS - 1;
+
+	// Pure negation of the travel direction, scaled by how far back the quad sits.
+	// Nothing here knows about screens, cameras or zoom: the caller projects the result
+	// the same way it projects every other metre in the scene, so a change to how pixels
+	// are made can never silently bend the shock the physics drew.
+	return v2Scale(fwd, -(float)k * HEAT_PLASMA_STEP * radius);
+}
+
+float heatingPlasmaAlpha(float glow, int k)
+{
+	// The same clamps heatingGlow applies, for the same reason: the caller hands this the
+	// ramp it already computed, and a caller that ever hands it garbage should get a
+	// quiet zero or a quiet peak, not a NaN that poisons the packed vertex colour.
+	if (!(glow > 0.0f))
+		return 0.0f;
+	if (glow > 1.0f)
+		glow = 1.0f;
+
+	if (k < 0)
+		k = 0;
+	if (k > HEAT_PLASMA_QUADS - 1)
+		k = HEAT_PLASMA_QUADS - 1;
+
+	// Linear fade across the stack: 1 at the nose down to HEAT_PLASMA_TAIL on the last
+	// quad. Written as an explicit lerp rather than a per-step multiply so the endpoints
+	// are exact and a host test can pin all three values as literals.
+	const float t = (HEAT_PLASMA_QUADS > 1)
+	                    ? (float)k / (float)(HEAT_PLASMA_QUADS - 1)
+	                    : 0.0f;
+	const float fade = 1.0f + t * (HEAT_PLASMA_TAIL - 1.0f);
+
+	return HEAT_PLASMA_ALPHA * glow * fade;
+}

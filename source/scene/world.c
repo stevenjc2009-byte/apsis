@@ -139,6 +139,23 @@
 // first eight-engine stage silently drop flames instead of failing loudly.
 #define PLUME_MAX_VERTS (6 * MAX_PARTS)
 
+// PLASMA (P9). The reentry shock STACK: HEAT_PLASMA_QUADS translucent quads stepped back
+// along -velocity from 8.4's glow anchor, six vertices each. Emitted only while a body is
+// actually glowing AND configParticles() allows it — every ascent, every coast and every
+// settings toggle spends none of this — so the worst case is one glowing body per frame:
+// 18 vertices against the 120 the P9 features were budgeted to add.
+#define PLASMA_MAX_VERTS (HEAT_PLASMA_QUADS * 6)
+
+// STARFIELD (P9). The near depth layer: STAR_NEAR_COUNT point sprites drawn from the
+// ATLAS_STAR cell, six vertices each. Unlike everything else in this sum there is no cull
+// to hide behind — sim/starfield.c wraps each sprite toroidally INSIDE the screen, so all
+// twelve are on screen by construction whenever the flight scene draws at all. That is
+// 72 vertices of standing cost, which is why the count is a #define and not content: it
+// cannot grow without reopening this term. Together with PLASMA_MAX_VERTS above it puts
+// the two P9 features at 90 added vertices in the absolute worst frame, inside the 120
+// they were allowed.
+#define NEARSTAR_MAX_VERTS (STAR_NEAR_COUNT * 6)
+
 // 6.2. The trajectory line. 128 points is 127 segments and 762 vertices — by a wide
 // margin the largest single consumer in this buffer, and the reason C9 exists at all:
 // the PICA200 has no line primitive, so every segment is a quad. The count is a
@@ -277,7 +294,8 @@
 // it is gone before the player has finished resuming.
 #define PAUSE_SAVED_FRAMES 90
 
-#define MAX_VERTS (2 * MAX_RUNGS + STAR_MAX_VERTS + PART_MAX_VERTS + PLUME_MAX_VERTS \
+#define MAX_VERTS (2 * MAX_RUNGS + STAR_MAX_VERTS + NEARSTAR_MAX_VERTS \
+                   + PART_MAX_VERTS + PLUME_MAX_VERTS + PLASMA_MAX_VERTS \
                    + TRAJ_MAX_VERTS + NODE_MAX_VERTS + MAP_MAX_VERTS \
                    + PAD_MAX_VERTS \
                    + TUT_MAX_VERTS + MARKER_LABEL_MAX_VERTS \
@@ -4399,6 +4417,10 @@ void worldDraw(void)
 	// position, because the camera is always upright: screen-right is along the ground
 	// and screen-up is altitude, so those are the two distances the sky should answer
 	// to. It is also exactly what tests/test_starfield.c measures the parallax against.
+	// The near sprites' own fill, banked during emission and charged with MET_LAYER_STARS
+	// below — a few hundred pixels that would otherwise hide inside the screen charge.
+	unsigned starSpritePx = 0;
+
 	const unsigned starFirst = s_used;
 	{
 		StarVertex sv[STAR_MAX_VERTS];
@@ -4417,6 +4439,44 @@ void worldDraw(void)
 			const float u = au0 + sv[i].u * (au1 - au0);
 			const float v = av0 + sv[i].v * (av1 - av0);
 			push(sv[i].x, sv[i].y, u, v, 1.0f, 1.0f, 1.0f, 1.0f);
+		}
+
+		// STARFIELD (P9). The near depth layer, appended to the SAME span as the tiled
+		// field: one bind, one draw call, no gap in submission order for anything to
+		// draw between the two depths. Each sprite samples ATLAS_STAR — the small bright
+		// point cell text.h's glyphs were already sharing the atlas with — tinted toward
+		// blue-white and scaled by its brightness, so the brightest sprite is also the
+		// most opaque and the eye reads depth without being told which layer is which.
+		//
+		// The drift itself is sim/starfield.c's business; what matters here is that
+		// every returned sprite is ON screen by construction, so this loop spends all of
+		// NEARSTAR_MAX_VERTS on every flight frame. The corner/UV pairing below is the
+		// exact one plumedraw uses for cells (v1 on the bottom row), because a point
+		// sprite is the one place a flipped cell would be invisible until it mattered.
+		NearStar ns[STAR_NEAR_COUNT];
+		const int nn = starfieldNearBuild(wv(s_arc, cameraRadius(&s_cam)),
+		                                  APSIS_TOP_W, APSIS_TOP_H,
+		                                  ns, STAR_NEAR_COUNT);
+
+		float cu0, cv0, cu1, cv1;
+		atlasCellUV(ATLAS_STAR, &cu0, &cv0, &cu1, &cv1);
+
+		for (int i = 0; i < nn; i++) {
+			const float b  = ns[i].brightness;
+			const float x0 = ns[i].x - ns[i].radius, x1 = ns[i].x + ns[i].radius;
+			const float y0 = ns[i].y - ns[i].radius, y1 = ns[i].y + ns[i].radius;
+
+			push(x0, y0, cu0, cv1, 0.85f * b, 0.90f * b, b, b);
+			push(x1, y0, cu1, cv1, 0.85f * b, 0.90f * b, b, b);
+			push(x1, y1, cu1, cv0, 0.85f * b, 0.90f * b, b, b);
+			push(x0, y0, cu0, cv1, 0.85f * b, 0.90f * b, b, b);
+			push(x1, y1, cu1, cv0, 0.85f * b, 0.90f * b, b, b);
+			push(x0, y1, cu0, cv0, 0.85f * b, 0.90f * b, b, b);
+
+			// The sprite's fill charge: its bounding square, the same conservative
+			// convention the parts accounting uses. Twelve 6 px sprites bound it under
+			// ~450 px — real numbers against the screen charge beside it.
+			starSpritePx += (unsigned)(4.0f * ns[i].radius * ns[i].radius);
 		}
 	}
 	const unsigned starCount = s_used - starFirst;
@@ -4729,6 +4789,53 @@ void worldDraw(void)
 			}
 		}
 
+		// PLASMA (P9). The shock stack, built immediately after each frame's fireballs
+		// and before any plume: submission order is still the layering (no depth buffer,
+		// gfx/screen.h), so the nose arc draws OVER its own fireball core and the rocket
+		// still draws over everything — which is the order the physics implies. Offsets,
+		// alphas and the ignition latch all come from sim/heating.h; this loop only feeds
+		// it bodies.
+		//
+		// GATED BY configParticles() exactly like the plumes below, and for the same
+		// reason plus one of its own: the stack is pure fill with no information in it,
+		// so a player who bought back fill rate by turning particles off must not still
+		// be paying for three blended quads. A gated or cold body emits nothing and the
+		// counters read zero, which is the truth about the frame.
+		for (int b = 0; b < s_bodyCount; b++) {
+			if (s_bodyLod[b] != MAP_LOD_FULL)
+				continue;
+			const float glow = heatingGlow(&s_heatPolicy, &s_heat[b]);
+			if (!(glow > 0.0f))
+				continue;   // the common case costs one compare
+			if (!configParticles())
+				continue;
+			wvec2 com, vel;
+			craftBodyComState(&s_body[b], &com, &vel);
+			const float radius = craftGroupRadius(&s_ship, s_body[b].group);
+			const int n = plasmaDrawBuild(glow, radius,
+			                              v2((float)vel.x, (float)vel.y),
+			                              s_bodyOrigin[b],
+			                              &s_cam, APSIS_TOP_W, APSIS_TOP_H,
+			                              &s_vbo[s_used], (int)(MAX_VERTS - s_used));
+			s_used      += (unsigned)n;
+			s_heatVerts += n;
+
+			// The overdraw charge, filed with the glow's own under MET_LAYER_HEAT because
+			// that is where a reader auditing reentry fill will look. Each emitted quad
+			// repeats the sizing expression both builders share, doubled from half-size
+			// to full; n is a multiple of 6 or zero, so the divide below is exact and a
+			// body the viewport rejected contributes nothing — the same precision the
+			// fireball's charge above insists on.
+			if (n > 0) {
+				const double side = 2.0 * (double)radius
+				                    * ((double)HEATDRAW_SIZE_MIN + (double)glow
+				                       * ((double)HEATDRAW_SIZE_MAX
+				                          - (double)HEATDRAW_SIZE_MIN))
+				                    / s_cam.mpp;
+				s_heatPx += (unsigned)((double)n / 6.0 * side * side);
+			}
+		}
+
 		s_plumeVerts = 0;
 		for (int b = 0; b < s_bodyCount; b++) {
 			// No plume on a body that is not being drawn as parts. A flame is a detail of
@@ -4793,6 +4900,14 @@ void worldDraw(void)
 	// -- submit -------------------------------------------------------------------
 	if (starCount) {
 		C3D_DrawArrays(GPU_TRIANGLES, starFirst, starCount);
+		// STARFIELD (P9): `starCount` is now the tiled field's <=36 vertices PLUS up to
+		// NEARSTAR_MAX_VERTS of near sprites, so the old "36 verts/frame" claim reads
+		// here as at most 108 for the span. The pixel charge likewise carries the
+		// sprites' own bounding squares banked during emission rather than letting a few
+		// hundred pixels hide inside the screen charge — an overdraw meter that rounds
+		// the sky's cost down to zero lies by omission.
+		metricsCountDrawLayer(MET_LAYER_STARS, starCount,
+		                      APSIS_TOP_W * APSIS_TOP_H + starSpritePx);
 	}
 	if (atmoCount) {
 		C3D_DrawArrays(GPU_TRIANGLES, atmoFirst, atmoCount);

@@ -82,3 +82,56 @@ int heatDrawBuild(float glow, float radius, vec2 vel_dir,
                   wvec2 origin,
                   const Camera *cam, int screen_w, int screen_h,
                   Vertex *out, int max);
+
+// -------------------------------------------------------------------------------
+// PLASMA (P9). The shock STACK — the arc and the sheath behind it.
+// -------------------------------------------------------------------------------
+//
+// 8.4's quad is the fireball. P9 adds the shock itself: HEAT_PLASMA_QUADS translucent
+// quads stacked back along -velocity from the SAME anchor, so the pair reads as one flow
+// field — white-hot at the nose, cooling orange over the vehicle — instead of two decals
+// that happen to touch. sim/heating.h owns the offsets and the alphas (they are the heat
+// model's numbers, and thresholds the drawing layer re-derives drift); this side owns only
+// pixels.
+//
+// NO NEW ART, AGAIN — same reasoning as above, one line further: the stack samples
+// ATLAS_PLUME exactly as the fireball does, tinted. A bow-shock sheath and a flame are the
+// same picture to the eye, and the alternative was regenerating data/parts_atlas.bin for
+// a cell nobody could tell apart from this one.
+//
+// ORDER MATTERS AND IS STILL THE CALLER'S JOB: world.c builds the 8.4 fireball, then this
+// stack, then plumes, then parts. Later submissions draw over earlier ones (no depth
+// buffer), which puts the white nose arc OVER its own fireball core and the rocket over
+// everything — the layering the physics implies.
+//
+// WHY THE QUADS DO NOT TAPER: a real sheath stays roughly constant-radius over the couple
+// of craft radii this stack spans, and a taper invented here would be a shape nobody
+// measured. Alpha alone carries the fade (heatingPlasmaAlpha).
+
+// The tint at the NOSE quad (k = 0): white hot. Modulated over ATLAS_PLUME's
+// orange-to-yellow cell, so pure white here is the brightest the cell can go.
+#define PLASMA_NOSE_R 1.00f
+#define PLASMA_NOSE_G 1.00f
+#define PLASMA_NOSE_B 1.00f
+
+// The tint at the LAST quad: dull orange, the cooled sheath. Intermediate quads lerp
+// linearly between the two — presentation-side art direction, which is why it lives here
+// and not in sim/heating.h beside the alphas.
+#define PLASMA_TAIL_R 1.00f
+#define PLASMA_TAIL_G 0.45f
+#define PLASMA_TAIL_B 0.10f
+
+// Appends up to HEAT_PLASMA_QUADS * 6 vertices to `out`, in screen pixels with the origin
+// at the BOTTOM-LEFT, and returns how many it wrote.
+//
+// Arguments mean exactly what they mean for heatDrawBuild — same glow ramp, same bounding
+// radius, same UNNORMALISED velocity, same draw origin — because the two builders describe
+// one flow field and must not disagree about any of them. Stops on a whole quad, never on
+// three vertices.
+//
+// Returns the vertex count rather than void so the caller can charge the frame's overdraw
+// accounting honestly — the same discipline heatDrawBuild follows.
+int plasmaDrawBuild(float glow, float radius, vec2 vel_dir,
+                    wvec2 origin,
+                    const Camera *cam, int screen_w, int screen_h,
+                    Vertex *out, int max);

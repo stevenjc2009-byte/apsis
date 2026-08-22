@@ -61,6 +61,7 @@ void test_canvasmap(void);
 void test_docking(void);
 void test_mechanics(void);
 void test_celestial(void);
+void test_pfx(void);
 
 int main(void)
 {
@@ -154,6 +155,7 @@ int main(void)
 	test_docking();
 	test_mechanics();
 	test_celestial();
+	test_pfx();
 
 	printf("\ntests: %d passed, %d failed\n", g_tests_passed, g_tests_failed);
 	exit(g_tests_failed ? 1 : 0);

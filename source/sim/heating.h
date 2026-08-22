@@ -62,6 +62,8 @@
 
 #include <stdbool.h>
 
+#include "sim/vec2.h"
+
 // The fraction of the drag work that ends up in the vehicle rather than in the wake. Real
 // blunt-body reentries put single-digit percent there; 2% is inside that range and is the
 // only genuinely free parameter in the file.
@@ -139,3 +141,58 @@ HeatEvent heatingCool(const HeatPolicy *p, HeatState *hs, float dt);
 // duplicated on both sides of the boundary — a glow that appeared at a different temperature
 // from the one the simulation latched would be a bug nobody could see the cause of.
 float heatingGlow(const HeatPolicy *p, const HeatState *hs);
+
+// -------------------------------------------------------------------------------
+// PLASMA (P9). The reentry shock STACK, as pure arithmetic.
+// -------------------------------------------------------------------------------
+//
+// 8.4's glow quad is one translucent blob centred just ahead of the craft. P9 adds what a
+// real bow shock looks like from inside it: an arc at the nose and the plasma sheath
+// trailing back over the vehicle, drawn as three stacked translucent quads that step back
+// along -velocity from where 8.4's quad already sits. The stack is a property of the HEAT
+// model — its brightness is the same drag-power ramp the glow answers to — so its numbers
+// live here, next to heatingGlow, for the same reason that function does: thresholds the
+// drawing layer re-derives are thresholds that drift.
+//
+// The threshold question answers itself by reuse: the stack ignites exactly where the glow
+// does (`glow` > 0, i.e. temp >= HEAT_GLOW_T). A second, higher onset for the plasma would
+// mean two numbers claiming to describe one flow field, and a craft could show a fireball
+// without its shock or the reverse. One latch, two layers.
+
+// Quads in the stack. Three is the smallest count that reads as a TRAIL rather than a
+// second blob, and every quad past the first costs six vertices against a budget the
+// caller sizes in world.c — PLASMA_MAX_VERTS there must equal QUADS * 6.
+#define HEAT_PLASMA_QUADS 3
+
+// Spacing between consecutive quads, in CRAFT RADII, measured back along the velocity.
+// Half a radius per step puts quad 2 about one radius behind the nose at HEATDRAW_LEAD's
+// stand-off — still overlapping the vehicle, which is where the sheath is — while keeping
+// the whole stack within roughly two radii of the centre, so the caller can cull it with
+// one viewport test sized off the leading quad.
+#define HEAT_PLASMA_STEP 0.50f
+
+// Peak alpha of the LEADING quad at `glow` = 1. Deliberately under heatdraw.h's
+// HEATDRAW_ALPHA: the stack rides BEHIND the existing glow core in submission order, and
+// if it were the brighter of the two it would read as the fireball rather than as the arc
+// in front of it.
+#define HEAT_PLASMA_ALPHA 0.45f
+
+// Alpha of the LAST quad relative to the FIRST, at the same flux; intermediate quads lerp
+// linearly between 1.0 and this. Linear, not exponential, because three samples of an
+// exponential cannot be told apart from three samples of a line on a translucent quad,
+// and the linear form is exact in float arithmetic a host test can pin.
+#define HEAT_PLASMA_TAIL 0.35f
+
+// Screen-space offset of stacked quad `k` along NEGATIVE velocity, from the point where
+// 8.4's glow is centred. `fwd` is the UNIT direction of travel (the caller normalises once
+// — see heatdraw.c), `radius` the body's bounding radius in metres, `k` in [0, QUADS).
+// Quad 0 returns zero: the arc shares the glow's anchor, which is what makes the two read
+// as one flow field instead of two decals.
+vec2 heatingPlasmaOffset(vec2 fwd, float radius, int k);
+
+// Alpha of stacked quad `k` at flux ramp `glow` (heatingGlow's 0..1). Zero at glow = 0 —
+// the stack fades in with the glow rather than popping — and scaled down toward
+// HEAT_PLASMA_TAIL across the stack, because plasma that has travelled further back over
+// the vehicle has had longer to cool. `glow` above 1 clamps; k outside [0, QUADS) reads as
+// the last quad rather than reading whatever memory follows.
+float heatingPlasmaAlpha(float glow, int k);

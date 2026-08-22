@@ -125,3 +125,64 @@ void starfieldBake(unsigned char *rgba, int dim, int count, unsigned seed);
 // 0 if `max_verts` is too small to hold the split.
 int starfieldBuild(wvec2 camera, int screen_w, int screen_h,
                    StarVertex *out, int max_verts, StarViewInfo *info);
+
+// -------------------------------------------------------------------------------
+// STARFIELD (P9). The near depth layer.
+// -------------------------------------------------------------------------------
+//
+// The block above decided "ONE LAYER, NOT TWO", and the fill-rate argument it made is
+// still true: a second FULL-SCREEN tile would cost a second full-screen blend, which is
+// exactly what 3.4's existence was spent removing. P9 therefore does not add a second
+// tile. It adds a sparse VERTEX-LAYER — a fixed handful of brighter stars drawn as
+// individual point sprites from the atlas's ATLAS_STAR cell, riding a slightly faster
+// drift so the eye reads depth into the sky.
+//
+// What this keeps of C10's spirit ("never per-star geometry"): the Phase 1 spike's sin was
+// a vertex count that GREW WITH THE STAR COUNT — 128 quads and climbing. This layer's
+// count is STAR_NEAR_COUNT forever, whatever anyone later decides a sky should contain;
+// it is bounded by a #define, not by content. What it deliberately gives up is the claim
+// when the field is THIS small: twelve sprites are six times cheaper than ONE split quad
+// of the tiled layer, and cannot approach the fill cost of the blend the block above
+// rejected.
+//
+// WHY THE PARALLAX FACTOR MULTIPLIES METRES-PER-PIXEL: the far layer moves one pixel per
+// STAR_PARALLAX_M_PER_PX metres. The near layer divides by M_PER_PX * STAR_NEAR_PARALLAX,
+// so at 0.85 it sweeps ~1.18 px for every px the far layer moves — MORE motion relative to
+// the camera pan, which is what "nearer" looks like. Written as a multiplier on the
+// denominator rather than an inverted constant so the number in the source is the factor
+// the design doc names.
+
+// Sprites in the near layer. Twelve over a 400x240 screen reads as a scatter of nearer
+// suns behind the tiled backdrop without crowding it; each costs six vertices against
+// NEARSTAR_MAX_VERTS in world.c, so doubling this means reopening that budget term.
+#define STAR_NEAR_COUNT 12
+
+// See the note above. 0.85 puts the near layer's drift ~18% past the far layer's — enough
+// for the eye to separate two depths across a full low orbit (~295 near px vs ~250 far),
+// not enough for the pair to read as moving independently of each other.
+#define STAR_NEAR_PARALLAX 0.85f
+
+// Fixed seed for the layout, distinct from the far tile's: two layers generated from one
+// seed would put several near sprites directly over far stars, where the faster drift
+// makes them flicker as the pair slides apart. Same rule as starfieldGenerate — the same
+// build always bakes the same sky.
+#define STAR_NEAR_SEED 0x9e3779b9U
+
+// One near-field sprite, in SCREEN pixels with y increasing UP (matching StarVertex).
+// `radius` is the sprite half-size in px; `brightness` is 0..1 at the centre, which the
+// caller folds into both tint and alpha.
+typedef struct {
+	float x, y;
+	float radius;
+	float brightness;
+} NearStar;
+
+// Positions the near layer for one camera position, wrapping toroidally inside the screen
+// rectangle: every star is ON screen by construction, so the return value is how many were
+// written (= the count requested, bounded by `max`) rather than a culled subset. Returns 0
+// only if `max` is too small or the screen is degenerate.
+//
+// Pure and deterministic: same camera, same screen, same layout — the layer holds still
+// between frames except for its drift, because nothing else about it depends on time.
+int starfieldNearBuild(wvec2 camera, int screen_w, int screen_h,
+                       NearStar *out, int max);

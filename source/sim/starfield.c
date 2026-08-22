@@ -1,6 +1,8 @@
 #include "sim/starfield.h"
 
 #include <math.h>
+#include <stddef.h>   // NULL — the host build compiles this file without libctru's
+                      // transitive includes, and the P9 near layer tests against it
 
 // The same linear congruential generator the Phase 1 spike used for its stars, kept
 // deliberately: a sky whose layout changes between builds cannot be compared against a
@@ -230,4 +232,75 @@ int starfieldBuild(wvec2 camera, int screen_w, int screen_h,
 	}
 
 	return n;
+}
+
+// -- STARFIELD (P9). The near depth layer. See the note in starfield.h. -------------
+
+// v wrapped into [0, span). fmod's result carries the sign of its left operand, so a
+// negative remainder needs one span added back — the same fix bakeStars applies to texel
+// indices, here in floating point because the sprite positions are pixels.
+static inline double wrapSpan(double v, double span)
+{
+	double r = fmod(v, span);
+	if (r < 0.0)
+		r += span;
+	return r;
+}
+
+// One run of the generator, shared by every frame: the layer holds still except for its
+// drift because nothing about the layout depends on time. Radii sit above the far tile's
+// (1.6 to 3.0 px against 0.9 to 2.2) and the brightness curve is biased BRIGHT rather than
+// dim — these are the nearer suns, and a near layer indistinguishable from the backdrop
+// would be twelve vertices spent on nothing.
+static int nearStarGenerate(NearStar *out, int count)
+{
+	unsigned s = STAR_NEAR_SEED;
+
+	for (int i = 0; i < count; i++) {
+		// Unit square first, screen second: the layout is resolution-independent, so a
+		// future screen-size change re-scales the sky instead of reshuffling it.
+		const float nx = (float)((double)(lcg(&s) % 4096u) / 4096.0);
+		const float ny = (float)((double)(lcg(&s) % 4096u) / 4096.0);
+
+		out[i].radius     = (float)(1.6 + (double)(lcg(&s) % 141u) * (1.4 / 140.0));
+		out[i].brightness = (float)(0.65 + (double)(lcg(&s) % 1000u) / 999.0 * 0.35);
+		out[i].x          = nx;
+		out[i].y          = ny;
+	}
+
+	return count;
+}
+
+int starfieldNearBuild(wvec2 camera, int screen_w, int screen_h,
+                       NearStar *out, int max)
+{
+	if (screen_w <= 0 || screen_h <= 0 || max <= 0 || out == NULL)
+		return 0;
+
+	int count = STAR_NEAR_COUNT;
+	if (count > max)
+		count = max;
+
+	nearStarGenerate(out, count);
+
+	// The near layer's metres-per-pixel is the far layer's scaled by the parallax factor,
+	// so the factor MULTIPLIES the denominator and smaller factors mean faster drift,
+	// i.e. nearer. Same double-precision division as starfieldBuild above: `camera` is an
+	// interplanetary coordinate and only the wrap brings it back to float range.
+	const double mpp   = STAR_PARALLAX_M_PER_PX * (double)STAR_NEAR_PARALLAX;
+	const double off_x = wrapSpan(camera.x / mpp, (double)screen_w);
+	const double off_y = wrapSpan(camera.y / mpp, (double)screen_h);
+
+	for (int i = 0; i < count; i++) {
+		// Subtracting the offset makes features move the SAME WAY the tiled layer's do
+		// as the camera travels: a star slides toward decreasing screen x while `off_x`
+		// grows, matching the split quads' tile-relative UV walk in starfieldBuild. Two
+		// layers drifting in opposite directions would read as rotation, not as depth.
+		out[i].x = (float)wrapSpan((double)out[i].x * (double)screen_w - off_x,
+		                           (double)screen_w);
+		out[i].y = (float)wrapSpan((double)out[i].y * (double)screen_h - off_y,
+		                           (double)screen_h);
+	}
+
+	return count;
 }
