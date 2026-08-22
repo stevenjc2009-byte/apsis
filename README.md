@@ -79,7 +79,7 @@ back. B and START both refuse while a download is running, on purpose.
 |---|---|
 | D-pad up / down | Throttle in / out (ramped, hold it) |
 | D-pad left / right | Steer — engine gimbal, and RCS torque if RCS is on |
-| A | Stage: fire the deepest decoupler in the flown craft |
+| A | Stage: fire the deepest decoupler in the flown craft — and ask any packed parachute on it to open (refused at or above 300 km or 250 m/s, so ascent staging is always a no-op) |
 | Y | Toggle RCS on/off (off by default) |
 | X **held** | Translate modifier — the circle pad becomes the RCS translation stick and the camera stops panning |
 | Circle pad | Pan the camera |
@@ -87,8 +87,13 @@ back. B and START both refuse while a download is running, on purpose.
 | L + R together | Switch which craft you are flying (clears any manoeuvre node) |
 | Y | Time warp **up** one step (C-stick up also works on a New 3DS) |
 | SELECT + Y | Toggle RCS on/off |
+| SELECT + X | Toggle landing legs out/in |
 | B | Time warp **down** one step |
 | START or SELECT | Pause — **Resume**, **Save**, **Options**, **Quit to title** |
+
+Launches happen from a proper pad: a concrete slab under the rocket and a
+lattice service tower beside it, drawn at the spawn site whenever it is in
+view, lit with the same day/night term as the ground.
 
 **The pause menu is where you save without ending the flight.** Up/down chooses, A
 selects, B resumes. OPTIONS opens the sound row (LEFT/RIGHT adjusts). The whole
@@ -127,18 +132,21 @@ UTILITY — a part's category comes from `data/parts.txt`), and the open
 category's parts in a grid beside it. Walk the rail with the D-pad, press A to
 open a category, move the cursor with the D-pad, and press A to pick a part up.
 The **bottom screen is the build canvas**, full time: what you touch is what
-moves, so placing and dragging parts is direct manipulation.
+moves, so placing and dragging parts is direct manipulation. The canvas sits
+inside a quiet VAB interior — wall bands, girders and a roof losing light —
+drawn behind the grid so the builder reads as a place rather than a diagram.
 
 | Input | Does |
 |---|---|
 | D-pad up/down | Move through the category rail (wraps) |
 | A | Open the highlighted category / pick up the highlighted part |
 | D-pad left (on the leftmost grid column) | Back to the category rail |
-| Stylus, tap or drag empty canvas | Place the picked part — snapped to a node if one is in reach, otherwise placed **detached** |
+| Stylus, tap or drag empty canvas | Place the picked part — snapped to a node if one is in reach, otherwise placed **detached**. With no part picked the same gesture **pans the view** instead |
 | Stylus, drag a placed part onto a node | Move it — parts snap to attach nodes. The root part is fixed |
 | Stylus, drag a placed part into empty space | Detach it (and everything under it) into its own piece |
 | Stylus, tap a part | Select it |
 | Stylus, tap a staging row | Select that row in the staging panel |
+| Stylus, tap **+** / **−** (canvas bottom-right) | Zoom the build canvas in / out — 6 to 24 px per metre; the datum stays where it is |
 | X | Rotate the selected part (or the one being dragged) by 15° |
 | Y | Mirror the selected part about the vertical axis |
 | B | Back to the rail / abandon the drag / clear the selection |
@@ -147,6 +155,15 @@ moves, so placing and dragging parts is direct manipulation.
 | R | Load it back — **replaces** what is on the canvas |
 | SELECT | Menu: resume, sound volume, quit to title |
 | START | Back to the title screen |
+
+Zoom and pan, and why there is no pinch: the 3DS touch panel is resistive and
+reports a **single** point — two fingers average to one meaningless midpoint — so
+pinch-to-zoom is physically impossible on this hardware and is not faked. Zoom
+lives on the two buttons at the canvas' bottom-right (one tap = one √2 step,
+clamped at 6–24 px per metre), panning is a drag on empty canvas with no part
+picked up, and the build datum can never be dragged off the screen. Each browser
+cell also names its part, truncated to fit with no ellipsis, plus its size
+("2X4") when both dimensions are whole metres.
 
 There is one save slot. If it is already occupied, L does not overwrite it straight
 away: the canvas asks *OVERWRITE SAVED CRAFT?* and waits for a second L to confirm
@@ -175,9 +192,23 @@ into the rocket again.
 | Condor engine | 4.0 × 3.0 m | 700 kg | 300 kN, Isp 270 s sea level / 315 s vacuum, 3° gimbal |
 | Separator | 2.0 × 0.5 m | 100 kg | 4,000 N·s separation impulse |
 | RCS block | 2.0 × 0.5 m | 80 kg | 4 nozzles, 500 N each |
+| Small chute | 2.0 × 1.0 m | 60 kg | 150 m² canopy — drogue at a quarter area, full canopy 2.5 s later; deploys below 300 km and 250 m/s |
+| Small legs | 2.0 × 0.5 m | 120 kg | each foot reaches 0.8 m below the part when deployed |
+| Docking port | 1.0 × 0.5 m | 60 kg | 3 m magnetic capture per face, docks below 1 m/s closing — two ports facing each other weld their craft into one |
 
 Every joint holds to 4 MN. Past that it breaks — and so does a hard landing, and so
 does a reentry that gets hotter than 1,800 K.
+
+### Docking
+
+Two craft join when each has an undocked docking-port face pointing at the other,
+they are within 3 m, and they are closing at under 1 m/s. Capture starts a soft
+weld — about a quarter of a second of the two bodies bleeding toward their common
+momentum while the magnets ease the last of the gap closed — and then the smaller
+craft's sections become part of the larger one, fuel included. The dock survives
+saving: `world.sav` records which ports are joined. To undock, fire the decoupler
+chain that separates the two halves; the pair will not snap back together until
+they have drifted beyond capture range once.
 
 ---
 
@@ -251,10 +282,12 @@ The simulation layer also builds and runs on the host, with no 3DS involved:
 make -f Makefile.host test
 ```
 
-2,216 assertions covering Kepler solving, patched conics, trajectory sampling,
-welding, staging, damage, debris, thrust, RCS, rails, warp, manoeuvre nodes, the
-editor's placement model, craft serialisation, the body table, SOI hand-off,
-landing, heating, the mission log, the world save and the tutorial.
+2,711 assertions covering Kepler solving, patched conics, trajectory sampling
+and its Ap/Pe/SOI markers, welding, staging, damage, debris, thrust, RCS, rails,
+warp, manoeuvre nodes, the editor's placement model and its canvas zoom/pan,
+craft serialisation, the body table and the celestial rules, SOI hand-off,
+landing, heating, parachutes, landing legs, docking, plasma and the near
+starfield, the mission log, the world save and the tutorial.
 
 Art and audio are generated, not checked in as binaries you have to trust:
 `tools/gen_atlas.py`, `gen_font.py`, `gen_icon.py`, `gen_banner.py`,
