@@ -1,0 +1,259 @@
+name: Announce release on Discord
+
+# Fires when an APSIS release is published, and posts the tag, the release link,
+# the download assets and the release notes into a Discord channel.
+#
+# Adapted from the Blocksmith workflow of the same name. Four APSIS-specific
+# differences, each of which would break a straight copy:
+#
+#   1. APSIS assets are NOT version-stamped. Blocksmith ships `blocksmith1.8.20.cia`
+#      and looks it up by that constructed name; APSIS ships a plain `apsis.cia`,
+#      `apsis.3dsx` and `qr.png` on every release. Names are still read from the
+#      API's `.name` rather than built from the tag, because `gh release create
+#      file#label` sets a display label and not the filename, so a hand-built URL
+#      can 404 while the release page looks perfect.
+#   2. There is no `whatsnew<ver>.txt`. Blocksmith prefers that short player-facing
+#      file over its 12,000-character developer release body. APSIS has no such
+#      asset, so the release body IS the player-facing text — RELEASE-NOTES.md is
+#      already written for players and runs about 6,000 characters.
+#   3. The body opens with a preamble that Discord's embed already provides —
+#      an H1 title, a bare release URL, and a `![QR](gfx/qr.png)` whose relative
+#      path cannot resolve off GitHub. Everything before the first `##` is dropped.
+#   4. Its trailing sections (`## Install`, `## What has not been verified`) are
+#      dropped from the channel post. They stay in full on the release page.
+#
+# The release body is untrusted text. It is never interpolated into a shell
+# command via ${{ }} — it is fetched to a file and read by Python.
+#
+# GOTCHA THAT COST A SKYWAVE RELEASE: a `release` event runs the copy of this file
+# at the TAGGED COMMIT, not the copy on the default branch. APSIS tags point at
+# version branches, so this file must be committed onto the version branch BEFORE
+# the tag is pushed, or the release publishes normally and nothing ever fires —
+# with no error anywhere, and no run in `gh run list`. After the fact the only
+# remedy is the manual dispatch below.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to announce, e.g. v1.5.0"
+        required: true
+        type: string
+      dry_run:
+        description: "Build the payload and print it, do not post to Discord"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: discord-announce-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  announce:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" > release.json
+          echo "Fetched $(jq -r '.tag_name' release.json), body $(jq -r '.body | length' release.json) chars, assets:"
+          jq -r '.assets[].name' release.json
+
+      - name: Post to Discord
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, sys, time, urllib.request, urllib.error
+
+          DRY = os.environ.get("DRY_RUN", "false").lower() == "true"
+          HOOK = os.environ.get("DISCORD_WEBHOOK_URL", "")
+          if not HOOK and not DRY:
+              sys.exit("DISCORD_RELEASE_WEBHOOK secret is empty or missing.")
+
+          rel = json.load(open("release.json"))
+
+          tag   = rel["tag_name"]                 # v1.5.0
+          name  = rel.get("name") or f"APSIS {tag}"
+          link  = rel["html_url"]
+          body  = (rel.get("body") or "").replace("\r\n", "\n").strip()
+          pre   = rel.get("prerelease", False)
+
+          # Assets by their REAL name from the API, never a constructed URL.
+          assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
+          cia    = assets.get("apsis.cia")
+          dsx    = assets.get("apsis.3dsx")
+
+          CHUNK      = 3900   # headroom under Discord's 4096 embed-description limit
+          MAX_CHUNKS = 5      # 5 x 3900 = 19,500 chars; RELEASE-NOTES.md runs about 6,000
+          COLOUR     = 0xE08A2B
+          PAUSE      = 1.0    # seconds between messages, to stay clear of the webhook rate limit
+
+          # Sections dropped from the Discord post. The full text stays on the GitHub
+          # release page — this only trims what gets mirrored into the channel.
+          # A blocklist, not a whitelist: APSIS headings are prose ("Get out and walk
+          # around", "Crashes explode, and speed decides"), so a whitelist of
+          # Added/Changed/Fixed would delete the entire post.
+          DROP = re.compile(
+              r"^\s*(install"
+              r"|what has not been verified"
+              r"|not[- ]verified"
+              r"|verification)\s*$",
+              re.I,
+          )
+
+          def strip_preamble(text):
+              """Drop everything before the first H2.
+
+              The notes open with an H1 title, a bold Downloads line, a bare release
+              URL and a relative `![QR](gfx/qr.png)`. The embed already carries the
+              title, the link and the QR, and that relative image path resolves to
+              nothing once it is off the GitHub release page.
+              """
+              m = re.search(r"^##\s+", text, re.M)
+              return text[m.start():] if m else text
+
+          def strip_sections(text):
+              """Drop blocklisted headed sections, including any nested subheadings."""
+              out, drop_level = [], None
+              for line in text.split("\n"):
+                  m = re.match(r"^(#{1,6})\s+(.*?)\s*$", line)
+                  if m:
+                      level, title = len(m.group(1)), m.group(2)
+                      if drop_level is not None and level <= drop_level:
+                          drop_level = None          # this heading ends the dropped section
+                      if drop_level is None and DROP.match(title):
+                          drop_level = level
+                          continue
+                  if drop_level is None:
+                      out.append(line)
+              return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+          def split(text, limit=CHUNK):
+              """Split on line boundaries, keeping ``` fences balanced across chunks."""
+              parts, buf, size, fence = [], [], 0, False
+              lines = []
+              for line in text.split("\n"):
+                  # A single line longer than the limit has no boundary to split on,
+                  # so cut it by characters. Real bodies top out around 300 chars per
+                  # line; this only guards a pathological one.
+                  while len(line) + 1 > limit:
+                      lines.append(line[:limit - 1])
+                      line = line[limit - 1:]
+                  lines.append(line)
+              for line in lines:
+                  if buf and size + len(line) + 1 > limit:
+                      chunk = "\n".join(buf) + ("\n```" if fence else "")
+                      parts.append(chunk)
+                      buf, size = (["```"], 4) if fence else ([], 0)
+                  buf.append(line)
+                  size += len(line) + 1
+                  if line.lstrip().startswith("```"):
+                      fence = not fence
+              # Strip only blank lines: a chunk boundary can land on an indented
+              # continuation line, and .strip() would eat its markdown indent.
+              tail = "\n".join(buf).strip("\n")
+              if tail.strip():
+                  parts.append(tail)
+              return parts or ["_This release has no notes._"]
+
+          trimmed = strip_sections(strip_preamble(body))
+          print(f"body trimmed: {len(body)} -> {len(trimmed)} chars")
+
+          parts = split(trimmed)
+          truncated = len(parts) > MAX_CHUNKS
+          parts = parts[:MAX_CHUNKS]
+
+          # Per-version install QR, read from the repo at the release's own tag so it
+          # always matches the version being announced — gen_qr.py rewrites gfx/qr.png
+          # for each cut, and the 1.3.0 QR sitting on a 1.5.0 post would install the
+          # wrong build. Attached only if it really resolves; a 404 here would show a
+          # broken image in the channel.
+          qr = f"https://raw.githubusercontent.com/{os.environ['GITHUB_REPOSITORY']}/{tag}/gfx/qr.png"
+          try:
+              with urllib.request.urlopen(urllib.request.Request(qr, method="HEAD"), timeout=15) as r:
+                  if r.status != 200:
+                      qr = None
+          except Exception as e:
+              print(f"no install QR at {tag}: {e}")
+              qr = None
+
+          fields = []
+          if cia:
+              fields.append({"name": "Download (CIA)", "value": f"[apsis.cia]({cia})", "inline": True})
+          else:
+              fields.append({"name": "Download (CIA)",
+                             "value": "No `apsis.cia` asset on this release.", "inline": True})
+          if dsx:
+              fields.append({"name": "Homebrew Launcher", "value": f"[apsis.3dsx]({dsx})", "inline": True})
+
+          title = f"{name}{' (pre-release)' if pre else ''}"[:256]
+
+          # Only the FIRST message pings, and only that one carries parse:["everyone"].
+          # The continuation messages keep parse:[] so a multi-part release notifies
+          # once, not once per part.
+          first = {
+              "title": title,
+              "url": link,
+              "description": parts[0],
+              "color": COLOUR,
+              "fields": fields,
+              "footer": {"text": f"APSIS for Nintendo 3DS · {tag}"},
+              "timestamp": rel.get("published_at"),
+          }
+          if qr:
+              first["image"] = {"url": qr}
+
+          messages = []
+          messages.append({
+              "content": f"@everyone New APSIS release: **{tag}**\n{link}",
+              "allowed_mentions": {"parse": ["everyone"]},
+              "embeds": [first],
+          })
+          for i, part in enumerate(parts[1:], start=2):
+              desc = part
+              if truncated and i == len(parts):
+                  desc += f"\n\n… notes truncated. Full release notes: {link}"
+              messages.append({
+                  "allowed_mentions": {"parse": []},
+                  "embeds": [{
+                      "description": desc,
+                      "color": COLOUR,
+                      "footer": {"text": f"{tag} — continued ({i}/{len(parts)})"},
+                  }],
+              })
+
+          print(f"{tag}: {len(body)} chars of notes -> {len(parts)} message(s), truncated={truncated}")
+
+          for n, msg in enumerate(messages, start=1):
+              if DRY:
+                  print(f"--- message {n}/{len(messages)} (dry run) ---")
+                  print(json.dumps(msg, indent=2)[:4000])
+                  continue
+              data = json.dumps(msg).encode("utf-8")
+              req = urllib.request.Request(
+                  HOOK + ("&" if "?" in HOOK else "?") + "wait=true",
+                  data=data,
+                  headers={"Content-Type": "application/json",
+                           "User-Agent": "apsis-release-announcer"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      print(f"message {n}/{len(messages)}: HTTP {r.status}")
+              except urllib.error.HTTPError as e:
+                  # Discord returns a JSON explanation on 400 — print it, do not swallow it.
+                  sys.exit(f"message {n}/{len(messages)} failed: HTTP {e.code} {e.read().decode('utf-8', 'replace')}")
+              time.sleep(PAUSE)
+          PY
