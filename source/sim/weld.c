@@ -1,5 +1,7 @@
 #include "sim/weld.h"
 
+#include <math.h>
+
 float weldArea(const vec2 *v, int n)
 {
 	if (n < 3)
@@ -31,7 +33,13 @@ vec2 weldCentroid(const vec2 *v, int n)
 		sum = v2Add(sum, v2Scale(v2Add(a, b), x));
 	}
 
-	if (area2 == 0.0f)
+	// P24, wave 7: `area2 == 0.0f` is false for a NaN area2, so a NaN vertex (which cross()
+	// turns into a NaN area2) fell through to the divide below and returned a NaN centroid.
+	// Unlike the other guards in this file, this one canNOT become `!(area2 > 0.0f)` — a
+	// clockwise-wound polygon has a legitimately NEGATIVE area2, and weldCentroid is called on
+	// hulls before their winding is known to be CCW. Only the genuine degenerate cases, zero
+	// and non-finite, are rejected.
+	if (area2 == 0.0f || !isfinite(area2))
 		return v2(0.0f, 0.0f);
 	return v2Scale(sum, 1.0f / (3.0f * area2));
 }
@@ -78,10 +86,16 @@ void weldCacheBuild(WeldCache *wc, const Craft *c, int group)
 		// craftBounds, gfx/partdraw.c and phys/craftbody.c all use.
 		vec2 hull[PART_HULL_MAX];
 		for (int k = 0; k < p->hull_count; k++)
-			hull[k] = v2Add(c->part[s].offset, v2Rot(p->hull[k], c->part[s].rot));
+			hull[k] = v2Add(c->part[s].offset,
+			                v2Rot(partHullPoint(p, k, c->part[s].flip),
+			                      c->part[s].rot));
 
 		const float area = weldArea(hull, p->hull_count);
-		if (area <= 0.0f)
+		// P24, wave 7: `area <= 0.0f` is false for NaN, so a NaN hull vertex (e.g. a poisoned
+		// part offset) would fall through and land `1.0f / area` — NaN — in wc->inv_area.
+		// That is the PERMANENT cache this file exists to speed up, so a NaN here does not
+		// cost one bad frame, it costs every frame until the craft is rebuilt.
+		if (!(area > 0.0f))
 			continue;
 
 		wc->slot[wc->n]     = s;
@@ -115,7 +129,12 @@ Weld weldCached(const WeldCache *wc, const Craft *c, const CraftFuel *fuel)
 		// parts against the solver's own 32.7.
 		const float m = wc->dry[i] + fuel->remaining[wc->slot[i]];
 		w.parts++;
-		if (m <= 0.0f)
+		// P24, wave 7: `m <= 0.0f` is false for a NaN mass. fuel->remaining is written every
+		// physics step (craftFuelBurn and friends), so unlike this file's other guards this
+		// one sits behind a value that changes 60 times a second rather than static part
+		// data — and a NaN here used to reach w.mass, w.com AND w.inertia below, not just
+		// the one field the comparison names.
+		if (!(m > 0.0f))
 			continue;
 
 		w.mass += m;
@@ -123,12 +142,22 @@ Weld weldCached(const WeldCache *wc, const Craft *c, const CraftFuel *fuel)
 		i_org  += m * wc->inv_area[i] * wc->second[i];
 	}
 
-	if (w.mass <= 0.0f)
+	// `w.mass <= 0.0f` had the same NaN blind spot as the per-part guard above. With that
+	// guard fixed, every `m` folded into w.mass is already positive and finite, so this
+	// specific comparison cannot currently be driven to NaN by any input this file's tests
+	// found — it is widened anyway, to `!(w.mass > 0.0f)`, for the same reason the per-part
+	// guard was: w.com is computed from w.mass on the very next line, before the inertia
+	// clamp below runs, so a future change upstream of this loop only has ONE place left
+	// that would need to stay correct instead of two.
+	if (!(w.mass > 0.0f))
 		return w;
 
 	w.com     = v2Scale(m_sum, 1.0f / w.mass);
 	w.inertia = i_org - w.mass * v2Len2(w.com);
-	if (w.inertia < 0.0f)
+	// P24, wave 7: `w.inertia < 0.0f` is false for NaN, and gravity.h's own comment about
+	// this exact shape of bug (a bad value "propagating silently through Box2D") is what a
+	// clamp is FOR — a clamp that lets NaN through is not a clamp.
+	if (!(w.inertia >= 0.0f))
 		w.inertia = 0.0f;
 
 	return w;
@@ -170,7 +199,9 @@ int weldHull(const Craft *c, int group, vec2 *out, int max_out)
 
 		const Part *p = &c->table->part[c->part[s].part];
 		for (int k = 0; k < p->hull_count; k++) {
-			const vec2 w = v2Add(c->part[s].offset, v2Rot(p->hull[k], c->part[s].rot));
+			const vec2 w = v2Add(c->part[s].offset,
+			                     v2Rot(partHullPoint(p, k, c->part[s].flip),
+			                           c->part[s].rot));
 			for (int j = 0; j < WELD_HULL_MAX; j++) {
 				const float d = v2Dot(w, s_dir[j]);
 				if (!any || d > sup[j])
@@ -270,7 +301,9 @@ Weld weldGroup(const Craft *c, const CraftFuel *fuel, int group)
 		// five places that have to agree about what "where a part is" means.
 		vec2 hull[PART_HULL_MAX];
 		for (int k = 0; k < p->hull_count; k++)
-			hull[k] = v2Add(c->part[s].offset, v2Rot(p->hull[k], c->part[s].rot));
+			hull[k] = v2Add(c->part[s].offset,
+			                v2Rot(partHullPoint(p, k, c->part[s].flip),
+			                      c->part[s].rot));
 
 		// Areal density, kg/m^2 — mass over hull area, exactly what Box2D is handed. Going
 		// through the density rather than using the part's mass directly is what makes this
@@ -278,13 +311,20 @@ Weld weldGroup(const Craft *c, const CraftFuel *fuel, int group)
 		// agree at the total.
 		const float rho = fuel ? craftFuelDensity(c, fuel, s)
 		                       : craftPartDensity(c, s);
-		if (rho <= 0.0f) {
+		// P24, wave 7: `rho <= 0.0f` is false for NaN. craftFuelDensity divides
+		// craftPartMassNow(c, f, s) — dry_mass + fuel->remaining[s], with no finiteness
+		// guard of its own in fuel.c — by the hull area, so a NaN fuel level (fuel.c is not
+		// this wave's to fix) reaches rho as NaN. Filtering it HERE, at the one place every
+		// caller's rho passes through on its way into w.mass, is what stops it rather than
+		// chasing every producer of a bad density.
+		if (!(rho > 0.0f)) {
 			w.parts++;    // a massless part is still part of the group's shape
 			continue;
 		}
 
 		const float area = weldArea(hull, p->hull_count);
-		if (area <= 0.0f)
+		// P24, wave 7: same NaN blind spot as weldCacheBuild's identical check above.
+		if (!(area > 0.0f))
 			continue;
 
 		const float m = rho * area;
@@ -294,7 +334,12 @@ Weld weldGroup(const Craft *c, const CraftFuel *fuel, int group)
 		w.parts++;
 	}
 
-	if (w.mass <= 0.0f)
+	// Same widening as weldCached's identical check: with the rho and area guards above
+	// fixed, w.mass is a sum of already-finite-positive terms and this cannot currently be
+	// driven to NaN — it is widened to `!(w.mass > 0.0f)` anyway, for consistency with the
+	// rest of this file and because w.com below is computed from it before the inertia
+	// clamp runs.
+	if (!(w.mass > 0.0f))
 		return w;
 
 	w.com = v2Scale(m_sum, 1.0f / w.mass);
@@ -303,8 +348,10 @@ Weld weldGroup(const Craft *c, const CraftFuel *fuel, int group)
 	// Clamped at zero because the subtraction of two large nearly-equal floats can land a
 	// hair below it for a group whose centre of mass is far from the craft origin, and a
 	// negative moment of inertia handed to a solver is worse than a slightly wrong one.
+	//
+	// P24, wave 7: `w.inertia < 0.0f` is false for NaN — see weldCached's identical clamp.
 	w.inertia = i_org - w.mass * v2Len2(w.com);
-	if (w.inertia < 0.0f)
+	if (!(w.inertia >= 0.0f))
 		w.inertia = 0.0f;
 
 	return w;

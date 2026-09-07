@@ -106,6 +106,31 @@ int trajSample(const Orbit *o, double nu_now, const TrajPolicy *p,
 
 bool trajSegmentVisible(vec2 a, vec2 b, float half_w, float w, float h)
 {
+	// P24, wave 7 — FAIL CLOSED on a non-finite endpoint. Liang-Barsky's whole
+	// mechanism is a chain of comparisons against t0/t1, and every comparison
+	// against NaN is false — including `pp == 0.0f` AND `pp < 0.0f` on the same
+	// slab, so a NaN slab takes neither branch that would narrow or reject the
+	// interval and just falls through untouched. With all four slabs doing
+	// nothing, control reaches `return t0 <= t1` still at its initial 0 <= 1,
+	// which reports the segment VISIBLE. trajMarkerBuild's isfinite(m->ap_r)
+	// guard is proof this pipeline already produces non-finite points, so this
+	// is not a hypothetical: it is the one path that turns a NaN sample into a
+	// NaN vertex in the shared buffer instead of dropping it.
+	//
+	// Rejected: patching the four slab comparisons individually (e.g. spelling
+	// each as `!(pp < 0.0f)` / `!(r < t0)`) so NaN loses every comparison it
+	// touches. That reproduces fail-closed behaviour but scatters the NaN
+	// handling across four near-identical branches, any one of which regresses
+	// silently on the next edit to this loop. Rejected: leaving the guard to
+	// the caller (trajDrawBuild) — this function is the tested boundary C9
+	// promises "segments outside the viewport are dropped before they are
+	// emitted" against, and a caller-side-only fix would leave this function
+	// itself still reporting NaN as visible to any other caller or test.
+	// A single upfront isfinite check on both endpoints is the one place that
+	// cannot be bypassed and cannot drift out of sync with the slab loop.
+	if (!isfinite(a.x) || !isfinite(a.y) || !isfinite(b.x) || !isfinite(b.y))
+		return false;
+
 	// Widen the rectangle instead of the segment: a line of width 2*half_w touching the
 	// screen edge is the same question as a zero-width line touching a rectangle grown
 	// by half_w on every side.
@@ -206,7 +231,10 @@ void trajMarkers(const Orbit *o, double nu_now, double soi_r, TrajMarkers *out)
 
 	const double e = o->e;
 	const double p = orbitSemiLatus(o);
-	if (!isfinite(e) || !isfinite(p) || !(e > 1e-9) || !(p > 0.0))
+	// E_CIRCULAR, not a local 1e-9: this is the same "too round for a periapsis direction
+	// to mean anything" decision sim/orbit.c makes, and it was a second copy of the number
+	// until P18 put the constant in orbit.h.
+	if (!isfinite(e) || !isfinite(p) || !(e > E_CIRCULAR) || !(p > 0.0))
 		return;
 
 	const double x = (p / soi_r - 1.0) / e;

@@ -1,5 +1,6 @@
 #include "net/updater.h"
 
+#include "sim/updateclass.h"
 #include "sim/version.h"
 
 #include <malloc.h>
@@ -38,7 +39,7 @@ typedef enum {
 
 static bool s_available;      ///< Did updaterInit get its services up.
 static u32 *s_socBuf;
-static bool s_socUp, s_amUp, s_romfsUp;
+static bool s_socUp, s_amUp, s_romfsUp, s_sslcUp;
 
 static Thread    s_worker;
 static bool      s_workerLive;  ///< A thread exists and has not been reaped.
@@ -51,11 +52,51 @@ static UpdateJob s_job;
 // them meaningful. The main thread reads s_state first and only then touches the rest. A
 // word-sized store on ARM11 will not tear, so the worst a badly timed frame can do is
 // paint one frame of stale progress.
+//
+// P24: "the worker fills them in BEFORE it moves s_state" is now ENFORCED rather than merely
+// intended — every write to s_state goes through setState() below, which puts a __dsb() in
+// front of it. See that function.
 static volatile UpdateState s_state    = UPDATE_IDLE;
 static volatile int         s_progress = -1;
 static char s_msg[192];
 static char s_latest[32];
 static char s_assetUrl[512];
+
+// P24 — EVERY s_state WRITE GOES THROUGH HERE, so the ordering rule above is a fact
+// rather than a hope. `volatile` orders accesses to the volatile object against each
+// other and says nothing at all about the PLAIN stores into s_msg, s_latest and
+// s_assetUrl that are supposed to be visible first; nothing stopped the compiler or the
+// core from letting the main thread see UPDATE_AVAILABLE beside last check's asset URL.
+// __dsb() before the store is the same discipline debug/metrics.c and scene/craftstore.c
+// already use for their one-producer handoffs, and it is one instruction on a path that
+// runs a handful of times per download.
+static void setState(UpdateState s)
+{
+	// P24, wave 7 — A FAILURE CLEARS THE PROGRESS BAR, and this is the only place it can be
+	// done once. runInstall sets s_progress to 0 on entry, to a live percentage during the
+	// transfer, and to 100 before AM_FinishCiaInstall — and NONE of its five failure paths
+	// put it back. So the panel drew a stale bar beside every failure message it has:
+	// "THE CONSOLE REFUSED TO START THE INSTALL" and "COULD NOT START THE NETWORK CLIENT"
+	// next to a 0% bar, a dropped download next to however far it got, and worst of all
+	// "INSTALL REJECTED - NEEDS CFW WITH SIGNATURE PATCHES" next to a FULL 100% bar. That
+	// last one reads as a completed install, which is the opposite of what happened, on the
+	// one screen where the player has to decide whether their console now has a new title.
+	//
+	// -1 is the documented "no bar" sentinel — it is the initial value of s_progress and
+	// what runCheck sets — so this is the existing convention, not a new one.
+	//
+	// PUT HERE, NOT AT THE FIVE CALL SITES, for the same reason every s_state write was
+	// funnelled through this function in the first place: five copies of a rule is five
+	// chances for the sixth failure path someone adds later to miss it. And the placement
+	// inside the function is deliberate — BEFORE the __dsb(), so it obeys the same ordering
+	// rule as s_msg and s_latest: the worker fills in what the panel reads before it moves
+	// the state that makes the panel read it.
+	if (s == UPDATE_FAILED)
+		s_progress = -1;
+
+	__dsb();
+	s_state = s;
+}
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -232,7 +273,39 @@ static int reportProgress(void *userData, curl_off_t total, curl_off_t now,
 // download cannot drift apart on the settings that matter — particularly the certificate
 // bundle and redirect following, either of which silently breaks the updater if only one
 // request has it.
-static void applyCommonOptions(CURL *curl, const char *url)
+//
+// P24, wave 7 — DEFECT: this function used to leave CURLOPT_TIMEOUT unset. The connect
+// timeout (20s) only bounds getting a socket open, and the low-speed watchdog (64 B/s
+// over 45s) only fires when the AVERAGE throughput over that window drops below the
+// floor — a transfer that limps along just above 64 B/s trips neither guard and
+// curl_easy_perform() below can run forever. That matters here specifically because
+// main.c's aptMainLoop() can be told to stop at any time (HOME menu, a system prompt, a
+// low-battery shutdown), and updaterExit() -> reapWorker() -> threadJoin(s_worker,
+// U64_MAX) then waits on the worker with NO timeout of its own — an unbounded curl call
+// becomes an unbounded, unresponsive title from the console's point of view.
+//
+// `timeoutSeconds` is now a parameter instead of one constant baked in here, because
+// the two callers need very different ceilings and a single number would be wrong for
+// one of them no matter which way it was picked:
+//
+//   - A CHECK (checkViaRedirect's HEAD-only redirect probe, and runCheck's API JSON
+//     fallback) fetches at most API_RESPONSE_MAX (128 KB) and typically a few hundred
+//     bytes. Once connected, that transfers in well under a second on ANY working link;
+//     the only thing worth budgeting for is a slow DNS/TLS handshake stacked on top of
+//     the 20s connect timeout. 60s gives that generous headroom without leaving a stuck
+//     check hanging for minutes.
+//   - An INSTALL streams apsis.cia — 1.5 MB as of this build (see cia/apsis.rsf's
+//     output). Real 3DS wifi on a bad-but-working connection (a crowded hotel access
+//     point, an old 802.11g router two rooms away) can plausibly crawl at a few KB/s
+//     without ever dropping BELOW the 64 B/s low-speed floor, so the watchdog will not
+//     save this case. At a pessimistic 5 KB/s sustained, 1.5 MB is ~300s; 600s (ten
+//     minutes) clears that with room for retries inside curl's own redirect handling,
+//     while still guaranteeing the worker thread — and with it aptMainLoop's exit path —
+//     comes back inside ten minutes even on the worst real connection, instead of never.
+//
+// If this project's CIA ever grows past a few MB, this constant is the first thing to
+// revisit — it was sized against apsis.cia's actual size above, not picked blind.
+static void applyCommonOptions(CURL *curl, const char *url, long timeoutSeconds)
 {
 	curl_easy_setopt(curl, CURLOPT_URL, url);
 
@@ -255,7 +328,18 @@ static void applyCommonOptions(CURL *curl, const char *url)
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
 	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 64L);
 	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 45L);
+
+	// P24, wave 7 — the overall ceiling the comment above justifies. Belt-and-suspenders
+	// with CONNECTTIMEOUT/LOW_SPEED_*: this is the one that still fires when neither of
+	// those does, and it is what puts a hard bound on how long updaterExit() can be stuck
+	// joining the worker thread.
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeoutSeconds);
 }
+
+// Ceilings passed to applyCommonOptions. See the long comment on that function for why
+// these two numbers are not the same one.
+#define UPDATER_TIMEOUT_CHECK_S   60L
+#define UPDATER_TIMEOUT_INSTALL_S 600L
 
 // ---------------------------------------------------------------------------
 // Asking which release is current without touching the JSON API
@@ -313,7 +397,7 @@ static bool checkViaRedirect(char *tag, size_t tagSize)
 	if (!curl)
 		return false;
 
-	applyCommonOptions(curl, url);
+	applyCommonOptions(curl, url, UPDATER_TIMEOUT_CHECK_S);
 
 	// The redirect IS the answer here, so it must not be followed, and the page body it
 	// would lead to is of no interest.
@@ -348,12 +432,12 @@ static void runCheck(void)
 	// GitHub look newer and offer an update that is not one. See sim/version.h.
 	if (!APSIS_VERSION_SET) {
 		setMessage("THIS BUILD HAS NO VERSION NUMBER, SO THERE IS NOTHING TO COMPARE");
-		s_state = UPDATE_FAILED;
+		setState(UPDATE_FAILED);
 		return;
 	}
 
 	setMessage("ASKING GITHUB FOR THE LATEST RELEASE");
-	s_state = UPDATE_CHECKING;
+	setState(UPDATE_CHECKING);
 
 	// The unrationed route first. When it answers there is no API request at all, so a
 	// check cannot be spent out of an allowance shared with whatever else is on the
@@ -364,13 +448,13 @@ static void runCheck(void)
 
 		if (!versionIsNewer(redirectTag, APSIS_VERSION)) {
 			setMessage("THIS IS THE NEWEST VERSION");
-			s_state = UPDATE_UP_TO_DATE;
+			setState(UPDATE_UP_TO_DATE);
 			return;
 		}
 
 		buildAssetUrl(redirectTag, s_assetUrl, sizeof(s_assetUrl));
 		setMessage("A NEWER VERSION IS AVAILABLE");
-		s_state = UPDATE_AVAILABLE;
+		setState(UPDATE_AVAILABLE);
 		return;
 	}
 
@@ -383,11 +467,11 @@ static void runCheck(void)
 	CURL *curl = curl_easy_init();
 	if (!curl) {
 		setMessage("COULD NOT START THE NETWORK CLIENT");
-		s_state = UPDATE_FAILED;
+		setState(UPDATE_FAILED);
 		return;
 	}
 
-	applyCommonOptions(curl, url);
+	applyCommonOptions(curl, url, UPDATER_TIMEOUT_CHECK_S);
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToMemory);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
 
@@ -409,7 +493,7 @@ static void runCheck(void)
 		snprintf(reason, sizeof(reason), "COULD NOT REACH GITHUB: %s",
 		         curl_easy_strerror(result));
 		setMessage(reason);
-		s_state = UPDATE_FAILED;
+		setState(UPDATE_FAILED);
 		free(buffer.data);
 		return;
 	}
@@ -419,7 +503,7 @@ static void runCheck(void)
 		// reachable but has never had a release published, so there is nothing to
 		// compare against.
 		setMessage("NO RELEASES HAVE BEEN PUBLISHED YET");
-		s_state = UPDATE_FAILED;
+		setState(UPDATE_FAILED);
 		free(buffer.data);
 		return;
 	}
@@ -428,7 +512,7 @@ static void runCheck(void)
 		char reason[128];
 		snprintf(reason, sizeof(reason), "GITHUB ANSWERED WITH HTTP %ld", status);
 		setMessage(reason);
-		s_state = UPDATE_FAILED;
+		setState(UPDATE_FAILED);
 		free(buffer.data);
 		return;
 	}
@@ -436,7 +520,7 @@ static void runCheck(void)
 	char tag[32] = { 0 };
 	if (!jsonGetString(buffer.data, "tag_name", tag, sizeof(tag))) {
 		setMessage("GITHUB'S ANSWER HAD NO VERSION TAG IN IT");
-		s_state = UPDATE_FAILED;
+		setState(UPDATE_FAILED);
 		free(buffer.data);
 		return;
 	}
@@ -444,7 +528,7 @@ static void runCheck(void)
 	if (!versionIsNewer(tag, APSIS_VERSION)) {
 		snprintf(s_latest, sizeof(s_latest), "%s", tag);
 		setMessage("THIS IS THE NEWEST VERSION");
-		s_state = UPDATE_UP_TO_DATE;
+		setState(UPDATE_UP_TO_DATE);
 		free(buffer.data);
 		return;
 	}
@@ -462,19 +546,19 @@ static void runCheck(void)
 
 	snprintf(s_latest, sizeof(s_latest), "%s", tag);
 	setMessage("A NEWER VERSION IS AVAILABLE");
-	s_state = UPDATE_AVAILABLE;
+	setState(UPDATE_AVAILABLE);
 }
 
 static void runInstall(void)
 {
 	s_progress = 0;
 	setMessage("DOWNLOADING THE UPDATE");
-	s_state = UPDATE_DOWNLOADING;
+	setState(UPDATE_DOWNLOADING);
 
 	InstallSink sink = { 0, 0, false };
 	if (R_FAILED(AM_StartCiaInstall(MEDIATYPE_SD, &sink.handle))) {
 		setMessage("THE CONSOLE REFUSED TO START THE INSTALL");
-		s_state = UPDATE_FAILED;
+		setState(UPDATE_FAILED);
 		return;
 	}
 
@@ -482,11 +566,11 @@ static void runInstall(void)
 	if (!curl) {
 		AM_CancelCIAInstall(sink.handle);
 		setMessage("COULD NOT START THE NETWORK CLIENT");
-		s_state = UPDATE_FAILED;
+		setState(UPDATE_FAILED);
 		return;
 	}
 
-	applyCommonOptions(curl, s_assetUrl);
+	applyCommonOptions(curl, s_assetUrl, UPDATER_TIMEOUT_INSTALL_S);
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToInstall);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
 	curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
@@ -496,6 +580,12 @@ static void runInstall(void)
 
 	long status = 0;
 	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+	// P24, wave 8. Read alongside the status, purely so the AM_FinishCiaInstall failure
+	// below can tell two very different faults apart. Must be taken BEFORE cleanup.
+	// -1 means the server announced no Content-Length, which is the case where we simply
+	// cannot know and must not guess.
+	curl_off_t announced = -1;
+	curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &announced);
 	curl_easy_cleanup(curl);
 
 	// Every failure below has to cancel the install handle. A handle left open is a
@@ -513,25 +603,47 @@ static void runInstall(void)
 			snprintf(reason, sizeof(reason), "DOWNLOAD FAILED WITH HTTP %ld", status);
 
 		setMessage(reason);
-		s_state = UPDATE_FAILED;
+		setState(UPDATE_FAILED);
 		return;
 	}
 
 	s_progress = 100;
 	setMessage("INSTALLING");
-	s_state = UPDATE_INSTALLING;
+	setState(UPDATE_INSTALLING);
 
 	if (R_FAILED(AM_FinishCiaInstall(sink.handle))) {
-		// Nothing to cancel here — Finish consumes the handle either way. The usual
-		// cause is an unsigned title on a console without signature patches, which is
-		// worth saying plainly rather than as an error code.
-		setMessage("INSTALL REJECTED - NEEDS CFW WITH SIGNATURE PATCHES");
-		s_state = UPDATE_FAILED;
+		// Nothing to cancel here — Finish consumes the handle either way.
+		//
+		// P24, wave 8. This used to print the signature-patch message UNCONDITIONALLY, and
+		// that is the one wrong answer that costs the player real time: it sends someone
+		// with a perfectly good console off to reinstall CFW. Finish also fails on a CIA
+		// that simply is not all there, and an incomplete download can reach here looking
+		// clean — libcurl returns CURLE_PARTIAL_FILE when a body stops short of an
+		// announced Content-Length, but a server that announces none and closes early
+		// gives CURLE_OK with HTTP 200 and a non-zero byte count, so the guard above lets
+		// it through. The byte counts are the only thing that separates the two, so they
+		// decide the message. When the server announced no length there is nothing to
+		// compare and the original wording stands, because on a complete file the
+		// signature is genuinely the usual cause.
+		//
+		// This can't be provoked here — it needs a live server that announces a
+		// Content-Length and then closes early, which cannot be staged against the real
+		// release host, and source/net/ is device-only so the host suite can't reach it
+		// either. The classification itself is pulled out into sim/updateclass.c, which
+		// IS reachable from the host suite, and tests/test_updateclass.c exercises every
+		// case (exact match, truncated, no announced length, announced zero, and more
+		// bytes than announced) so this decision is proven right instead of just reasoned
+		// about.
+		if (updateWasIncomplete(announced, sink.offset))
+			setMessage("UPDATE FILE WAS INCOMPLETE - TRY AGAIN");
+		else
+			setMessage("INSTALL REJECTED - NEEDS CFW WITH SIGNATURE PATCHES");
+		setState(UPDATE_FAILED);
 		return;
 	}
 
 	setMessage("UPDATE INSTALLED");
-	s_state = UPDATE_DONE;
+	setState(UPDATE_DONE);
 }
 
 static void workerBody(void *argument)
@@ -577,7 +689,7 @@ static void startWorker(UpdateJob job)
 	s_worker = threadCreate(workerBody, NULL, WORKER_STACK_SIZE, priority, -2, false);
 	if (!s_worker) {
 		setMessage("COULD NOT START THE UPDATE THREAD");
-		s_state = UPDATE_FAILED;
+		setState(UPDATE_FAILED);
 		return;
 	}
 	s_workerLive = true;
@@ -625,10 +737,34 @@ bool updaterInit(void)
 	}
 	s_amUp = true;
 
+	// P24, wave 7 — ssl:C IS BROUGHT UP FOR ITS ENTROPY, NOT FOR ITS TLS.
+	//
+	// This build does its HTTPS through curl on mbedtls (see the link line in the
+	// Makefile), not through the 3DS `ssl:C` service — so at first glance sslcInit() looks
+	// like it belongs to a stack we are not using, and it was never called. On this console
+	// that is a trap with no symptom: mbedtls takes its seed from the hardware RNG that
+	// `ssl:C` owns, and with the service down it falls back to something predictable. There
+	// is no error, no warning and no failed handshake. Every check and every download goes
+	// on working exactly as before, with session keys an observer could anticipate.
+	//
+	// A silent weakness is the worst kind to leave in, and this one sits in the code path
+	// that fetches an executable the console will then INSTALL. That is the whole argument
+	// for bringing the service up.
+	//
+	// NON-FATAL BY DESIGN, and this is the one judgement here worth recording. Every init
+	// above unwinds and returns false, because without romfs there is no certificate
+	// bundle, without soc there is no socket, and without am nothing can be installed —
+	// each is load-bearing. Entropy is not: if sslcInit() fails, the updater still works,
+	// it is merely no better than it was before this comment existed. Refusing to start the
+	// updater over it would turn a quality problem into an outage. It is recorded in the
+	// flag so updaterExit unwinds exactly what was acquired, which is the discipline every
+	// other resource in this function already follows.
+	s_sslcUp = R_SUCCEEDED(sslcInit(0));
+
 	curl_global_init(CURL_GLOBAL_DEFAULT);
 
 	s_available   = true;
-	s_state       = UPDATE_IDLE;
+	setState(UPDATE_IDLE);
 	s_latest[0]   = '\0';
 	s_assetUrl[0] = '\0';
 	setMessage("");
@@ -642,6 +778,9 @@ void updaterExit(void)
 	if (s_available)
 		curl_global_cleanup();
 
+	// P24, wave 7 — released before am/soc/romfs, the reverse of the order it was acquired
+	// in, which is the rule the three below already follow.
+	if (s_sslcUp)  { sslcExit();     s_sslcUp  = false; }
 	if (s_amUp)    { amExit();       s_amUp    = false; }
 	if (s_socUp)   { socExit();      s_socUp   = false; }
 	if (s_socBuf)  { free(s_socBuf); s_socBuf  = NULL;  }

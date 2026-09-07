@@ -56,7 +56,6 @@ static int      s_bottomDirty = BOTTOM_REDRAW_FRAMES;
 static unsigned s_bottomSkips;
 
 void screenMarkBottomDirty(void) { s_bottomDirty = BOTTOM_REDRAW_FRAMES; }
-bool screenBottomDirty(void)     { return s_bottom && s_bottomDirty > 0; }
 unsigned screenBottomSkips(void) { return s_bottomSkips; }
 
 C3D_RenderTarget *screenTop(void)    { return s_top; }
@@ -136,12 +135,39 @@ bool screenInitBottomTarget(void)
 	                                  GPU_RB_DEPTH24_STENCIL8);
 	if (!s_bottom) {
 		// Put it back the way it was, so a caller that fails its init still has a
-		// console to say so on.
+		// console to say so on. P24 added the FORMAT to that restore: the switch to BGR8
+		// above happens before the create, and undoing only the double buffering left the
+		// console printing 3-byte pixels into the 2-byte framebuffer it expects — the same
+		// green/magenta interference the comment above measured, except now over the error
+		// message explaining why the game would not start. The header promises the console
+		// is left exactly as it was; this is the half of that promise that was missing.
+		gfxSetScreenFormat(GFX_BOTTOM, GSP_RGB565_OES);
 		gfxSetDoubleBuffering(GFX_BOTTOM, false);
+		gfxFlushBuffers();
 		return false;
 	}
 
 	C3D_RenderTargetSetOutput(s_bottom, GFX_BOTTOM, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+
+	// P24 — THE FIRST FRAME ON A BRAND-NEW TARGET IS ALWAYS OWED. s_bottomDirty is a
+	// file-scope static and was set once, at process load, so its initialiser only ever
+	// bought the guarantee the block at its declaration claims — "a scene which never marks
+	// anything dirty still gets its first picture up" — for the FIRST scene of the process.
+	// main.c's `while (scene >= 0)` re-enters scenes, and screenExitBottomTarget destroys
+	// the target on the way out, so a second visit gets a freshly created target holding
+	// nothing at all, with the counter sitting whatever it had decayed to on the last visit,
+	// which is 0 for any scene that had been idle for two frames. screenBeginFrame then
+	// refuses to clear or select it and the panel keeps showing the console's contents
+	// through a format that is no longer the console's.
+	//
+	// Masked, today, by the title screen: title.c:768 marks dirty during its own update, so
+	// every route back into the builder or a flight happens to arrive with frames still
+	// owed. That is luck, and it is luck that lives in a different file from the promise.
+	//
+	// Set HERE rather than in the callers because this is the moment the guarantee is about:
+	// the pixels behind this pointer are undefined until something draws them, and that is
+	// true of the target regardless of which scene asked for it.
+	s_bottomDirty = BOTTOM_REDRAW_FRAMES;
 	return true;
 }
 

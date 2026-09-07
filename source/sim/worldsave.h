@@ -113,8 +113,45 @@
 // The format tag and version, written as the first line and checked on the way back in.
 // A version rather than a magic alone, for craftfile.h's reason: the first thing that will
 // happen to this format is a field being added to it.
+//
+// VERSION 2 (P5) — THE FIRST TIME THAT PREDICTION CAME TRUE, and not by a field being added
+// here at all. The `mission` line writes one earned[] byte per body, `BODIES_COUNT` of them,
+// so appending Jupiter and Saturn to sim/bodies.h widened a line in THIS format without a
+// single character of this file changing. A version-1 file carries eight earned values; a
+// version-2 build reading one would ask for ten, run off the end of the line and fail with
+// "line ended early" — a world on a player's SD card that stops loading because a planet was
+// added somewhere else entirely.
+//
+// So the version is bumped and the parser accepts BOTH. Everything else in a version-1 file
+// is already correct under version 2, because sim/bodies.h's enum is append-only: `primary`,
+// every `mlog` body index and every earned[] slot in an old save names exactly the body it
+// named when it was written, and the two new slots are simply absent and read as zero, which
+// is what "no achievement earned at Jupiter" means anyway. The migration is therefore a read
+// of a different WIDTH, not a translation — nothing is remapped, and nothing needs to be.
+//
+// A version-2 file in a version-1 build still fails loudly ("unsupported version 2"), which
+// is the direction that must fail: an old build has no Jupiter to put those bytes on.
+// VERSION 3 (P24) — a field added HERE at last, which is what version 1's note predicted
+// would happen first and what version 2 did not turn out to be. Each body gains a `charge`
+// line: stored electrical charge per craft slot, the twin of the `fuel` line beside it.
+//
+// The parser accepts 1, 2 and 3. A version-1 or version-2 file simply has no `charge` line,
+// and a body without one comes back with `charge_count == 0` — which scene/world.c reads as
+// "nothing recorded here", leaving craftPowerInit's full batteries in place. That is exactly
+// what those builds did, so an old world loads into the behaviour it was saved under rather
+// than into an invented number.
+//
+// A version-3 file in an older build fails loudly ("unsupported version 3"), and a version-2
+// build that somehow reached the line itself would fail on "unknown key". Both are the
+// direction that must fail.
 #define WORLDSAVE_MAGIC   "apsis-world"
-#define WORLDSAVE_VERSION 1
+#define WORLDSAVE_VERSION 3
+
+// How many earned[] values a version-1 `mission` line carries — BODIES_COUNT as it stood
+// before Jupiter and Saturn were appended. Frozen at 8 for ever: it describes a file that
+// has already been written, so it must never be re-derived from BODIES_COUNT, which is the
+// number that moved.
+#define WORLDSAVE_V1_BODIES 8
 
 // The most craft bodies a save can hold.
 //
@@ -172,6 +209,23 @@ typedef struct {
 	// would start lying the day that lands, without failing.
 	int   fuel_count;
 	float fuel[CRAFT_PART_MAX];
+
+	// P24. Stored charge, per craft slot, exactly as sim/electric.h stores it — that header
+	// says its charge[] is "shaped exactly like sim/fuel.h, on purpose", and this is that
+	// sentence carried into the save format.
+	//
+	// It was MISSING, and missing it failed silently in the player's favour, which is the
+	// worst way for it to fail. craftBodyInit calls craftPowerInit, which fills every slot to
+	// charge_max, and applyWorld then restored fuel over the top and nothing else — so a
+	// probe the player had deliberately let run flat came back at 100% from any save and
+	// reload. Free energy, and it quietly undid a failure state the player had built.
+	//
+	// A count of its own rather than reusing fuel_count: the two tables are the same SHAPE,
+	// not the same thing, and a body can hold tanks and no batteries or batteries and no
+	// tanks. A count of zero means this body genuinely records no charge, which is different
+	// from the field being absent (a version-2 file) — see WORLDSAVE_VERSION.
+	int   charge_count;
+	float charge[CRAFT_PART_MAX];
 } WorldSaveBody;
 
 // The whole world, minus the craft design, which travels beside it (see the header).
@@ -209,14 +263,19 @@ typedef struct {
 // CRAFT_PART_MAX moves, and it would stop being true silently.
 //
 // Per body: five lines of at most ~512 bytes (a `%.17g` double is 24 characters and the widest
-// line carries ten of them), plus a fuel line of CRAFT_PART_MAX numbers at 16 bytes each. Plus
+// line carries ten of them), plus TWO per-slot lines — fuel and, from version 3, charge — of
+// CRAFT_PART_MAX numbers at 16 bytes each, which is the `* 32` below. It was `* 16` when there
+// was one such line, and P24 adding the second without moving this number would have left the
+// bound short by 2,560 bytes per body: a worst-case craft, 160 tanks and 160 batteries, would
+// have had its save refused by `put` rather than overflowing — the safe failure, but a save
+// that silently stops working at the biggest rocket the player can build. Plus
 // the whole craft file, plus 2 KB for the header, the mission ring and the node — and the
 // P7 link lines, at ~24 bytes each against a 32-byte budget so the arithmetic stays honest.
 //
 // �s� At the current caps this is about 46 KB. It does NOT belong on the stack �?" the 3DS main
 // thread gets 32 KB. Callers on the device must hold it in .bss, and scene/worldstore.c does.
 #define WORLDSAVE_MAX_BYTES \
-	(WORLDSAVE_BODY_MAX * (512 + CRAFT_PART_MAX * 16) + CRAFTFILE_MAX_BYTES + \
+	(WORLDSAVE_BODY_MAX * (512 + CRAFT_PART_MAX * 32) + CRAFTFILE_MAX_BYTES + \
 	 WORLDSAVE_LINK_MAX * 32 + 2048)
 
 // Where a parse gave up and why. The same shape as CraftFileError and sim/part.h's

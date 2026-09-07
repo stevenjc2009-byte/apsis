@@ -7,6 +7,7 @@
 #include <citro3d.h>
 
 #include "gfx/screen.h"
+#include "system/n3ds.h"
 
 // Frames between console refreshes. The console is a glyph blit into VRAM; doing it
 // 60 times a second would measurably distort the very numbers being read.
@@ -240,8 +241,16 @@ void metricsInit(void)
 	s_worstMs         = 0.0f;
 	s_worstWorkMs     = 0.0f;
 	s_waitTicks   = 0;
-	s_totalFrames = 0;
-	s_dropped     = 0;
+	// P24 — s_totalFrames AND s_dropped ARE NOT RESET HERE, and used to be. metricsInit is
+	// called once per SCENE VISIT (main.c, inside `while (scene >= 0)`), not once per process,
+	// so zeroing them made the "session tallies" three lines of comment above into
+	// since-the-last-menu tallies: a stutter on the pad was forgotten the moment the player
+	// quit to the title, which is precisely the question the counter exists to answer.
+	//
+	// s_totalFrames is also the FIRST COLUMN of every row in frames.csv, and the CSV is opened
+	// once and held open across scene bounces — so the restart did not just shorten the count,
+	// it made the frame column non-monotonic, with tools/frame_stats.py parsing by column
+	// position and no way to tell one run's frame 40 from the next one's.
 	s_histHead    = 0;
 	memset(s_hist, 0, sizeof(s_hist));
 	s_gpuStuck    = 0;
@@ -285,7 +294,16 @@ void metricsCountDrawLayer(MetricsLayer layer, unsigned verts, unsigned pixels)
 	// A bad enum value (e.g. a stray cast) is filed as "other" rather than indexing
 	// out of the layer arrays — the whole point of this instrument is to never be
 	// the thing that crashes the frame it is measuring.
-	if (layer >= MET_LAYER_COUNT)
+	//
+	// P24, wave 6 — THE COMPARISON IS DONE UNSIGNED, so a NEGATIVE stray cast is caught
+	// too. The comment above already promised to catch "a stray cast", and it only ever
+	// checked the upper end: MetricsLayer is a plain enum, so an int cast of -1 was less
+	// than MET_LAYER_COUNT and indexed the layer arrays backwards. Written as a cast on
+	// both sides rather than as `layer < 0 || ...` because devkitARM builds with
+	// -fshort-enums, which can give this enum an unsigned underlying type — and then
+	// `layer < 0` is a comparison the compiler knows is always false, which is a warning,
+	// and this tree is kept at zero warnings.
+	if ((unsigned)layer >= (unsigned)MET_LAYER_COUNT)
 		layer = MET_LAYER_OTHER;
 
 	s_draws++;
@@ -712,10 +730,18 @@ void metricsPrint(void)
 	       (double)s_fps, (double)s_meanMs);
 	printf("\x1b[%d;2H work %6.2f  worst %6.2f ms", r + 1,
 	       (double)s_workMs, (double)s_shownWorstWorkMs);
-	printf("\x1b[%d;2H budget 13.00 of 16.71 %-5s", r + 2,
+	// P18. The console model rides the BUDGET row, and it belongs there rather than
+	// anywhere else on this overlay: system/n3ds.h's whole contract is that the 13.00 ms
+	// target was measured on an Old 3DS and stops being honest the moment a New 3DS has
+	// boosted itself to 804 MHz. A budget verdict with no console next to it is a number
+	// whose caveat is in a header nobody reading the screen can see. n3dsLabel() is a
+	// fixed six-character literal, so this row ends at column 36 of the console's 40 and
+	// the layout comment further down still holds — no row was claimed for it.
+	printf("\x1b[%d;2H budget 13.00 of 16.71 %-5s %s", r + 2,
 	       (s_shownWorstWorkMs > 16.71f)  ? "OVER"
 	       : (s_shownWorstWorkMs > 13.0f) ? "TIGHT"
-	                                      : "ok");
+	                                      : "ok",
+	       n3dsLabel());
 	// cmdlist and gpu share a row, as do cmdbuf and linear: two rows were the
 	// price of getting the graph and the help text back inside the visible box.
 	printf("\x1b[%d;2H cmdlist %5.2f gpu %5.2f %-6s", r + 3, (double)s_cpuMs,
@@ -794,11 +820,6 @@ bool metricsLogOpen(const char *path)
 	s_logDropped = 0;
 	s_flushDone = true;
 	return true;
-}
-
-bool metricsLogging(void)
-{
-	return s_log != NULL;
 }
 
 void metricsLogClose(void)

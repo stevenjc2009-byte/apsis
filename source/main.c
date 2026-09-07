@@ -46,6 +46,7 @@
 // Controls, world scene:   circle pad pans, L zooms in, R zooms out, START exits.
 // Controls, spike scene:   B fires a staging burst, A/X burn CPU, START exits.
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -235,7 +236,17 @@ int main(void)
 		// schedule once that target exists - the loop therefore gates metricsPrint on
 		// !title, because a recurring print would land in an orphaned framebuffer
 		// pointer (see the call site).
+		//
+		// P20 ADDED FLIGHT TO THAT LIST. The flight bottom screen is a graphical HUD now
+		// (scene/flighthud.h), so the world scene has no console either and every telemetry
+		// printf below would land in an orphaned framebuffer pointer — the exact glitch the
+		// paragraph above describes. Building with APSIS_HUD_DEBUG puts the console back and
+		// leaves the HUD unbuilt, which is the build a measurement pass wants.
+#ifdef APSIS_HUD_DEBUG
 		const bool console = !editor;
+#else
+		const bool console = !editor && scene != SCENE_WORLD;
+#endif
 
 		printf("\x1b[2J");
 		printf("\x1b[37;44m APSIS  %-24s %s \x1b[0m\n",
@@ -250,6 +261,29 @@ int main(void)
 		// one of them fails, the failure message below prints under it, on a console that is
 		// still there precisely because screenInitBottomTarget is the last thing editorInit
 		// does.
+		// P24, wave 7 — THE CSV IS OPENED HERE, BEFORE SCENE INIT, PURELY SO A FAILURE HAS
+		// SOMEWHERE TO PRINT. It used to be opened after the scene came up, and the failure
+		// line was gated on `console` — which is false for exactly the editor and the world,
+		// the two scenes where the CSV is the only instrument that exists (scene/editor.h
+		// says so in as many words). An SD-card failure was therefore silent in precisely
+		// the two places it mattered, and a measurement pass would come back to an absent
+		// file with no reason recorded anywhere.
+		//
+		// The move is safe: metricsLogOpen touches only its own file statics — it does not
+		// read anything metricsInit sets, and metricsInit is still called in its old place
+		// below. If scene init then fails, the teardown at the bottom of that branch already
+		// calls metricsLogClose(), so the early open is unwound on that path too.
+		//
+		// WHAT THIS DOES NOT FIX, stated plainly rather than papered over: the console here
+		// is alive but short-lived in the editor and the world, because editorInit and
+		// worldInit both claim the bottom target and clear the panel as their last act. The
+		// line is printed and then wiped a moment later. That is still strictly better than
+		// never printing it, and closing the gap properly would mean inventing a place in
+		// the graphical HUD to show a dev-instrument error — new UI nobody asked for.
+		const bool logOk = metricsLogOpen(CSV_PATH);
+		if (!logOk)
+			printf("\x1b[31m  CSV FAILED: %s\x1b[0m\n", CSV_PATH);
+
 		const bool ok = title  ? titleInit()
 		              : editor ? editorInit()
 		              : spike  ? spikeInit()
@@ -263,6 +297,20 @@ int main(void)
 					break;
 				gspWaitForVBlank();
 			}
+			// P24 — THE SAME TEARDOWN AS THE NORMAL EXIT, in the same reverse-of-init order.
+			// This path used to call screenExit() alone, and the omission that matters is
+			// updaterExit(): it JOINS the background download worker before dropping its
+			// sockets and its AM session, so skipping it abandons a live thread holding
+			// service handles while the process unwinds. metricsLogClose() matters for a
+			// smaller but more insidious reason — the CSV is opened before the failure can
+			// happen on a LATER scene, and an unclosed FILE* loses every buffered row, which
+			// is exactly the run somebody would be trying to diagnose.
+			//
+			// Ordered exactly as the successful return at the bottom of main() is ordered,
+			// because two different teardown orders in one file is how one of them rots.
+			metricsLogClose();
+			updaterExit();
+			audioExit();
 			screenExit();
 			return 1;
 		}
@@ -275,7 +323,12 @@ int main(void)
 		// The CSV is opened in EVERY scene, including the one with no console. In the editor
 		// it is the only instrument there is — see scene/editor.h — so the one thing that
 		// must not be conditional here is the open itself.
-		const bool logOk = metricsLogOpen(CSV_PATH);
+		//
+		// P24, wave 7 — the open itself now happens above, before scene init, so that a
+		// failure reaches a console that still exists. What is left here is the STATUS LINE
+		// for the scenes that keep a console, unchanged: the title prints its banner and
+		// this line around titleInit as a pair, and moving this half up would have let
+		// titleInit's clear wipe it.
 		if (console) {
 			if (!logOk)
 				printf("\x1b[15;2H \x1b[31mCSV FAILED\x1b[0m");
@@ -307,6 +360,11 @@ int main(void)
 		int prevPeak  = -1;
 		int prevCount = -1;
 		unsigned frame = 0;
+
+		// P20. Set while SELECT is held and X or Y is tapped — see the SELECT block below.
+		// Declared out here rather than as a function-scope static so it is reset every time
+		// the loop is entered, which is what a scene change should do to a modifier state.
+		bool selChord = false;
 
 		while (aptMainLoop()) {
 			hidScanInput();
@@ -356,7 +414,42 @@ int main(void)
 			// 13.x. SELECT opens the pause menu in flight too — it is the same menu START
 			// opens, offered on a second key because START's legend ("pauses") is not
 			// discoverable and a player looking for settings should not have to know it.
-			if (flight && (down & KEY_SELECT) && !worldPaused())
+			//
+			// P20: ON RELEASE, AND NOT IF SELECT WAS BEING USED AS A CHORD MODIFIER.
+			//
+			// 13.x took SELECT for this while scene/world.c was already using it as the
+			// modifier for the two flight controls that had nowhere else to go — SELECT+X
+			// deploys the landing legs and SELECT+Y toggles RCS, both marked "A CHORD
+			// BECAUSE NOTHING ELSE IS LEFT". Firing on the DOWN edge made both of them
+			// unreachable: the menu opened on the SELECT press, worldUpdate early-returns
+			// while paused, and the X or Y that followed was never read by the scene at all.
+			//
+			// MEASURED, NOT ASSUMED. scratchpad/p20legs/t086_none is a rocket sitting on the
+			// pad behind an open SAVE/OPTIONS menu, from a run whose only input after launch
+			// was the legs chord — the legs never moved and the menu was never asked for.
+			//
+			// Waiting for the RELEASE and suppressing it when X or Y was tapped in the
+			// meantime is the ordinary modifier pattern and costs one bool. A tap of SELECT
+			// still opens the menu, one frame later than it used to, which is nothing a hand
+			// can feel; a hold-and-tap now reaches the scene instead of the menu.
+			// The reset comes FIRST and the arming test after it, so a chord whose two
+			// keys land on the same frame arms rather than being cleared by its own
+			// SELECT press.
+			if (down & KEY_SELECT)
+				selChord = false;
+			// Either order, matching world.c's SEL_CHORD — the scene fires the chord on
+			// whichever key completes the pair, so the menu has to stay suppressed for
+			// the same pair. Measured in scratchpad/p20key3: X-then-SELECT is the order
+			// that actually arrives through the emulator harness, and it is just as
+			// legitimate an order for a thumb.
+			//
+			// EVA (P23) adds KEY_B to the set. It is not optional: without it, SELECT+B
+			// would open the pause menu on the release and the astronaut would never get
+			// out — the exact failure the legs chord had before this block existed.
+			if (((held & KEY_SELECT) && (down & (KEY_X | KEY_Y | KEY_B))) ||
+			    ((held & (KEY_X | KEY_Y | KEY_B)) && (down & KEY_SELECT)))
+				selChord = true;
+			if (flight && (hidKeysUp() & KEY_SELECT) && !selChord && !worldPaused())
 				worldPauseOpen();
 
 			// 10.3. A menu choice made on the previous frame. Tested HERE, at the top of
@@ -421,8 +514,30 @@ int main(void)
 				// "v 0", which looks precisely like a broken terrain build. Four prints a
 				// second is cheap; a readout that can be a frame behind the picture is not.
 				if ((frame % 15) == 0) {
-					printf("\x1b[17;2H alt%8dm %8.2fm/px L%d v%3d g%u   ",
-					       (int)worldAltitudeM(), worldMetresPerPixel(),
+					// P24, wave 7. worldAltitudeM() returns a double, and casting a
+					// non-finite one (NaN, or ±inf off a divide-by-zero somewhere
+					// upstream) to int is undefined behaviour — it does not trap on
+					// ARM, VCVT just hands back whatever bit pattern the conversion
+					// unit lands on for an input it cannot represent. That garbage
+					// int would then print as a perfectly ordinary-looking 8-digit
+					// altitude on the one console whose whole job is telling a
+					// measurement pass whether the physics is still behaving, at
+					// exactly the moment a bad number is worth noticing rather than
+					// trusting.
+					//
+					// Built as a string and not skipped: `m/px`, the terrain level,
+					// the vertex count and the chunk-generation count on the same
+					// row are all still meaningful with altitude alone gone
+					// non-finite, and dropping the whole line would throw that away
+					// along with the one field that is actually bad.
+					char altField[9];
+					const double altM = worldAltitudeM();
+					if (isfinite(altM))
+						snprintf(altField, sizeof altField, "%8d", (int)altM);
+					else
+						snprintf(altField, sizeof altField, "%8s", "----");
+					printf("\x1b[17;2H alt%sm %8.2fm/px L%d v%3d g%u   ",
+					       altField, worldMetresPerPixel(),
 					       worldTerrainLevel(), worldTerrainVertices(),
 					       worldChunksGeneratedThisFrame());
 
@@ -823,8 +938,13 @@ int main(void)
 			// this title, and the jump fires when the process exits. So ending the loop
 			// IS the relaunch. Looping back to the title instead would keep the player on
 			// the old build with a new one sitting installed on the card.
+#ifdef APSIS_HUD_DEBUG
 			if (pick == TITLE_FLY)
 				screenExitBottomTarget();   // flight's bottom is a console again
+#endif
+			// P20: in a shipping build the target is KEPT. Flight draws its HUD on it, and
+			// handing the screen back to the console here would make worldInit immediately
+			// take it again — two format switches and two consoleInits for nothing.
 			scene = (pick == TITLE_FLY)   ? SCENE_WORLD
 			      : (pick == TITLE_BUILD) ? SCENE_EDITOR
 			                              : -1;
@@ -834,7 +954,9 @@ int main(void)
 			// title. fromTitle keeps its value: a title-reached editor comes back to the
 			// title on START in flight, exactly as TITLE_FLY does; a chord-booted
 			// measurement editor has no stylus and never raises the request.
+#ifdef APSIS_HUD_DEBUG
 			screenExitBottomTarget();   // same restore: console before telemetry prints
+#endif
 			scene = SCENE_WORLD;
 		} else {
 			scene = fromTitle ? SCENE_TITLE : -1;

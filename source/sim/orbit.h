@@ -36,6 +36,17 @@
 
 #include "wvec2.h"
 
+// Below this eccentricity the orbit is treated as exactly circular. Eccentricity is
+// derived from a vector difference, so a genuinely circular orbit produces a tiny
+// non-zero e made entirely of rounding noise; its direction is meaningless and would make
+// periapsis jitter around the circle from frame to frame.
+//
+// It lives in the HEADER since P18. It was private to orbit.c, and sim/trajectory.c had
+// independently grown the same 1e-9 as a bare literal in its SOI-crossing test — one
+// decision with two thresholds, either of which could be retuned without the other and
+// leave the two files disagreeing about which orbits are round. There is one now.
+#define E_CIRCULAR 1e-9
+
 typedef struct {
 	double mu;    // gravitational parameter of the primary, m^3 s^-2
 	double a;     // semi-major axis, m. Negative for hyperbolic orbits.

@@ -26,6 +26,7 @@ int craftSetRoot(Craft *c, const char *part_id)
 	c->part[0].parent = -1;             // 5.1. The root is the one part attached to nothing.
 	c->part[0].group  = CRAFT_GROUP_ROOT;
 	c->part[0].stage_link = 0;          // 7.3. Nothing fires before the first stage anyway.
+	c->part[0].flip       = 0;          // P18. A part arrives drawn the way it was drawn.
 	c->count = 1;
 	return 0;
 }
@@ -63,8 +64,13 @@ int craftAttachAt(Craft *c, const char *part_id,
 	// would put every child of a turned part at the position it would have had if the
 	// parent had never turned — visibly detached, and detached by more the further the node
 	// is from the part's centre.
+	//
+	// P18. And the host's node is mirrored when the host is: a fin flipped by the editor
+	// keeps its nodes where the sprite now shows them, or the next part attached to it
+	// snaps to where the node used to be.
 	const vec2 host_node = v2Add(c->part[to_slot].offset,
-	                             v2Rot(host->node[hi].pos, c->part[to_slot].rot));
+	                             v2Rot(partNodePoint(host, hi, c->part[to_slot].flip != 0),
+	                                   c->part[to_slot].rot));
 
 	const int slot = c->count++;
 	c->part[slot].part   = (int)(add - c->table->part);
@@ -80,6 +86,12 @@ int craftAttachAt(Craft *c, const char *part_id,
 	// 7.3. A part arrives with its own press: linking it to the stage before it is a choice
 	// the player makes in the staging panel, never a default. See sim/stagelist.h.
 	c->part[slot].stage_link = 0;
+
+	// P18. Unflipped, always. The editor's flip button is the only thing that sets this bit,
+	// and a Craft is a plain struct that nothing memsets — leaving the field out here is how
+	// a fin arrived attached to a MIRRORED copy of a root node that was never flipped, which
+	// is exactly the failure tests/test_placement.c caught the first time it looked.
+	c->part[slot].flip = 0;
 	return slot;
 }
 
@@ -195,6 +207,20 @@ int craftGroupAssignSubtreeFrom(Craft *c, int slot, int from_group, int to_group
 	return moved;
 }
 
+bool craftHasCommand(const Craft *c)
+{
+	// No table means no parts to ask about — a craft that was never craftInit'd, which
+	// the editor can hand us on the very first frame of a fresh world. Every other
+	// function in this file takes a live craft for granted; this one cannot, because it
+	// is asked by a UI control that exists before the craft does.
+	if (!c || !c->table)
+		return false;
+	for (int i = 0; i < c->count; i++)
+		if (partIsCommand(&c->table->part[c->part[i].part]))
+			return true;
+	return false;
+}
+
 float craftWetMass(const Craft *c)
 {
 	float m = 0.0f;
@@ -248,7 +274,11 @@ float craftPartDensity(const Craft *c, int slot)
 
 	const Part *p    = &c->table->part[c->part[slot].part];
 	const float area = craftHullArea(p->hull, p->hull_count);
-	if (area <= 0.0f)
+	// P24, wave 7. Consistency with sim/fuel.c's craftFuelDensity, which does the identical
+	// division and got the identical guard: `area <= 0.0f` is false for a NaN area.
+	// Reachability is low — hull geometry comes from the static data/parts.txt, not runtime
+	// input — so this is a consistency fix rather than a proven bug.
+	if (!(area > 0.0f))
 		return 0.0f;
 
 	// kg per square metre. APSIS is 2D, so "density" here is areal, and Box2D's mass
@@ -277,7 +307,9 @@ void craftGroupBounds(const Craft *c, int group, vec2 *lo, vec2 *hi)
 		for (int k = 0; k < p->hull_count; k++) {
 			// Same order as craftRadius and as the renderer: the part's own rotation
 			// first, then its offset in the craft.
-			const vec2 w = v2Add(c->part[i].offset, v2Rot(p->hull[k], c->part[i].rot));
+			const vec2 w = v2Add(c->part[i].offset,
+			                     v2Rot(partHullPoint(p, k, c->part[i].flip),
+			                           c->part[i].rot));
 			if (!any) {
 				mn = mx = w;
 				any = true;
@@ -313,7 +345,9 @@ float craftGroupRadius(const Craft *c, int group)
 			// its offset — the same order the renderer and the physics body use. At
 			// Phase 4 rot is always zero and v2Rot is the identity; writing it out costs
 			// nothing at load time and stops this being wrong the day it is not.
-			const vec2 w = v2Add(c->part[i].offset, v2Rot(p->hull[k], c->part[i].rot));
+			const vec2 w = v2Add(c->part[i].offset,
+			                     v2Rot(partHullPoint(p, k, c->part[i].flip),
+			                           c->part[i].rot));
 			const float d2 = v2Len2(w);
 			if (d2 > far2)
 				far2 = d2;

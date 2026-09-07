@@ -1,5 +1,6 @@
 #include "gfx/text.h"
 
+#include <math.h>
 #include <string.h>
 
 #include <3ds.h>
@@ -162,6 +163,30 @@ void textBind(void)
 // a zero-or-negative zoom would draw nothing and report success, which is a lie.
 static int fontZoom(float scale)
 {
+	// P24-style hardening (2026-09) — `isfinite` guard BEFORE the cast, not after. A NaN
+	// scale would previously reach `(int)(scale + 0.5f)` untouched: casting a non-finite
+	// float to int is undefined behaviour on ARM, and unlike x/y two guards up in
+	// textDraw, the garbage int this produces is NOT reliably caught by the `z < 1` clamp
+	// below — that clamp only saves callers from a garbage value that HAPPENS to land
+	// negative or zero. A garbage positive value (e.g. a stray huge zoom) sails through
+	// unclamped and every glyph on the line comes out at that magnification, which is a
+	// visibly corrupt HUD/menu rather than a missing one.
+	//
+	// Audited every call site the same way vertexPackRGBA's NaN guard was (gfx/vertex.h):
+	// every caller in this project passes a named compile-time scale constant (MENU_SCALE,
+	// HINT_SCALE, WORDMARK_SCALE, etc.) or a literal 1/2/3, so nothing today can deliver a
+	// NaN here. This is hardening against the defect class, not a fix for an observed bug —
+	// same status as vertex.h's guard, and added for the same reason: silent UB in a
+	// primitive every screen in the game calls is worth closing even unreached, because the
+	// next caller to break this contract will not know to re-derive it.
+	//
+	// Clamped to 1 (the same floor `z < 1` already enforces) rather than returning 0 or
+	// asserting: a text call that draws at the smallest honest size is recoverable and
+	// visible; refusing to draw at all would just turn a bad scale into a bad string, which
+	// textDraw's own isfinite(x)/isfinite(y) guard already treats as the worse outcome.
+	if (!isfinite(scale))
+		return 1;
+
 	int z = (int)(scale + 0.5f);
 	if (z < 1)
 		z = 1;
@@ -195,8 +220,36 @@ int textDraw(const char *s, float x, float y, float scale, int screen_h,
              float cr, float cg, float cb, float ca,
              Vertex *out, int max)
 {
+	// P24, wave 7 — REFUSE TO DRAW ON A NON-FINITE PEN POSITION, rather than substitute
+	// something in its place. `x >= 0.0f` below is false for a NaN, so a NaN x/y used to
+	// take the `-0.5f` branch and then get cast to int at line ~216 — undefined behaviour
+	// on ARM, not a trap, so the fallout was a garbage pixel position rather than a crash.
+	// Refusing is the right call over clamping to (0,0) or the screen centre: a caption
+	// silently drawn in the wrong place reads to the player as correct information in the
+	// wrong spot, which is worse than a caption that is simply missing — a blank string is
+	// at least visibly incomplete, and the caller's own logic (whatever produced the NaN)
+	// is the thing that actually needs fixing, not this primitive's presentation of it.
+	if (!isfinite(x) || !isfinite(y))
+		return 0;
+
 	const u32 col = vertexPackRGBA(cr, cg, cb, ca);
 	const int z   = fontZoom(scale);
+
+	// SNAP THE PEN TO A WHOLE PIXEL. Added 2026-08-24, and it is the second half of the
+	// same contract fontZoom() enforces: nearest sampling reproduces the sheet's texels
+	// one-for-one only if a quad's edges land on pixel boundaries, and an integer zoom
+	// guarantees that only for an integer ORIGIN. Callers that centre a string — every
+	// menu in the project — compute x as (width - textWidth(s)) * 0.5f, which is a half
+	// pixel whenever the two widths differ by an odd number, and a half-pixel quad puts
+	// every glyph edge in the middle of a screen pixel. That is a blur no amount of sheet
+	// resolution can fix, and it MOVES as the string changes, which is why it reads as
+	// shimmer rather than as softness.
+	//
+	// Rounded rather than truncated so a centred string stays centred to the nearest
+	// pixel instead of always drifting left, and done HERE rather than at forty call
+	// sites so there is exactly one place it can be true.
+	x = (float)(int)(x + (x >= 0.0f ? 0.5f : -0.5f));
+	y = (float)(int)(y + (y >= 0.0f ? 0.5f : -0.5f));
 
 	// One glyph's on-screen box: its OWN advance wide — proportional spacing comes
 	// straight from the generated table, no per-font special case here — and one line

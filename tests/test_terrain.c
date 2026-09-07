@@ -247,8 +247,37 @@ void test_terrain(void)
 		const double ms_each = 1000.0 * (double)(c1 - c0) / (double)CLOCKS_PER_SEC
 		                     / (double)N;
 
-		CHECK_TRUE("the sink was used, so the loop was not optimised away",
-		           sink != 0.0f || sink == 0.0f);
+		// P24, wave 7 — THE TAUTOLOGY. `sink != 0.0f || sink == 0.0f` is true for every
+		// float sink can hold, including NaN, so it could never go red and proved nothing
+		// about the loop it sat under.
+		//
+		// The honest replacement leans on section 4's own envelope: every terrainHeight
+		// sample this file has ever taken is checked there to sit inside
+		// [terrainMinHeight, terrainMaxHeight], so a sum of N such samples is bounded
+		// elementwise inside [N * min, N * max] — a real mathematical fact about this
+		// accumulator's inputs, not a re-implementation of terrainHeight. `slack` is not
+		// a fudge for the assertion to pass; it is the float32 accumulator's own rounding
+		// budget — up to N additions of a term as large as the envelope, each carrying
+		// FLT_EPSILON of relative error.
+		//
+		// This is weaker than "prove the loop was not optimised away" — a compiler that
+		// discarded the loop entirely and left sink at 0.0f would still pass, since 0
+		// sits inside an envelope that straddles the datum. It is not weaker than the
+		// line it replaces, which could not fail for ANY value at all. An absent check
+		// would be more honest than one that cannot fail; this one can, and the proof is
+		// below.
+		CHECK_TRUE("the sink is finite, so the accumulator itself did not overflow or NaN",
+		           isfinite(sink));
+		{
+			const float lo_bound = (float)N * terrainMinHeight(&t);
+			const float hi_bound = (float)N * terrainMaxHeight(&t);
+			const float slack = (float)N * 1e-6f *
+			    (fabsf(terrainMinHeight(&t)) + fabsf(terrainMaxHeight(&t)));
+			CHECK_TRUE("the sink falls inside the envelope its own N samples must sum within",
+			           sink >= lo_bound - slack && sink <= hi_bound + slack);
+			TEST_LOG("      (sink %.1f, envelope [%.1f, %.1f] over %d samples)\n",
+			         (double)sink, (double)lo_bound, (double)hi_bound, N);
+		}
 		TEST_LOG("      (%.5f ms per sample on host; a 512-vertex chunk = %.4f ms)\n",
 		         ms_each, ms_each * 512.0);
 	}

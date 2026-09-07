@@ -137,11 +137,6 @@ bool screenDrawOnBottom(void);
 // per CHANGE, on a screen that changes on a keypress and not on a clock.
 void screenMarkBottomDirty(void);
 
-// Whether the bottom screen is scheduled to be drawn this frame. For a caller that wants to
-// skip building its UI state as well as its vertices; screenDrawOnBottom returns the same
-// answer, so a caller that only wants to skip drawing does not need this.
-bool screenBottomDirty(void);
-
 // How many frames have skipped the bottom screen since boot. C20's proof: the editor has no
 // console to print it on, but frames.csv's draw and vertex columns move the moment this
 // starts counting, and a scene can still assert against it from a probe build.

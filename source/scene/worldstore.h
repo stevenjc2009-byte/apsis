@@ -25,24 +25,6 @@
 // needs a way to discard the old one that is not "save an empty one over it", because an empty
 // `WorldSave` is itself a valid, loadable world (see worldSaveClear) and would be indistinguishable
 // from a genuine empty run on the next boot.
-//
-// WHY THE ASYNC HALF IS SAVE-ONLY
-//
-// craftstore.h has a Begin/Poll pair for BOTH directions, because the craft editor can trigger a
-// load mid-session and a 50 ms hitch there is the bug 7.4c was written to fix. The world has no
-// such moment: scene/world.c calls `worldStoreLoad` exactly once, inside `worldInit`, before the
-// first frame exists — so there is no frame for a load to hitch, and no reason to give it a
-// worker thread it would never race against. Saves are the only operation that happens mid-flight
-// (the player pressing save while flying), so saves are the only ones that got the Begin/Poll
-// treatment.
-//
-// SYNCHRONISATION, THREAD PRIORITY, AND WHY A ZERO-TIMEOUT JOIN IS WRONG
-//
-// All identical to craftstore.c's worker and explained there at length, not repeated here: the
-// flag the worker raises last, behind a `__dsb()`, and the blocking `threadJoin` that follows
-// once that flag is up rather than a poll-with-timeout on the join itself. Read
-// scene/craftstore.c's 7.4c comment block for the device measurement that shows why the
-// zero-timeout version silently reaps the wrong operation.
 
 #pragma once
 
@@ -55,6 +37,14 @@
 // The one save slot. Named .sav rather than craftstore's .txt only because the player is not
 // meant to open and hand-edit a world in progress the way a craft design invites; it is still
 // plain text underneath.
+//
+// DEAD SINCE v1.1.0, AND THE PATH IT NAMES IS WRONG. Kept only so that anyone who finds it in
+// an old diff or an old PLAN.md citation lands here rather than believing it. The four named
+// worlds moved the file to `sdmc:/apsis/worlds/wN/world.sav`, built by `slotPath()` in
+// worldstore.c from `slotsActive() + 1`; `grep -rn WORLDSTORE_PATH source/ tests/` finds
+// nothing but this line. Do not reach for it — the real path depends on the active slot and
+// cannot be a compile-time constant any more. `sdmc:/apsis/world.sav` today means only the
+// LEGACY pre-slots file that scene/slots.c migrates across on first boot.
 #define WORLDSTORE_PATH "sdmc:/apsis/world.sav"
 
 // Serialise `w` and `c` and write them. Returns false if the pair did not fit the format, if the
@@ -82,40 +72,24 @@ bool worldStoreExists(void);
 // slot does not already exist; the end state is what the caller wants either way.
 void worldStoreDelete(void);
 
-// ---------------------------------------------------------------------------
-// 8.6 — saving off the frame; see the header for why loading is not here too
-// ---------------------------------------------------------------------------
-
-// What worldStorePoll has to say. OK and FAILED are each returned EXACTLY ONCE, on the frame the
-// worker is reaped; every other frame is IDLE. That is what lets the caller drive a one-shot
-// confirmation off the return value without keeping a second copy of the state.
-typedef enum {
-	WORLDSTORE_IDLE = 0,   // nothing in flight, or the worker is still going
-	WORLDSTORE_OK,         // the save finished and succeeded
-	WORLDSTORE_FAILED      // the save finished and did not
-} WorldStoreResult;
-
-// Serialise `w` and `c` NOW — on the calling thread, before the worker exists — because the
-// world and the craft it embeds are both still live and being mutated by the flight in progress,
-// exactly as craftStoreBeginSave must serialise the craft before handing off. A worker reading
-// either while the flight loop is writing them would save a world that never existed on any
-// frame.
+// P24, wave 7 — MOVE AN UNUSABLE SAVE ASIDE so the next save cannot flatten it.
 //
-// False means it never started: either the pair did not fit the format buffer, or a save was
-// already in flight, or the thread could not be created. A false here is final and there is no
-// completion coming, so the caller should report the failure immediately.
-bool worldStoreBeginSave(const WorldSave *w, const Craft *c);
-
-// Call once a frame. Reaps the worker when it is done. There is no output parameter here — unlike
-// craftStorePoll, which parses a load result into the caller's `Craft`, this poll only ever
-// reaps a SAVE, and a save has nothing left to hand back beyond whether it worked.
-WorldStoreResult worldStorePoll(void);
-
-// True between a Begin and the Poll that reaps it. The caller must refuse a second Begin while
-// this is true — the two share one buffer.
-bool worldStoreBusy(void);
-
-// Block until nothing is in flight. For the scene teardown path only: the worker writes into a
-// static in this file and calls into libctru's filesystem, and letting the process exit out from
-// under it is how a save file ends up half-written.
-void worldStoreWait(void);
+// The bug this exists for: `worldStoreLoad` returns false for two situations that could not be
+// more different — there is NO save, and there IS one but it cannot be used (truncated, corrupt,
+// or describing a craft whose groups no longer compile). scene/world.c cannot tell them apart
+// from one bool, so both fall through to `buildFreshWorld`, and `worldExit`'s unconditional save
+// at the end of that session then writes a brand-new pad world straight over the file. One bad
+// parse and the player's world is gone permanently, with nothing anywhere having reported a
+// problem. Same family as the two remove-before-rename windows fixed in wave 6.
+//
+// Call this when a load failed AND `worldStoreExists()` said there was something there. The
+// slot's `world.sav` becomes `world.sav.bad`, which does three things at once: the fresh
+// session's save has an empty slot to land in, the original bytes survive on the card for
+// anyone who wants to look at them, and `worldStoreExists()` stops claiming a world is present.
+//
+// Returns false if the move could not be made — which leaves the file exactly where it was, no
+// worse than the old behaviour. Deliberately NOT a gate on saving: preserving aside is strictly
+// better than refusing to save, because a bug in THIS function must never be able to stop saves
+// working. Only ever one `.bad` per slot; a second unusable save replaces the first, because a
+// growing pile of corpses on a 3DS SD card helps nobody.
+bool worldStorePreserveUnusable(void);

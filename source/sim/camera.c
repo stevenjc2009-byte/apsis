@@ -58,10 +58,22 @@ double cameraAngle(const Camera *c)  { return wvAngle(c->pos); }
 // At the planet centre there is no radial direction. Returning +y rather than NaN keeps
 // a degenerate camera merely wrong instead of poisoning every vertex it touches — a
 // screen full of NaN draws nothing at all and looks identical to a dead renderer.
+//
+// P24, wave 7 — AND THE SPELLING BELOW USED TO BE `r <= 0.0`, WHICH IS FALSE FOR NaN.
+// The comment directly above names NaN as the thing this exists to stop, and NaN was the
+// one value that got past it: a NaN position gives a NaN r, the comparison is false, and
+// the function divides by it and returns the NaN it promised not to. Zero was handled
+// correctly the whole time, which is why the guard looked right and tested green.
+//
+// Three copies of this misspelling existed in this file — here, in cameraPan's centre
+// lift, and in cameraFollow's final clamp — and all three are fixed together. The last
+// was the worst: with a NaN r both `r < lo` and `r > r_max` are false, so the clamp
+// examines the position, finds nothing to object to, and writes the NaN back into
+// c->pos. A guard that runs, agrees, and is wrong.
 wvec2 cameraUp(const Camera *c)
 {
 	const double r = wvLen(c->pos);
-	if (r <= 0.0)
+	if (!(r > 0.0))
 		return wv(0.0, 1.0);
 	return wv(c->pos.x / r, c->pos.y / r);
 }
@@ -141,10 +153,16 @@ void cameraPan(Camera *c, double pad_x, double pad_y, double dt)
 
 	// A camera at the exact centre has no angle to add to. Lift it to the inner limit
 	// on the first pan rather than dividing by zero.
-	if (r <= 0.0) {
+	// P24, wave 7 — was `r <= 0.0`, false for NaN. See cameraUp for the family.
+	if (!(r > 0.0)) {
 		r  = (c->r_min > 0.0) ? c->r_min : 1.0;
 		th = 0.0;
 	}
+	// th comes from wvAngle, which is NaN whenever the position was, and the branch above
+	// only repairs th when it repairs r. Both are replaced together here because a finite
+	// radius at a NaN angle still multiplies out to a NaN position two lines below.
+	if (!isfinite(th))
+		th = 0.0;
 
 	// Sideways is an ARC at constant radius, not a straight line. The angle step is the
 	// arc length over the radius, so the same stick deflection sweeps a large angle when
@@ -207,6 +225,17 @@ void cameraFollow(Camera *c, wvec2 prev, wvec2 now)
 	// clamp cameraPan applies, read at the angle the camera ENDED at.
 	double r  = wvLen(c->pos);
 	double th = wvAngle(c->pos);
+	// P24, wave 7 — was `r <= 0.0`, false for NaN, and this site was the worst of the
+	// three. Returning early on a NaN r is not enough either: the position is ALREADY
+	// NaN by the time we get here, so leaving it alone leaves it broken forever. Dead
+	// centre genuinely has no angle to clamp along and is left as it was; a non-finite
+	// position is pushed back onto the inner limit, because unlike the centre it is not
+	// a place the camera can legitimately be.
+	if (!isfinite(r) || !isfinite(th)) {
+		const double lift = (c->r_min > 0.0) ? c->r_min : 1.0;
+		c->pos = wv(lift, 0.0);
+		return;
+	}
 	if (r <= 0.0)
 		return;                     // degenerate: dead centre, no angle to clamp along
 

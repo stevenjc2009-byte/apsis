@@ -50,19 +50,47 @@
 // B goes back to the rail. Picking a part arms it exactly as tapping a palette
 // cell always did — from there placement is the stylus's job, on the other screen.
 //
-// The rail is 68 px wide, which fits "COMMAND" at scale 1 with padding (7 glyphs,
-// 42 px) and leaves 312 px for the grid: exactly four 66 px cells at an 8 px gap
-// ((312 - 8) / 74 = 4), so the cell geometry the drawer spent 7.x pinning carries
+// The rail is 72 px wide (68 until P24 — see the RAIL_W comment for the measurement
+// that moved it), which fits "COMMAND" at scale 1 with padding (7 glyphs, 42 px) and
+// leaves 308 px for the grid: still four 66 px cells at an 8 px gap
+// ((308 - 8) / 74 = 4), so the cell geometry the drawer spent 7.x pinning carries
 // over unchanged — only the screen it lives on moved. H22 in HARDWARE-TESTS.md is
 // whether 66 px is still a comfortable target; on the top screen it is no longer
 // a stylus target at all, which retires the question rather than answering it.
 // ---------------------------------------------------------------------------
 
 #define RAIL_X         4.0f
-#define RAIL_W        68.0f
+// P24 — 68 -> 72. AERODYNAMIC is 11 glyphs at 6 px, so 66 px of ink centred in a 68 px
+// button left ONE pixel of margin each side. Measured off a real captured frame rather
+// than reasoned about: the ink ran x 4.3..71.2 inside a button spanning 4.0..72.0. So
+// nothing was actually being clipped — every glyph was drawn in full, and the "cut" C is
+// just how Consolas draws an open-right C flush against a wall — but a word touching both
+// sides of its box reads as clipped, and that is the same complaint by eye whether or not
+// the renderer is at fault. 72 gives 3 px each side, where the other seven labels sit.
+//
+// The cost is 4 px off the parts grid, and the COLUMN COUNT is the thing that must not
+// move. uiPaletteCols is floor((w - gap) / (cell + gap)): today w = 400 - 80 - 8 = 312,
+// floor(304/74) = 4; at RAIL_W 72, w = 308, floor(300/74) = 4. Same four columns.
+//
+// 76 was rejected even though it centres AERODYNAMIC more tidily: it makes w = 304 and
+// floor(296/74) = exactly 4.0. A column count sitting precisely on an integer boundary is
+// one float rounding away from becoming 3, which would drop an entire column of parts off
+// the palette with no error raised anywhere. 72 keeps real slack.
+#define RAIL_W        72.0f
 #define RAIL_Y         8.0f      // top of the first entry, top-origin like the touch layout
-#define RAIL_ENTRY_H  28.0f
-#define RAIL_GAP       6.0f
+// P19 — WHY THESE TWO NUMBERS SHRANK. 28/6 gives a pitch of 34, and 8 + 7*34 - 6 = 240:
+// with seven categories the rail filled the top screen to the last pixel exactly. Adding
+// ELECTRICAL therefore could not be a one-line change. An eighth entry at that pitch
+// starts at y 246 and is never drawn on a 240 px screen, and that failure is silent — the
+// rail looks perfectly normal and the category simply does not exist.
+//
+// 24/4 gives a pitch of 28, so 8 + 8*28 - 4 = 228 and eight entries fit with 12 px spare.
+// A 24 px box still clears the 12 px font by a comfortable margin for the one scale-1 line
+// of label it holds, so nothing is clipped; the entries are just less tall. Rejected: a
+// scrolling rail (a whole new interaction model, and D-pad scrolling a list whose end you
+// cannot see is worse than a shorter box), and dropping a category to make room.
+#define RAIL_ENTRY_H  24.0f
+#define RAIL_GAP       4.0f
 
 #define GRID_X   (RAIL_X + RAIL_W + 8.0f)
 #define GRID_Y   8.0f
@@ -101,11 +129,27 @@
 // The categories the rail knows, in display order. A category with no parts does not
 // appear; a part whose category is not listed here falls back to UTILITY (the parser's
 // default too), so data can never name a rail entry this file cannot draw.
+//
+// P16: THE SEVEN THE MASTER SPEC NAMES, in the spec's own order. It was four (command,
+// tanks, engines, utility) with `command` empty and therefore never drawn. `tanks` became
+// `fuel` and `engines` became `propulsion` — the parts did not move, the rail entries were
+// renamed to the words the spec uses — and Aerodynamics, Separation and Structural are new
+// homes for parts that were all filed under utility because there was nowhere better.
 static const struct { const char *id; const char *label; } CATS[] = {
-	{ "command", "COMMAND" },
-	{ "tanks",   "TANKS"   },
-	{ "engines", "ENGINES" },
-	{ "utility", "UTILITY" },
+	{ "fuel",         "FUEL"        },
+	{ "command",      "COMMAND"     },
+	{ "propulsion",   "PROPULSION"  },
+	{ "utility",      "UTILITY"     },
+	{ "aerodynamics", "AERODYNAMIC" },
+	{ "separation",   "SEPARATION"  },
+	{ "structural",   "STRUCTURAL"  },
+	// P19: ELECTRICAL, which steve asked for in those words — batteries, solar panels and
+	// RTGs. APPENDED rather than slotted next to PROPULSION on purpose: the seven above are
+	// in the master spec's own order, and the rail is driven by the D-pad, so re-ordering
+	// would move every existing category under the player's thumb to make room for a new
+	// one. New goes last. "ELECTRICAL" is 10 glyphs, which is why the label is not the
+	// category id — see the truncation rule above.
+	{ "electrical",   "ELECTRICAL"  },
 };
 #define CATS_COUNT ((int)(sizeof CATS / sizeof CATS[0]))
 #define CAT_MAX    CATS_COUNT
@@ -189,6 +233,51 @@ static const struct { const char *id; const char *label; } CATS[] = {
 #define ZOOM_BTN_GAP      6.0f   // ...and of the ground band below
 #define ZOOM_BTN_GLYPH   6.0f    // half-length of the +/− bars
 #define ZOOM_BTN_GLYPH_T 1.0f    // half-thickness of them
+
+// ---------------------------------------------------------------------------
+// P18 — THE FLIP BUTTON AND THE TRASH BAND
+//
+// steve, 2026-08-24: *"make sure there's a way to, like, delete parts. Like, if you've
+// accidentally taken out a part that you didn't mean to bring out, make it... so if you
+// drag it to, like, the bottom of the screen or something, it gets rid of it. And also add
+// a flip button. So say you take out one of, like, the aerodynamic small fins, you can
+// click on it and click the little flip button, and it'll flip the part."*
+//
+// Both are literal readings of that. The trash is THE BOTTOM OF THE SCREEN — the regolith
+// band, `CANVAS_GROUND_Y` tall and the full width — because that is what he described and
+// because it is the one strip of the canvas that is already meaningless to build in: it is
+// BELOW the pad. Nothing else claims it. The zoom cluster's lower button stops
+// `ZOOM_BTN_GAP` above it by construction, the staging panel's row 0 starts at
+// `STAGE_PANEL_Y` = 28, and LAUNCH is in the opposite corner.
+//
+// The flip button STACKS ON THE ZOOM CLUSTER, one `ZOOM_BTN_GAP` above the plus, and it is
+// the same 26 px square: it is canvas chrome that acts on the canvas, so it reads as the
+// same family of control. It only exists while something is selected — a button that does
+// nothing three quarters of the time is a button a player learns to ignore.
+//
+// WHY A BUTTON AND NOT A KEY, when X (rotate) and Y (mirror) are keys: he asked for a
+// button, in those words. There is also no key left to give it — on an Old 3DS this scene
+// already spends A, B, X, Y, L, R, SELECT, the whole D-pad and the touch panel, and START
+// belongs to main.c. Both of these controls are therefore STYLUS ONLY, which is stated here
+// rather than left to be discovered, and which is fine for a scene whose entire canvas is
+// already a touch surface.
+// ---------------------------------------------------------------------------
+
+// The FLIP button's glyph: two nested chevrons pointing away from a centre gap, which is
+// the closest a scene with no glyphs at all (scene/editor.h) can get to "mirror". Built
+// from `fill` rectangles like every other mark in this file.
+#define FLIP_GLYPH_H     5.0f    // half-height of each chevron bar
+#define FLIP_GLYPH_T     1.5f    // half-thickness of a bar
+#define FLIP_GLYPH_GAP   2.5f    // half-width of the empty centre channel
+#define FLIP_GLYPH_W     4.0f    // how far each chevron reaches out from the channel
+
+// The trash band's warning tint, shown only while a PLACED part is being dragged over it.
+// Hazard amber, the same pair the ghost and the toast bar already use for "this will not
+// be built" — the vocabulary is learned once and applies everywhere in this scene.
+#define TRASH_R 0.851f
+#define TRASH_G 0.396f
+#define TRASH_B 0.184f
+#define TRASH_A 0.65f
 
 // LAUNCH (P15). The button that flies what is on the canvas, top-right of the bottom
 // screen — the one corner nothing else claims (zoom cluster owns bottom-right above
@@ -323,6 +412,39 @@ static const struct { const char *id; const char *label; } CATS[] = {
 #define CONFIRM_SHADOW_DX   1.0f
 #define CONFIRM_SHADOW_DY   1.0f
 
+// P16 — THE NO-COMMAND-POD REFUSAL, and why it is TEXT and not the toast bar.
+//
+// steve's rule of 2026-08-23: "rockets cannot launch unless they have a command pod". The
+// toast bar (drawToast) is the scene's existing way of saying "that did not work", and it
+// would have been one line of code to reuse — but it is a COLOURED BAR with no glyphs in
+// it, and amber there already means five other things (busy worker, failed save, refused
+// load). A player whose rocket will not launch and who is shown the same amber rectangle
+// they get for a failed save learns nothing and has no way to find out. The refusal has to
+// name the missing part or it is not a refusal, it is a bug report from the game.
+//
+// So it borrows the overwrite confirmation's machinery — two centred lines, a shadow pass
+// and a text pass, the same font texture and therefore the same one-bind rule — but gets
+// its OWN vertex term rather than sharing CONFIRM_MAX_VERTS. Sharing would be smaller and
+// wrong: nothing stops a player arming the overwrite prompt with L and then tapping LAUNCH,
+// and two prompts drawing out of one budget is a buffer overrun that only shows up for the
+// player who does exactly that.
+//
+// Longest line is "ADD ONE TO LAUNCH" at 17; 28 matches CONFIRM_TEXT_MAX so the two blocks
+// stay comparable rather than each carrying its own hand-counted number.
+#define NOPOD_TEXT_MAX     28
+#define NOPOD_MAX_VERTS    (NOPOD_TEXT_MAX * 6 * 2 * 2)
+
+// Two and a half seconds at 60 Hz. Longer than TOAST_FRAMES' 90 on purpose: a bar is read
+// in a glance and a sentence is not, and this one is telling the player to go and do
+// something rather than reporting on something they already did.
+#define NOPOD_FRAMES       150
+
+// Sits ABOVE the confirmation's band rather than on it. Same 16 + 8 + 8 = 32 px block at
+// the same two scales, lifted 40 px so that if both are somehow on screen at once they are
+// two messages and not one illegible overlap.
+#define NOPOD_Q_Y           64.0f
+#define NOPOD_HINT_Y        88.0f
+
 // THE BROWSER'S LABELS — a second font term for the same reason the confirm prompt has
 // one: the rail's category names come from the font texture, not the atlas. No shadow
 // pass: STAR white on the VOID the target is cleared to is about 18:1, so the labels are
@@ -337,7 +459,7 @@ static const struct { const char *id; const char *label; } CATS[] = {
 #define BROWSER_TEXT_MAX   (((CAT_MAX * 16) + \
                              (GRID_CELLS_VISIBLE_MAX * (9 + 8))) * 6)
 
-#define MAX_VERTS (MAX_VERTS_ATLAS + CONFIRM_MAX_VERTS + BROWSER_TEXT_MAX)
+#define MAX_VERTS (MAX_VERTS_ATLAS + CONFIRM_MAX_VERTS + NOPOD_MAX_VERTS + BROWSER_TEXT_MAX)
 
 // ---------------------------------------------------------------------------
 // 7.2 — the stylus, restated for 13.x
@@ -393,6 +515,26 @@ static Craft s_craft;
 // dragging a NEW part out of the palette (drag_part >= 0), or dragging a part that is
 // already on the craft (drag_slot >= 0).
 static bool  s_penDown;
+
+// P21. WHICH CHROME BUTTON THIS PEN-DOWN GRABBED, so the plate can be drawn depressed for
+// as long as the stylus stays on it.
+//
+// It exists because every one of these buttons ACTS ON THE PRESS and not on the release —
+// which is right for a resistive panel, where a stylus that slides two pixels off the target
+// before it lifts would otherwise silently eat the tap. The cost is that the press is over
+// in one frame, so without something to remember it the depressed state would be drawn for
+// 16 ms and never seen. This is that memory, and it is deliberately only a REMEMBERED grab
+// rather than a live hit test: a stylus that wanders off the button keeps the button lit,
+// which matches what already happened — the action has fired and cannot be taken back.
+enum {
+	BTN_NONE = 0,
+	BTN_ZOOM_IN,
+	BTN_ZOOM_OUT,
+	BTN_FLIP,
+	BTN_LAUNCH,
+};
+static int   s_btnHeld;
+
 static int   s_dragPart = -1;    // palette index of the part being placed
 static int   s_dragSlot = -1;    // slot being moved
 static vec2  s_ghost;            // the dragged part's centre, CRAFT space
@@ -502,22 +644,110 @@ typedef struct {
 	int   dragSlot;
 	bool  haveSnap;
 	float ghostX, ghostY;
+	// P24: the ghost's ROTATION, the one part of the ghost's transform that was missing.
+	// X turns the held part in 90-degree steps (KEY_X below) and, over open canvas with no
+	// join in range, that key changes NOTHING else in this struct — the pen has not moved,
+	// so ghostX/ghostY are the same, and haveSnap is still false with snapX/snapY still on
+	// their last values. So the ghost turned in the player's hand and the comparison called
+	// the frame unchanged: the bottom target was never redrawn and the part on screen kept
+	// its old orientation until something unrelated moved. Compared exactly, like
+	// ghostX/ghostY: the value is a multiple of ROT_STEP_RAD off a fixed seed, not an
+	// accumulating measurement, so there is no drift for an epsilon to absorb.
+	float ghostRot;
 	float snapX, snapY;
 	// GESTURES (P4): the view is canvas state now. A zoom or a pan changes every pixel
 	// of the grid, so it has to be in this list or an idle-looking editor would keep
 	// showing the old view for free.
 	float viewX, viewY;
 	float zoomMpp;
+	// P16: the no-command-pod refusal is bottom-screen geometry that appears and then goes
+	// away on a timer of its own, so it has to be here or the last frame it was drawn on
+	// would be the last frame anything cleared it — the bottom target is not re-cleared
+	// on a skipped frame, so the notice would still be sitting there minutes later. Its
+	// 150 frames outlast the toast's 90, which is exactly why `toast` above cannot cover
+	// for it.
+	int   noPod;
+	// P24: the overwrite confirmation, for the same reason as noPod above and for the same
+	// reason the flight HUD's gear flags had to go into hudDigest. Arming it draws a prompt
+	// on this screen and nothing else about the editor changes on that frame — L over an
+	// occupied slot moves no part, no view and no toast — so without this field the C20
+	// comparison saw no change, the bottom target was never redrawn, and OVERWRITE SAVED
+	// CRAFT? stayed invisible until some unrelated field happened to move. A confirmation
+	// nobody can see is worse than no confirmation: the second L press then saves.
+	bool  saveArmed;
+	// P24: the trash-band warning, which drawGhost recolours the ghost for (see s_overTrash
+	// and the KEY_X/release handling below). Added because this list's exhaustiveness is the
+	// whole promise of the block above it, NOT because a failure was measured — crossing the
+	// band's edge needs a touch-y change, which moves ghostY on the same frame, so today the
+	// recolour always rides in on a field that is already here. It is one bool, and the next
+	// person who clamps the ghost or drives it from anything but the raw touch point should
+	// not have to rediscover that this was load-bearing.
+	bool  overTrash;
 } CanvasState;
 
 static CanvasState canvasState(void);   // defined below, once the toast state exists
+static void        dragEnd(void);       // defined below, with the drag state it clears
+
+// 12.3's overwrite-confirmation flag, declared here rather than with the block that explains
+// it (search for "12.3 — THE OVERWRITE CONFIRMATION") because P24 put it into the C20 canvas
+// digest, and canvasState() is defined above that block.
+static bool s_saveConfirmArmed;
+
+// P18. Is the pen currently over the trash band? Updated on every valid sample while the
+// pen is down and cleared by dragEnd, so the DRAW path can warn before the player lets go
+// and the RELEASE path has an answer even though hidTouchRead reports 0,0 on the frame the
+// pen leaves the panel. A boolean rather than a stored coordinate because that is the only
+// question either of them asks.
+//
+// P24 moved this declaration up here from beside dragEnd, for the same reason
+// s_saveConfirmArmed is up here: canvasState() reads it and is defined above that block.
+static bool s_overTrash;
 
 // Seeded with values the real state cannot hold, so the first update always marks dirty
 // and the first frame always draws, without a separate "have we drawn yet" flag.
-static CanvasState s_canvasDrawn = {
-	-1, -1, -1, -1, -1, -1, false, -1, -1, false, 0.0f, 0.0f, 0.0f, 0.0f,
-	-1.0f, -1.0f, -1.0f
-};
+//
+// P24 — DESIGNATED, and a macro rather than a bare initialiser, for two reasons.
+//
+// Designated because the positional list silently mismatched the struct the moment a field
+// was inserted anywhere but the end, and this struct now has three fields that were each
+// added in the middle of it. A positional seed that has slipped by one does not fail to
+// compile; it seeds `noPod` with a rotation and the first-frame guarantee quietly stops
+// being a guarantee.
+//
+// A macro because these statics OUTLIVE THE SCENE and this one was never put back. main.c's
+// `while (scene >= 0)` re-enters the builder in the same process, so a second visit began
+// with s_canvasDrawn still holding the last frame of the FIRST visit — and a player who
+// quits to the title and comes straight back has a craft that has not moved, so every field
+// compared equal, screenMarkBottomDirty() was never called, and the bottom target sat on
+// whatever the flight scene left in it under a live part browser. Nothing recovered it but
+// touching the canvas, which is exactly the thing the player could not see to do.
+// editorInit assigns this back over it, which is the same "clear on the way IN" rule the
+// interaction statics above follow: a static cleared by whoever leaves is a static the next
+// exit path added will forget.
+#define CANVAS_UNDRAWN_INIT {          \
+	.craftCount = -1,                  \
+	.selSlot    = -1,                  \
+	.selPart    = -1,                  \
+	.stageRow   = -1,                  \
+	.toast      = -1,                  \
+	.toastKind  = -1,                  \
+	.penDown    = false,               \
+	.dragPart   = -1,                  \
+	.dragSlot   = -1,                  \
+	.haveSnap   = false,               \
+	.ghostX     = 0.0f,                \
+	.ghostY     = 0.0f,                \
+	.ghostRot   = -1.0f,               \
+	.snapX      = 0.0f,                \
+	.snapY      = 0.0f,                \
+	.viewX      = -1.0f,               \
+	.viewY      = -1.0f,               \
+	.zoomMpp    = -1.0f,               \
+	.noPod      = -1,                  \
+	.saveArmed  = true,                \
+	.overTrash  = true,                \
+}
+static CanvasState s_canvasDrawn = CANVAS_UNDRAWN_INIT;
 
 // Placed-part sprites that actually generated geometry on the last drawn frame. The other
 // half of 7.5 — "only what is visible generates geometry" — checkable from outside.
@@ -602,6 +832,12 @@ static int       s_toast;       // frames left; ignored while s_toastKind is TOA
 static ToastKind s_toastKind;   // what it is reporting
 static int       s_toastVerts;
 
+// P16. Frames left on the no-command-pod refusal, drawn by drawNoPodNotice; see
+// NOPOD_TEXT_MAX for why the refusal is a sentence and not another amber bar. Declared up
+// here beside the toast rather than beside the LAUNCH flags it belongs to, because
+// canvasState() below reads it and is defined before those exist.
+static int       s_noPodNotice;
+
 // Which operation the live worker is running. craftStorePoll does not say, and only a LOAD
 // changed the craft — rebuilding the stage list after a save would be a wasted pass over every
 // part for a craft that did not move.
@@ -636,11 +872,15 @@ static CanvasState canvasState(void)
 	s.haveSnap   = s_haveSnap;
 	s.ghostX     = s_ghost.x;
 	s.ghostY     = s_ghost.y;
+	s.ghostRot   = s_ghostRot;
 	s.snapX      = s_snap.offset.x;
 	s.snapY      = s_snap.offset.y;
 	s.viewX      = s_viewX;
 	s.viewY      = s_viewY;
 	s.zoomMpp    = (float)s_cam.mpp;
+	s.noPod      = s_noPodNotice;
+	s.saveArmed  = s_saveConfirmArmed;
+	s.overTrash  = s_overTrash;
 	return s;
 }
 
@@ -656,7 +896,8 @@ static CanvasState canvasState(void)
 // without saving. Neither key does anything to s_dragPart, s_dragSlot or s_selSlot: arming is
 // a flag on the save path, not a mode, so a part half-way through being dragged stays exactly
 // where the player left it whichever way the confirmation resolves.
-static bool s_saveConfirmArmed;
+//
+// The flag itself is declared up with the C20 forward declarations — see the note there.
 
 // ---------------------------------------------------------------------------
 // 13.x — THE SELECT MENU.
@@ -763,6 +1004,27 @@ static inline void push(float x, float y, float u, float v, u32 col)
 static void fill(float x0, float y0, float x1, float y1,
                  float r, float g, float b, float a)
 {
+	// DEFECT — no whole-quad guard. Every push() below checks s_used against MAX_VERTS
+	// on its own, one vertex at a time, so a fill() called with 1-5 vertices of room left
+	// (not zero, which push() already refuses cleanly) would write that many and drop the
+	// rest: a torn sliver of a rectangle rather than the whole thing or none of it.
+	// legPreviewQuad below already carries the guard this lacked — added there for a
+	// different reason (it was comparing against the wrong capacity pool, not against
+	// nothing) — and is the house pattern this mirrors: check room for all six vertices
+	// before writing the first one.
+	//
+	// fill() is the file's single most-used generic quad primitive — every wall wash,
+	// grid line, selection box, stage row, zoom glyph and toast bar goes through it — so
+	// a torn fill() would read as a corrupted rectangle on screen, not a missing one.
+	// REASONED, not measured: this file's own MAX_VERTS accounting (see the budget
+	// comment above MAX_VERTS_ATLAS) leaves headroom against every counted call site
+	// today, so s_used has not been observed landing inside 6 of MAX_VERTS when fill()
+	// is called. Fixed anyway rather than left for the day the budget gets tighter,
+	// because by then the torn quad would already be on screen with nothing pointing
+	// back at this function.
+	if (s_used + 6 > MAX_VERTS)
+		return;   // whole quads only — half a rectangle is a fault, not a thinner one
+
 	float u0, v0, u1, v1;
 	atlasCellUV(ATLAS_WHITE, &u0, &v0, &u1, &v1);
 	const u32 col = vertexPackRGBA(r, g, b, a);
@@ -794,6 +1056,100 @@ bool editorInit(void)
 	s_wantLaunch    = false;
 	s_launchPending = false;
 
+	// P16, same reason: a refusal left counting down from the last visit to the builder
+	// would draw itself over the first frames of this one, blaming a craft that has not
+	// been looked at yet.
+	s_noPodNotice   = 0;
+
+	// P24 — and every OTHER interaction static, which were left out of the list above and
+	// outlive the scene for exactly the same reason. Three of them were live bugs:
+	//
+	//   s_menuOpen — selMenuUpdate's QUIT TO TITLE (case 3) sets s_wantTitle and returns
+	//   without closing the menu it was chosen from, so coming back into the builder put
+	//   the player straight back on the RESUME/SOUND/METRICS/QUIT overlay, on a craft they
+	//   had not touched yet, needing a B press before the canvas would answer at all.
+	//
+	//   s_dragSlot / s_dragPart — SELECT returns out of editorUpdate above the release
+	//   handling, so a part half-way through a drag when the menu is opened never reaches
+	//   dragEnd. drawGhost self-gates only on the slot being >= 0, so the first frame of a
+	//   brand-new craft drew a phantom part, and read s_craft.part[s_dragSlot].flip out of
+	//   an array that had just been replaced.
+	//
+	//   s_selSlot — the FLIP plate's draw and its hit test both ask only whether a slot is
+	//   selected, so a stale one made the button appear and answer taps for a selection
+	//   that no longer exists (editorFlip itself refuses safely, so this one is visible
+	//   rather than dangerous).
+	//
+	// Cleared HERE, on the way in, and not on each way out: a static that has to be cleared
+	// by whoever leaves is a static the next exit path added will forget.
+	//
+	// s_wantTitle is the worst of the set and was found by running the test for the three
+	// above. It is SET by QUIT TO TITLE and cleared by nothing, anywhere — so the first quit
+	// out of the builder poisoned the builder for the rest of the process: main.c reads
+	// editorWantsTitle() on the frame after editorUpdate, sees a request left over from the
+	// last visit, and bounces straight back out. MEASURED, not reasoned: scratchpad/p24quit
+	// quits to the title and picks world 1 again — t090 is the world list, so the input
+	// landed — and t106 is the TITLE MENU. The build screen never drew a frame.
+	s_wantTitle        = false;
+	dragEnd();
+	s_menuOpen         = false;
+	s_menuSel          = 0;
+	s_penDown          = false;
+	s_selSlot          = -1;
+	s_selPart          = -1;
+	s_stageRow         = -1;
+	s_saveConfirmArmed = false;
+	s_toast            = 0;
+	s_toastKind        = TOAST_OK;
+	s_ioLoading        = false;
+	s_ghostRot         = 0.0f;
+
+	// P24 — THE REST OF THE SCENE'S STATICS, found by asking of every static in this file
+	// the question the block above asks of five of them: what does a SECOND visit inherit?
+	//
+	//   s_canvasDrawn — the C20 digest. See CANVAS_UNDRAWN_INIT: left holding the last frame
+	//   of the last visit, the first comparison of this one says "unchanged" and the bottom
+	//   screen is never drawn at all.
+	//
+	//   s_viewX / s_viewY — GESTURES (P4) pan. s_cam.mpp is re-set below (zoom comes back
+	//   home) and the pan did not, so a player who panned off to a booster and quit came
+	//   back to a builder scrolled somewhere with no craft in sight and no way to tell the
+	//   view had moved. Reset to the same home values their declarations use, which is the
+	//   view every canvas-mapping test is pinned against.
+	//
+	//   s_stagesDirty — craftInit below REPLACES the craft, so the stage list built from the
+	//   old one describes parts that no longer exist. It is dirty by declaration for the
+	//   first visit and was true by luck for every one after; saying so is what makes it
+	//   true on purpose.
+	//
+	//   s_stages — P24, wave 7. The dirty FLAG above is not enough on its own, because the
+	//   flag only promises that the list will be REBUILT; it does not empty the list in the
+	//   meantime. stageListBuild runs inside stagesSync (line ~950), which is reached from
+	//   editorUpdate — so between editorInit returning and the first update completing, the
+	//   list still holds the previous visit's stages, describing parts of a craft that
+	//   craftInit has already thrown away. editor.h's own contract for editorStageCount says
+	//   "0 for an empty craft", and for that window it answered with the last craft's number
+	//   instead. Zeroing count here makes the contract true at every instant rather than only
+	//   after an update, and costs one store per scene entry.
+	//
+	//   s_palCellsDrawn / s_placedVerts / s_ghostVerts / s_stageVerts / s_toastVerts /
+	//   s_canvasVerts / s_paletteVerts — the 7.x counters. Nothing in the game reads them,
+	//   but editorPlacedVerts() and friends are the only window the harness has into this
+	//   scene, and a counter that carries a number from a scene that has ended is an
+	//   instrument reporting on a frame that was never drawn.
+	s_canvasDrawn  = (CanvasState)CANVAS_UNDRAWN_INIT;
+	s_viewX        = APSIS_BOT_W * 0.5f;
+	s_viewY        = CANVAS_ORIGIN_Y;
+	s_stagesDirty  = true;
+	s_stages.count = 0;
+	s_palCellsDrawn = 0;
+	s_placedVerts  = 0;
+	s_ghostVerts   = 0;
+	s_stageVerts   = 0;
+	s_toastVerts   = 0;
+	s_canvasVerts  = 0;
+	s_paletteVerts = 0;
+
 	// 1.0.1. The shader belongs to screen.c and outlives every scene — see screenShader
 	// in gfx/screen.h for the Old 3DS crash that came of each scene owning its own.
 	s_locProjection =
@@ -807,25 +1163,64 @@ bool editorInit(void)
 	// 12.3. The font is a second texture and a second bind (gfx/text.h) — one extra draw
 	// call on the frames the overwrite confirmation is up, same as world.c's tutorial line
 	// and pause menu, and none on every other frame.
-	if (!textInit())
+	if (!textInit()) {
+		// P24, wave 7 — DEFECT: this scene is re-entered every title/editor/world loop
+		// in the same process (see the stale-static block above), which makes leaving
+		// resources acquired-but-unreleased on a failed init the same class of bug as
+		// leaving statics dirty on exit. This return left the atlas it had just acquired
+		// up. title.c's titleInit() carries the identical fix for the identical pattern;
+		// this is that same fix, applied to the one scene wave 7 did not reach. main.c
+		// currently treats any scene-init failure as fatal and exits the process, so
+		// today this leak is reclaimed by the process ending with no observable
+		// symptom — fixed anyway for the contract, unwinding only what THIS failure
+		// actually acquired.
+		atlasExit();
 		return false;
+	}
 
 	s_vbo = linearAlloc(MAX_VERTS * sizeof(Vertex));
-	if (!s_vbo)
+	if (!s_vbo) {
+		// P24, wave 7 — same contract, one step further in: unwind in the reverse of
+		// the acquire order above (text, then atlas).
+		textExit();
+		atlasExit();
 		return false;
+	}
 
 	// The same bytes the flight scene parses, from the same bin2s blob. bin2s does not
 	// null-terminate, which is why partTableParse takes a length.
 	PartParseError err;
-	if (!partTableParse(&s_parts, (const char *)parts_txt, parts_txt_size, &err))
+	if (!partTableParse(&s_parts, (const char *)parts_txt, parts_txt_size, &err)) {
+		// P24, wave 7 — same contract, one step further still: the vbo joins the unwind,
+		// reverse-order (vbo, text, atlas). s_vbo is nulled after the free so a defect
+		// elsewhere reading it post-failure sees NULL rather than a dangling pointer —
+		// unreachable today for the same reason as above, cheap enough to do regardless.
+		linearFree(s_vbo);
+		s_vbo = NULL;
+		textExit();
+		atlasExit();
 		return false;
+	}
 
 	// THE BROWSER IS THE PART TABLE, grouped by category. The rail shows only categories
 	// that have parts, in CATS order; each part is filed under exactly one. A part whose
 	// category names nothing in CATS falls back to UTILITY — the same fallback the parser
 	// applies — so an unlisted id can only ever move a part between two existing rows,
 	// never lose it between the table and the browser.
+	//
+	// P24 — s_catPartCount IS ZEROED HERE, and the omission was the worst bug in the file.
+	// The loop below APPENDS with `s_catParts[row][s_catPartCount[row]++] = i`, so a second
+	// visit to the builder appended the whole part table on top of the first visit's copy:
+	// every category listed each of its parts twice, then three times, and the counts are
+	// what gridReveal, the scroll clamp, the grid hit test and the browser draw all size
+	// themselves against. s_catParts' second dimension is PART_TABLE_MAX (96) and the table
+	// currently holds 48 parts, so the THIRD entry to the editor in one process writes past
+	// the end of a row and into the next one — a static array overrun on a console with no
+	// MMU, reached by nothing more exotic than building a rocket, quitting to the title and
+	// building another.
 	s_catCount = 0;
+	for (int k = 0; k < CAT_MAX; k++)
+		s_catPartCount[k] = 0;
 	for (int k = 0; k < CATS_COUNT; k++) {
 		int n = 0;
 		for (int i = 0; i < s_parts.count; i++)
@@ -837,8 +1232,18 @@ bool editorInit(void)
 
 	for (int i = 0; i < s_parts.count; i++) {
 		s_paletteSprite[i] = atlasSpriteIndex(s_parts.part[i].sprite);
-		if (s_paletteSprite[i] < 0)
+		if (s_paletteSprite[i] < 0) {
+			// P24, wave 7 — same contract as the three returns above: the vbo, font and
+			// atlas are already acquired by this point in the function, and this failure
+			// path skipped freeing all three, same as they did. s_parts itself needs no
+			// unwind — PartTable is a plain fixed-size struct with no allocation of its
+			// own (sim/part.h) — so vbo/text/atlas is still the complete list.
+			linearFree(s_vbo);
+			s_vbo = NULL;
+			textExit();
+			atlasExit();
 			return false;   // the manifest is stale — re-run tools/gen_atlas.py
+		}
 
 		int row = -1;
 		for (int u = 0; u < s_catCount && row < 0; u++)
@@ -848,8 +1253,14 @@ bool editorInit(void)
 			for (int u = 0; u < s_catCount; u++)
 				if (strcmp(CATS[s_catRow[u]].id, "utility") == 0)
 					row = u;
-		if (row < 0)
+		if (row < 0) {
+			// P24, wave 7 — same contract, same three resources.
+			linearFree(s_vbo);
+			s_vbo = NULL;
+			textExit();
+			atlasExit();
 			return false;   // an unknown category and no UTILITY row to fall back to
+		}
 
 		s_catOf[i] = row;
 		s_catParts[row][s_catPartCount[row]++] = i;
@@ -894,8 +1305,18 @@ bool editorInit(void)
 
 	// LAST, because it takes the console away. Everything above it can still fail with a
 	// printf visible behind it; nothing below it can.
-	if (!screenInitBottomTarget())
+	if (!screenInitBottomTarget()) {
+		// P24, wave 7 — same contract, same as titleInit's own screenInitBottomTarget
+		// check: this call owns no teardown of its own here — it is gfx/screen.c's
+		// shared target, not this scene's, and editorExit never tears it down either —
+		// what IS this scene's is the vbo, font and atlas acquired above, so those are
+		// what unwind.
+		linearFree(s_vbo);
+		s_vbo = NULL;
+		textExit();
+		atlasExit();
 		return false;
+	}
 
 	return true;
 }
@@ -929,12 +1350,51 @@ bool editorWantsLaunch(void) { return s_wantLaunch; }
 // Input — 7.2
 // ---------------------------------------------------------------------------
 
+// s_overTrash (P18) is declared up with s_saveConfirmArmed — canvasState() reads it.
+
 static void dragEnd(void)
 {
 	s_dragPart = -1;
 	s_dragSlot = -1;
 	s_haveSnap = false;
 	s_panDrag  = false;   // GESTURES (P4): B and R cancel a pan the same as a drag
+	s_overTrash = false;
+	s_btnHeld  = BTN_NONE;   // P21: the plate comes back up with the stylus
+}
+
+// P18. The trash band: the regolith strip along the bottom of the touch screen, full
+// width. Touch space, top-left origin, so it is the LARGE y end. See the P18 comment block
+// up with the constants for why this strip and no other.
+static bool trashHit(float tx, float ty)
+{
+	(void)tx;   // full width — the x is deliberately not consulted
+	return ty >= (float)APSIS_BOT_H - CANVAS_GROUND_Y;
+}
+
+// P18. The FLIP button: one ZOOM_BTN_SIZE square stacked a gap above the zoom plus, in the
+// same right-hand column. Defined in GPU space and flipped here exactly like zoomButtonHit,
+// because it is placed relative to the ground band rather than to a screen corner.
+//
+// It reports a miss whenever nothing is selected, so the geometry and the availability are
+// ONE answer rather than two that could disagree — the draw path asks the same question by
+// checking s_selSlot before it draws anything at all.
+static bool flipButtonHit(float tx, float ty)
+{
+	if (s_selSlot < 0)
+		return false;
+
+	const float gx = tx;
+	const float gy = (float)APSIS_BOT_H - ty;
+
+	const float x1 = (float)APSIS_BOT_W - ZOOM_BTN_MARGIN;
+	const float x0 = x1 - ZOOM_BTN_SIZE;
+
+	const float minus_y1 = CANVAS_GROUND_Y + ZOOM_BTN_GAP + ZOOM_BTN_SIZE;
+	const float plus_y1  = minus_y1 + ZOOM_BTN_GAP + ZOOM_BTN_SIZE;
+	const float y0       = plus_y1 + ZOOM_BTN_GAP;
+	const float y1       = y0 + ZOOM_BTN_SIZE;
+
+	return gx >= x0 && gx <= x1 && gy >= y0 && gy <= y1;
 }
 
 // Which staging row the pen is on, or -1. The rows live in GPU space (origin bottom
@@ -974,6 +1434,86 @@ static void clampCanvasView(void)
 	if (s_viewX > APSIS_BOT_W - ZOOM_PAN_MARGIN)         s_viewX = APSIS_BOT_W - ZOOM_PAN_MARGIN;
 	if (s_viewY < CANVAS_GROUND_Y + ZOOM_PAN_MARGIN)     s_viewY = CANVAS_GROUND_Y + ZOOM_PAN_MARGIN;
 	if (s_viewY > APSIS_BOT_H - ZOOM_PAN_MARGIN)         s_viewY = APSIS_BOT_H - ZOOM_PAN_MARGIN;
+}
+
+// ---------------------------------------------------------------------------
+// P21 — FRAME THE LOADED CRAFT.
+//
+// THE BUG THIS EXISTS FOR. The view opens with craft (0,0) at CANVAS_ORIGIN_Y, 48 px up
+// from the bottom of the screen, which is right for BUILDING: the root pod goes down near
+// the ground and the stack grows up from it as parts are added. It is wrong for LOADING,
+// because a saved craft's parts hang BELOW the root — sim/craft.h's convention is +y along
+// the rocket's own up, so a tank under the pod is at negative y — and 48 px is a hair under
+// four metres. MEASURED: scratchpad/p20legs3_bot_t046_none.png is a four-part craft loaded
+// with R, and all that is on screen is the pod's nose at the very bottom edge. The tank,
+// the legs and the engine are all below the screen, and nothing tells the player that.
+//
+// So: after a load, fit the craft to the free part of the canvas and centre it there.
+//
+// THE FREE PART IS NOT THE WHOLE SCREEN, which is why these four bounds are spelled out
+// from the layout constants rather than being a single margin. The staging panel owns the
+// left gutter, the zoom column owns the right, the regolith band owns the bottom and the
+// LAUNCH button owns the top right. Fitting to the whole screen would centre a tall rocket
+// underneath the LAUNCH button, which is worse than the bug — at least the old behaviour
+// was obviously wrong.
+//
+// It does NOT run on every edit. Reframing while the player is dragging a part would move
+// the canvas out from under their hand, which is the one thing a build screen must never
+// do. Load is the only moment the view has no relationship to what is on screen.
+// ---------------------------------------------------------------------------
+static void frameCraftInView(void)
+{
+	if (s_craft.count <= 0) {
+		// Nothing to frame: back to the build-from-scratch view, which is where a player
+		// who has just loaded an empty slot wants to be anyway.
+		s_viewX  = APSIS_BOT_W * 0.5f;
+		s_viewY  = CANVAS_ORIGIN_Y;
+		s_cam.mpp = 1.0 / (double)CANVAS_PPM;
+		clampCanvasView();
+		return;
+	}
+
+	vec2 lo, hi;
+	craftBounds(&s_craft, &lo, &hi);
+
+	const float wm = hi.x - lo.x;
+	const float hm = hi.y - lo.y;
+
+	// The window, in GPU space (origin bottom left) because that is the frame s_viewX and
+	// s_viewY live in.
+	const float left   = STAGE_PANEL_X + STAGE_PANEL_W + 6.0f;
+	const float right  = (float)APSIS_BOT_W - ZOOM_BTN_MARGIN - ZOOM_BTN_SIZE - 6.0f;
+	const float bottom = CANVAS_GROUND_Y + 6.0f;
+	const float top    = (float)APSIS_BOT_H - LAUNCH_MARGIN - LAUNCH_H - 6.0f;
+
+	const float availW = right - left;
+	const float availH = top - bottom;
+
+	// A degenerate extent — a single part exactly on the axis — divides by zero, so each
+	// axis only constrains the fit if it has something to constrain with. A craft with no
+	// extent at all keeps the default scale, which is the sensible answer for one part.
+	float ppm = CANVAS_PPM_MAX;
+	if (wm > 0.001f && availW / wm < ppm) ppm = availW / wm;
+	if (hm > 0.001f && availH / hm < ppm) ppm = availH / hm;
+	if (ppm < CANVAS_PPM_MIN) ppm = CANVAS_PPM_MIN;
+	if (ppm > CANVAS_PPM_MAX) ppm = CANVAS_PPM_MAX;
+
+	s_cam.mpp = 1.0 / (double)ppm;
+
+	// Put the craft's own centre on the window's centre. canvasCraftToScreenAt is
+	// screen = origin + metres * ppm, so the origin that lands a given metre point on a
+	// given pixel is that pixel minus the scaled point — one line, and the same line the
+	// forward map would give if it were solved by hand at every call site.
+	const float cmx = (lo.x + hi.x) * 0.5f;
+	const float cmy = (lo.y + hi.y) * 0.5f;
+
+	s_viewX = (left + right) * 0.5f  - cmx * ppm;
+	s_viewY = (bottom + top) * 0.5f  - cmy * ppm;
+
+	// The datum clamp still gets the last word. On a craft whose root sits far from its
+	// centre the two can disagree, and when they do the clamp wins: an off-centre rocket is
+	// a cosmetic complaint, a datum the player cannot find is a lost origin.
+	clampCanvasView();
 }
 
 // One tap of the +/− cluster: √2 toward or away from the craft. dir > 0 zooms IN
@@ -1126,6 +1666,10 @@ static void selMenuUpdate(u32 down)
 		break;
 	case 3:
 		s_wantTitle = true;   // a request; main.c breaks on it next frame
+		// P24: and close the menu on the way out. editorInit clears it too, but leaving it
+		// set here would mean the LAST frames of this scene still draw the overlay over a
+		// craft that is already on its way to the title.
+		s_menuOpen  = false;
 		break;
 	default:
 		break;
@@ -1150,9 +1694,17 @@ void editorUpdate(float dt)
 		return;
 	}
 
-	// SELECT opens it. Toggling closed happens inside selMenuUpdate (B or RESUME), so
-	// SELECT only ever opens from here — one key, one direction, no double-fire.
+	// SELECT opens it. Toggling closed happens inside selMenuUpdate — and that turns out to
+	// have THREE exits, not the two the old comment here claimed: B, case 0's RESUME, and
+	// case 3's TITLE close riding along with s_wantTitle. Patching each close site would mean
+	// three edits kept in sync by hand forever, and a fourth exit added later (another
+	// menu-driven transition) would silently reopen this exact bug. So the clear lives on the
+	// way IN instead, where there is only ever one door: whatever a drag or a pan had armed
+	// the instant before SELECT was pressed cannot be resumed once the panel belongs to the
+	// menu, no matter which of the three exits eventually fires, so there is nothing lost by
+	// ending it here and everything lost by trying to catch it on the way back out. P24, wave 7.
 	if (down & KEY_SELECT) {
+		dragEnd();
 		s_menuOpen  = true;
 		s_menuSel   = 0;
 		screenMarkBottomDirty();
@@ -1212,13 +1764,33 @@ void editorUpdate(float dt)
 			// It is L's save path verbatim — begin the worker now, and only its
 			// COMPLETION (in the poll block below) raises s_wantLaunch, because
 			// worldInit reads the file back from SD: launching on press would fly the
-			// previous build. AN EMPTY CANVAS IS NOT AN ERROR: it saves header-only,
-			// which craftStoreLoad reads back as "no save" — so the world scene does
-			// what it has always done with no craft on the card and flies the demo
-			// stack. The button never dead-ends. Only a genuinely busy worker (save/
-			// load already running) refuses, with the amber toast.
+			// previous build. Only a genuinely busy worker (save/load already running)
+			// refuses, with the amber toast.
+			//
+			// P16 PUT A GATE IN FRONT OF ALL OF IT. steve, 2026-08-23: "rockets cannot
+			// launch unless they have a command pod." So the first question is no longer
+			// "can the card take a save", it is "is there a pilot on this thing", and the
+			// answer comes from sim/craft.h rather than from anything here — see
+			// craftHasCommand for why the rule lives in the sim layer.
+			//
+			// THIS REPEALS THE OLD "AN EMPTY CANVAS IS NOT AN ERROR" BEHAVIOUR, which is
+			// worth saying out loud because it was deliberate and is now deliberately
+			// gone: LAUNCH on an empty canvas used to save a header-only file, which
+			// craftStoreLoad read back as "no save", and the world scene then flew its
+			// built-in demo stack. Convenient, and incompatible with the rule — an empty
+			// canvas has no command pod, so it is exactly the case the rule refuses. The
+			// demo stack is still reachable the way it always was, by flying a world that
+			// has never had a craft saved into it.
+			//
+			// The gate does NOT touch the save path. A craft with no pod can still be
+			// SAVED with L; it just cannot be flown. Refusing to save would lose a
+			// half-finished rocket, and steve asked for a launch rule, not a save rule.
+			s_btnHeld = BTN_LAUNCH;   // P21: draw it depressed while the pen is on it
 			audioPlay(AUDIO_SND_UI_TICK);
-			if (craftStoreBusy()) {
+			if (!craftHasCommand(&s_craft)) {
+				s_noPodNotice = NOPOD_FRAMES;
+				toast(false);
+			} else if (craftStoreBusy()) {
 				toast(false);
 			} else if (craftStoreBeginSave(&s_craft)) {
 				s_ioLoading = false;
@@ -1234,8 +1806,22 @@ void editorUpdate(float dt)
 			// answer when it is tapped.
 			const int zb = zoomButtonHit(tx, ty);
 			if (zb != 0) {
+				s_btnHeld = (zb > 0) ? BTN_ZOOM_IN : BTN_ZOOM_OUT;
 				editorZoomStep(zb);   // silent at a clamp end — see editorZoomStep
 				audioPlay(AUDIO_SND_UI_TICK);
+			} else if (flipButtonHit(tx, ty)) {
+				// P18. FLIP: the selected part's art and hull mirror about its own centre
+				// line, and the JOIN IT HANGS ON DOES NOT MOVE — sim/placement.h explains
+				// why that is the whole difference between this and Y's mirror, which
+				// moves a part to the other side of the rocket instead.
+				//
+				// flipButtonHit already refused if nothing is selected, so the slot is
+				// good by the time this runs and editorFlip cannot report a failure that
+				// means anything to the player. The commit sound is the same one every
+				// other change to the craft plays.
+				s_btnHeld = BTN_FLIP;
+				editorFlip(&s_craft, s_selSlot);
+				audioPlay(AUDIO_SND_UI_OK);
 			} else {
 				float mx, my;
 				canvasTouchToCraftAt((float)APSIS_BOT_H, canvasPpm(), s_viewX, s_viewY,
@@ -1281,7 +1867,15 @@ void editorUpdate(float dt)
 		canvasTouchToCraftAt((float)APSIS_BOT_H, canvasPpm(), s_viewX, s_viewY,
 		                     tx, ty, &s_ghost.x, &s_ghost.y);
 		recomputeSnap();
+		s_overTrash = trashHit(tx, ty);
 	} else if (s_penDown && (held & KEY_TOUCH)) {
+		// P18. Where the pen is relative to the trash band, refreshed on every valid
+		// sample. The draw path warns from it and the release path acts on it, and both
+		// need an answer taken from a frame where the panel was still reporting a
+		// position — the release frame itself reports 0,0 and would read as "not over it".
+		if (tvalid)
+			s_overTrash = trashHit(tx, ty);
+
 		// A torn sample holds the ghost and the snap where they were. See tvalid above.
 		if (!tvalid) {
 			// hold everything exactly as it was
@@ -1302,7 +1896,44 @@ void editorUpdate(float dt)
 		// hidTouchRead reports 0,0 on the frame the pen leaves the panel, so the release
 		// uses the ghost and the snap from the last frame it was down — which is the
 		// position the player was looking at when they lifted it.
-		if (s_dragPart >= 0) {
+
+		// P18. THE TRASH BAND, answered before every other thing a release can mean.
+		// Priority matters here and it goes this way round on purpose: a part let go over
+		// the regolith would otherwise be FREE-PLACED below the pad, which is a legal
+		// position the model would happily keep and a place no player has ever meant to
+		// put anything.
+		//
+		// Both kinds of drag end here, because steve's sentence covers both — *"if you've
+		// accidentally taken out a part that you didn't mean to bring out"* is a part that
+		// has been picked in the browser and is being carried, and *"delete parts"* is one
+		// already on the rocket:
+		//
+		//   a PLACED part goes to sim/placement.c's editorDelete, which takes everything
+		//   hanging off it with it. That is not a policy invented here — see placement.h
+		//   on why a subtree cannot be left dangling from a slot that no longer exists.
+		//
+		//   a CARRIED part is simply never placed, and the browser pick is spent with it,
+		//   so the canvas ends up exactly as it was before the part was picked up.
+		if (s_overTrash && (s_dragSlot >= 0 || s_dragPart >= 0)) {
+			if (s_dragSlot >= 0) {
+				if (editorDelete(&s_craft, s_dragSlot) > 0) {
+					// The deleted slot IS the selected one — grabbing a part selects it —
+					// and every slot above it has just shifted down by the compaction, so
+					// there is no honest selection left to keep. Clearing is the answer;
+					// guessing a neighbour would put the box on a part nobody touched.
+					s_selSlot = -1;
+					stagesChanged();
+					audioPlay(AUDIO_SND_UI_OK);
+				} else {
+					// The one refusal editorDelete has: the root, while other parts would
+					// survive it. Amber, like every other refused action in this scene.
+					toast(false);
+				}
+			} else {
+				s_selPart = -1;   // one pick, spent — the part goes back to the browser
+				audioPlay(AUDIO_SND_UI_TICK);
+			}
+		} else if (s_dragPart >= 0) {
 			if (s_craft.count == 0) {
 				// The first part becomes the root, and it goes WHERE THE PEN LET GO.
 				// It used to be pinned to the numeric origin "because the root defines
@@ -1429,7 +2060,22 @@ void editorUpdate(float dt)
 			if (down & KEY_DRIGHT) s_catSel = (s_catSel + 1) % s_catCount;
 		} else {
 			const int n    = s_catPartCount[s_catSel];
-			const int cols = uiPaletteCols(&s_grid);
+			// P24, wave 7 — uiPaletteCols RETURNS 0 ON TWO PATHS, and this was the only
+			// caller in the tree that did not say so. sim/uilayout.c bails out with 0 for an
+			// invalid layout and for a panel too narrow to hold one cell, BEFORE reaching its
+			// own `cols < 1 ? 1 : cols` clamp — so zero is a documented return, not a
+			// theoretical one, and uiPaletteRows, uiPaletteItemRect, uiPaletteHit and
+			// uiPaletteVisible all check for it before dividing. Here it feeds `s_gridSel %
+			// cols` below, and `% 0` is undefined behaviour in C, not a zero.
+			//
+			// Today's GRID_X/GRID_W/GRID_CELL/GRID_GAP give cols == 3, so nothing reaches it;
+			// this is a guard against a future top-screen retune, which is exactly the change
+			// that would make the panel too narrow and would otherwise turn a layout tweak
+			// into a crash in input handling, a long way from the constants that caused it.
+			// Falling back to 1 keeps D-pad navigation working as a single column rather than
+			// dropping the press: with no grid to speak of, every cell IS the leftmost one.
+			const int raw  = uiPaletteCols(&s_grid);
+			const int cols = (raw > 0) ? raw : 1;
 			int sel        = s_gridSel;
 
 			// LEFT on the leftmost column goes BACK to the rail — the grid hangs off
@@ -1531,6 +2177,11 @@ void editorUpdate(float dt)
 		s_selSlot  = -1;
 		s_selPart  = -1;
 		s_stageRow = -1;
+		// P24: and disarm the overwrite confirmation. Arming it with L and then pressing R
+		// instead of confirming left the flag set across the load, so the prompt reappeared
+		// over a craft nobody had armed a save against — and the next L press would have
+		// been read as the confirming one.
+		s_saveConfirmArmed = false;
 		if (craftStoreBeginLoad()) {
 			s_ioLoading = true;
 			toastBusy();
@@ -1547,6 +2198,11 @@ void editorUpdate(float dt)
 			if (s_ioLoading) {
 				stagesChanged();
 				stagesSync();
+				// P21. And put the craft that just arrived where it can be seen. On the
+				// poll and not on the R press, because on the press s_craft still holds
+				// whatever was there before — framing then would frame the OLD craft.
+				if (r == CRAFTSTORE_OK)
+					frameCraftInView();
 			}
 			toast(r == CRAFTSTORE_OK);
 			if (r != CRAFTSTORE_OK)
@@ -1599,6 +2255,11 @@ void editorUpdate(float dt)
 	if (s_toast > 0 && s_toastKind != TOAST_BUSY)
 		s_toast--;
 
+	// P16. The no-pod refusal counts down unconditionally — unlike the toast it is not
+	// reporting on a worker, so there is nothing for it to outlast.
+	if (s_noPodNotice > 0)
+		s_noPodNotice--;
+
 	// Kept clamped for the same reason as at 7.1: it is the one piece of browser state
 	// that moves on its own, and the grid's own clamp is what keeps it honest when a
 	// category change leaves it past the end.
@@ -1623,11 +2284,22 @@ void editorUpdate(float dt)
 		    now.haveSnap   != s_canvasDrawn.haveSnap ||
 		    now.ghostX     != s_canvasDrawn.ghostX ||
 		    now.ghostY     != s_canvasDrawn.ghostY ||
+		    now.ghostRot   != s_canvasDrawn.ghostRot ||
 		    now.snapX      != s_canvasDrawn.snapX ||
 		    now.snapY      != s_canvasDrawn.snapY ||
 		    now.viewX      != s_canvasDrawn.viewX ||
 		    now.viewY      != s_canvasDrawn.viewY ||
-		    now.zoomMpp    != s_canvasDrawn.zoomMpp)
+		    now.zoomMpp    != s_canvasDrawn.zoomMpp ||
+		    now.noPod      != s_canvasDrawn.noPod ||
+		    // P24. saveArmed WAS ADDED TO THE STRUCT AND NEVER TO THIS CHAIN — the field
+		    // was declared, seeded and assigned in canvasState(), and then compared against
+		    // nothing, which is a fix that lands doing exactly as much as no fix at all. It
+		    // is the reason the three fields around it are here now: a field that is written
+		    // and never read is invisible to the compiler and to every test that checks the
+		    // digest as a whole, so the only defence is that this chain and CanvasState are
+		    // read together.
+		    now.saveArmed  != s_canvasDrawn.saveArmed ||
+		    now.overTrash  != s_canvasDrawn.overTrash)
 			screenMarkBottomDirty();
 	}
 }
@@ -1757,6 +2429,16 @@ static void drawCanvas(void)
 
 	// The ground. Solid, regolith-coloured, from the bottom edge up to its own line.
 	fill(0.0f, 0.0f, w, CANVAS_GROUND_Y, 0.784f, 0.725f, 0.627f, 0.55f);
+
+	// P18. And the same strip again in hazard amber while a part is being dragged over it,
+	// which is the trash band saying what it is about to do. Drawn OVER the regolith rather
+	// than instead of it, so the band never stops looking like the ground it also is.
+	//
+	// The warning appears only while something is actually being carried. A player panning
+	// the view with a finger down does not need to be told a delete is coming, because one
+	// is not: the release handler asks for a drag as well as for the band.
+	if (s_overTrash && (s_dragSlot >= 0 || s_dragPart >= 0))
+		fill(0.0f, 0.0f, w, CANVAS_GROUND_Y, TRASH_R, TRASH_G, TRASH_B, TRASH_A);
 }
 
 // The craft, through the SAME batcher the flight scene uses. Six vertices a part, one
@@ -1815,6 +2497,10 @@ static void drawParts(void)
 		ps[i].sprite = slotSprite(i);
 		ps[i].offset = s_craft.part[i].offset;
 		ps[i].rot    = s_craft.part[i].rot;
+		// P18. The flip button's bit, carried straight through to the renderer. Read from
+		// the craft rather than remembered here, so a load, an undo or editorMirror all
+		// show up without this loop knowing any of them happened.
+		ps[i].flip = s_craft.part[i].flip;
 		ps[i].r = ps[i].g = ps[i].b = dim ? 0.45f : 1.0f;
 		ps[i].a = moving ? 0.35f : 1.0f;
 	}
@@ -1877,7 +2563,26 @@ static void drawParts(void)
 
 static void legPreviewQuad(const float x[4], const float y[4], u32 col)
 {
-	if (s_used + 6 > MAX_VERTS_ATLAS)
+	// P24, wave 7 — THE POOL THIS COMPARES AGAINST WAS THE WRONG ONE. It read
+	// MAX_VERTS_ATLAS, and it was the only emitter in the file that did; every one of the
+	// others (fill, drawParts, drawStages, drawZoomControls, drawSelection, drawGhost,
+	// drawConfirmPrompt, drawNoPodNotice, drawLaunchButton, drawBrowser, drawBrowserLabels)
+	// derives its capacity from MAX_VERTS - s_used, the real size of the buffer push() writes
+	// into.
+	//
+	// Why that difference bites: s_used is ONE counter for the whole frame, zeroed once in
+	// editorDraw, and both screens draw through it. drawBrowserLabels spends font vertices on
+	// the TOP screen before the leg previews are reached on the bottom — and BROWSER_TEXT_MAX
+	// is deliberately a SEPARATE term added alongside MAX_VERTS_ATLAS in the MAX_VERTS sum,
+	// meaning that room was budgeted as extra, not as a bite out of the atlas's 8192. Checking
+	// s_used against 8192 charges those font vertices to the atlas anyway. With the parts grid
+	// open on a long-labelled category and a leg-heavy craft — the case the budget comment
+	// above sizes for explicitly, up to CRAFT_PART_MAX legs — this returns early while every
+	// other emitter on the same frame still has room, so landing-gear preview ghosts silently
+	// vanish from some legs and not others. Cosmetic, never corruption: push() bounds on
+	// MAX_VERTS itself, so the old value was a stricter limit than safety needed, not a
+	// safer one.
+	if (s_used + 6 > MAX_VERTS)
 		return;   // whole quads only — half a strut is a fault, not a thinner strut
 
 	float u0, v0, u1, v1;
@@ -1958,7 +2663,7 @@ static void drawLegPreviews(void)
 		// flight emitter boxes it.
 		float x0 = 0.0f, x1 = 0.0f, yb = 0.0f;
 		for (int k = 0; k < p->hull_count; k++) {
-			const vec2 h = p->hull[k];
+			const vec2 h = partHullPoint(p, k, s_craft.part[i].flip);
 			if (k == 0 || h.y < yb) yb = h.y;
 			if (k == 0 || h.x < x0) x0 = h.x;
 			if (k == 0 || h.x > x1) x1 = h.x;
@@ -2007,7 +2712,8 @@ static void drawSelection(void)
 
 	float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
 	for (int k = 0; k < p->hull_count; k++) {
-		const vec2 corner = v2Add(o, v2Rot(p->hull[k], r));
+		const vec2 corner =
+			v2Add(o, v2Rot(partHullPoint(p, k, s_craft.part[s_selSlot].flip), r));
 		float sx, sy;
 		// GESTURES (P4): the box goes through the LIVE view mapping, so it stays glued
 		// to the part at every zoom and every pan — the same mapping the touch handler
@@ -2145,18 +2851,78 @@ static void drawZoomControls(void)
 	const bool plus_dead  = (s_cam.mpp <= s_cam.mpp_min);
 	const bool minus_dead = (s_cam.mpp >= s_cam.mpp_max);
 
-	fill(bx0, my0, bx1, my1, 0.227f, 0.251f, 0.286f, 0.85f);
-	fill(cx - ZOOM_BTN_GLYPH, (my0 + my1) * 0.5f - ZOOM_BTN_GLYPH_T,
-	     cx + ZOOM_BTN_GLYPH, (my0 + my1) * 0.5f + ZOOM_BTN_GLYPH_T,
+	// P21. THE PLATES ARE BEVELLED NOW, and their glyphs sink a pixel while held. The bevel
+	// is one pixel and low contrast on purpose — BRANDING.md asks for a clean thin UI, and a
+	// chunky bezel on chrome the player taps forty times a build would be the wrong kind of
+	// "polished". What actually communicates the press is the fill going darker underneath;
+	// the bevel is what makes the plate look pressABLE before it is touched.
+	//
+	// A DEAD button never draws pressed even if the pen is on it. editorZoomStep returns
+	// false at a clamp end and changes nothing, so showing a press there would be the UI
+	// claiming something happened.
+	const bool minus_down = s_penDown && s_btnHeld == BTN_ZOOM_OUT && !minus_dead;
+	const bool plus_down  = s_penDown && s_btnHeld == BTN_ZOOM_IN  && !plus_dead;
+
+	// GPU-space bands into the touch-space rects uiDrawButton wants: the layout's top edge
+	// is the GPU's larger y, which is the same single conversion zoomButtonHit does in the
+	// other direction.
+	const UiRect minus_r = { bx0, (float)APSIS_BOT_H - my1, ZOOM_BTN_SIZE, ZOOM_BTN_SIZE };
+	const UiRect plus_r  = { bx0, (float)APSIS_BOT_H - py1, ZOOM_BTN_SIZE, ZOOM_BTN_SIZE };
+
+	const float msink = minus_down ? -1.0f : 0.0f;   // GPU y is up, so a sink is negative
+	const float psink = plus_down  ? -1.0f : 0.0f;
+
+	emit(uiDrawButton(&minus_r, 1.0f, 0.10f, minus_down, APSIS_BOT_H,
+	                  0.227f, 0.251f, 0.286f, 0.85f,
+	                  &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+	fill(cx - ZOOM_BTN_GLYPH, (my0 + my1) * 0.5f - ZOOM_BTN_GLYPH_T + msink,
+	     cx + ZOOM_BTN_GLYPH, (my0 + my1) * 0.5f + ZOOM_BTN_GLYPH_T + msink,
 	     1.0f, 1.0f, 1.0f, minus_dead ? 0.30f : 0.95f);
 
-	fill(bx0, py0, bx1, py1, 0.227f, 0.251f, 0.286f, 0.85f);
-	fill(cx - ZOOM_BTN_GLYPH, (py0 + py1) * 0.5f - ZOOM_BTN_GLYPH_T,
-	     cx + ZOOM_BTN_GLYPH, (py0 + py1) * 0.5f + ZOOM_BTN_GLYPH_T,
+	emit(uiDrawButton(&plus_r, 1.0f, 0.10f, plus_down, APSIS_BOT_H,
+	                  0.227f, 0.251f, 0.286f, 0.85f,
+	                  &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+	fill(cx - ZOOM_BTN_GLYPH, (py0 + py1) * 0.5f - ZOOM_BTN_GLYPH_T + psink,
+	     cx + ZOOM_BTN_GLYPH, (py0 + py1) * 0.5f + ZOOM_BTN_GLYPH_T + psink,
 	     1.0f, 1.0f, 1.0f, plus_dead ? 0.30f : 0.95f);
-	fill(cx - ZOOM_BTN_GLYPH_T, (py0 + py1) * 0.5f - ZOOM_BTN_GLYPH,
-	     cx + ZOOM_BTN_GLYPH_T, (py0 + py1) * 0.5f + ZOOM_BTN_GLYPH,
+	fill(cx - ZOOM_BTN_GLYPH_T, (py0 + py1) * 0.5f - ZOOM_BTN_GLYPH + psink,
+	     cx + ZOOM_BTN_GLYPH_T, (py0 + py1) * 0.5f + ZOOM_BTN_GLYPH + psink,
 	     1.0f, 1.0f, 1.0f, plus_dead ? 0.30f : 0.95f);
+
+	// P18. THE FLIP BUTTON, stacked one gap above the plus in the same column, and drawn
+	// only while a part is selected — flipButtonHit refuses on exactly the same condition,
+	// so what is visible and what is tappable are one decision rather than two.
+	if (s_selSlot >= 0) {
+		const float fy0 = py1 + ZOOM_BTN_GAP;
+		const float fy1 = fy0 + ZOOM_BTN_SIZE;
+		const bool  fdown = s_penDown && s_btnHeld == BTN_FLIP;
+		const float fsink = fdown ? -1.0f : 0.0f;
+		const float fcy   = (fy0 + fy1) * 0.5f + fsink;
+
+		const UiRect flip_r = { bx0, (float)APSIS_BOT_H - fy1,
+		                        ZOOM_BTN_SIZE, ZOOM_BTN_SIZE };
+		emit(uiDrawButton(&flip_r, 1.0f, 0.10f, fdown, APSIS_BOT_H,
+		                  0.227f, 0.251f, 0.286f, 0.85f,
+		                  &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+
+		// Two chevrons back to back across an empty centre channel: the closest a scene
+		// with no glyphs at all can get to drawing the word MIRROR. Each is a vertical
+		// bar with a shorter horizontal foot reaching AWAY from the channel, so the pair
+		// reads as two halves facing apart across a fold line.
+		fill(cx - FLIP_GLYPH_GAP - FLIP_GLYPH_T, fcy - FLIP_GLYPH_H,
+		     cx - FLIP_GLYPH_GAP + FLIP_GLYPH_T, fcy + FLIP_GLYPH_H,
+		     1.0f, 1.0f, 1.0f, 0.95f);
+		fill(cx - FLIP_GLYPH_GAP - FLIP_GLYPH_W, fcy - FLIP_GLYPH_T,
+		     cx - FLIP_GLYPH_GAP + FLIP_GLYPH_T, fcy + FLIP_GLYPH_T,
+		     1.0f, 1.0f, 1.0f, 0.95f);
+
+		fill(cx + FLIP_GLYPH_GAP - FLIP_GLYPH_T, fcy - FLIP_GLYPH_H,
+		     cx + FLIP_GLYPH_GAP + FLIP_GLYPH_T, fcy + FLIP_GLYPH_H,
+		     1.0f, 1.0f, 1.0f, 0.95f);
+		fill(cx + FLIP_GLYPH_GAP - FLIP_GLYPH_T, fcy - FLIP_GLYPH_T,
+		     cx + FLIP_GLYPH_GAP + FLIP_GLYPH_W, fcy + FLIP_GLYPH_T,
+		     1.0f, 1.0f, 1.0f, 0.95f);
+	}
 }
 
 // 7.4b — what the last L or R press actually did.
@@ -2166,17 +2932,25 @@ static void drawZoomControls(void)
 // cyan for "that worked", hazard amber for "it did not" — so the meaning is learned once and
 // applies in both places.
 //
-// Top-right of the top screen, which is the one corner of the canvas nothing else uses: the
-// staging panel is in the left gutter, the ground band is at the bottom, and a craft grows
-// upward from the origin at CANVAS_ORIGIN_Y. It can still be overlapped by a very tall rocket,
-// and that is the right trade — the bar is gone in three quarters of a second and the rocket
-// is not.
+// Right-hand edge, tucked immediately UNDER the LAUNCH button. It used to sit flush in the
+// top-right corner, which was the one corner of the canvas nothing used — until P15 put
+// LAUNCH there. The two then drew over each other, and the collision showed on exactly the
+// press that matters most: refusing a pod-less launch fires TOAST_FAIL, so the amber bar
+// landed across the top strip of the very plate the player was holding down.
+//
+// So it hangs off LAUNCH's bottom edge instead of the screen's top edge, sharing LAUNCH's
+// right margin so the two read as one stack rather than two strays. Derived from
+// LAUNCH_MARGIN and LAUNCH_H rather than hardcoded, so moving or resizing the button carries
+// the bar with it and this cannot silently drift back into a collision.
+//
+// It can still be overlapped by a very tall rocket, and that is the right trade — the bar is
+// gone in three quarters of a second and the rocket is not.
 static void drawToast(void)
 {
 	if (s_toast <= 0) return;
 
-	const float x1 = (float)APSIS_BOT_W - 4.0f;
-	const float y1 = (float)APSIS_BOT_H - 4.0f;
+	const float x1 = (float)APSIS_BOT_W - LAUNCH_MARGIN;
+	const float y1 = (float)APSIS_BOT_H - (LAUNCH_MARGIN + LAUNCH_H + 4.0f);
 
 	// 7.4c's third colour is Hull shade, the neutral grey the staging panel's part-count bars
 	// already use. Deliberately not a third signal colour: "working" is not an outcome, and the
@@ -2232,6 +3006,39 @@ static void drawConfirmPrompt(void)
 	}
 }
 
+// P16 — THE NO-COMMAND-POD REFUSAL, drawn while s_noPodNotice is counting down.
+//
+// Structurally identical to drawConfirmPrompt above, and deliberately so: same font, same
+// two-line block, same shadow-then-text order for the same no-depth-buffer reason, same
+// centring. What differs is only what it says and where it sits — see NOPOD_TEXT_MAX for
+// why this exists at all instead of reusing the amber toast bar.
+//
+// Both lines are HAZARD amber, where the confirmation splits amber and shade. The
+// confirmation is a question with two answers and the colour marks which half is the
+// decision; this is a refusal with no answer to give, so splitting it would be inventing
+// a distinction the player then has to work out the meaning of.
+static void drawNoPodNotice(void)
+{
+	static const char *const s_line[2] = {
+		"NO COMMAND POD",
+		"ADD ONE TO LAUNCH",
+	};
+	const float scale[2] = { (float)CONFIRM_Q_SCALE, (float)CONFIRM_HINT_SCALE };
+	const float y[2]     = { NOPOD_Q_Y, NOPOD_HINT_Y };
+
+	for (int i = 0; i < 2; i++) {
+		const float x = ((float)APSIS_BOT_W - textWidth(s_line[i], scale[i])) * 0.5f;
+
+		emit(textDraw(s_line[i], x + CONFIRM_SHADOW_DX, y[i] + CONFIRM_SHADOW_DY,
+		             scale[i], APSIS_BOT_H,
+		             0.024f, 0.039f, 0.078f, 0.80f,   // VOID, BRANDING.md
+		             &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+		emit(textDraw(s_line[i], x, y[i], scale[i], APSIS_BOT_H,
+		             0.941f, 0.706f, 0.161f, 1.0f,    // HAZARD, BRANDING.md
+		             &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+	}
+}
+
 // ---------------------------------------------------------------------------
 // LAUNCH (P15) drawing.
 //
@@ -2250,11 +3057,21 @@ static void drawLaunchButton(void)
 	r.w = LAUNCH_W;
 	r.h = LAUNCH_H;
 
-	emit(uiDrawRect(&r, APSIS_BOT_H, 0.024f, 0.039f, 0.078f, 0.94f,
-	                &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
-	emit(uiDrawOutline(&r, 2.0f, APSIS_BOT_H,
-	                   0.541f, 0.573f, 0.620f, 1.0f,
-	                   &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+	// P21. THE ONE ACCENTED CONTROL ON THE SCREEN. Every other button in this scene is a
+	// dark plate with a hairline, which BRANDING.md's "clean thin UI" asks for and which is
+	// right for chrome the player uses constantly. LAUNCH is not chrome — it is the thing
+	// the whole screen is for, pressed once at the end, and a primary action that looks
+	// exactly like the zoom buttons is a primary action nobody finds. It is therefore a
+	// SOLID Orbit-teal plate: the same teal BRANDING.md already names as the UI accent, so
+	// nothing new was invented, but filled rather than stroked so it reads as the button to
+	// press.
+	//
+	// The label goes VOID on that teal (see drawLaunchLabel) rather than STAR white, because
+	// white on teal at 8 px is the one combination on this screen that does not have the
+	// contrast to survive being looked at through a stylus hand.
+	emit(uiDrawButton(&r, 1.0f, 0.16f, s_penDown && s_btnHeld == BTN_LAUNCH, APSIS_BOT_H,
+	                  0.247f, 0.816f, 0.788f, 1.0f,
+	                  &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
 }
 
 // The label half — called from its own textBind'd span in editorDraw.
@@ -2269,9 +3086,14 @@ static void drawLaunchLabel(void)
 	const float cx  = (float)APSIS_BOT_W - LAUNCH_MARGIN - LAUNCH_W * 0.5f;
 	const float ty  = LAUNCH_MARGIN + (LAUNCH_H - textHeight(scale)) * 0.5f;
 
-	s_used += textDraw(label, cx - textWidth(label, scale) * 0.5f, ty,
+	// P21. VOID on the teal plate — see drawLaunchButton for why this is not STAR white.
+	// It also moves down a pixel while the button is held, which is the other half of the
+	// pressed illusion: a plate that sinks while its label stays put reads as a bug.
+	const float sink = (s_penDown && s_btnHeld == BTN_LAUNCH) ? 1.0f : 0.0f;
+
+	s_used += textDraw(label, cx - textWidth(label, scale) * 0.5f, ty + sink,
 	                   scale, APSIS_BOT_H,
-	                   0.910f, 0.941f, 1.000f, 1.0f,
+	                   0.024f, 0.039f, 0.078f, 1.0f,
 	                   &s_vbo[s_used], (int)(MAX_VERTS - s_used));
 }
 
@@ -2305,6 +3127,11 @@ static void drawGhost(void)
 	g.g = 0.816f;
 	g.b = 0.788f;
 	g.a = 0.75f;
+	// P18. `g` is a bare local, so every field has to be written or the flip is whatever was
+	// on the stack. A part being MOVED keeps the flip it already has — the ghost is a preview
+	// of that part, not of a fresh one — and a part just picked out of the browser has none,
+	// because editorAttach and editorPlaceFirst both clear the bit on construction.
+	g.flip = (s_dragSlot >= 0) ? s_craft.part[s_dragSlot].flip : 0;
 
 	s_ghostVerts = partDrawBuild(&g, 1, canvasDrawOrigin(), 0.0f, &s_cam,
 	                             APSIS_BOT_W, APSIS_BOT_H,
@@ -2446,9 +3273,93 @@ static void drawBrowserLabels(void)
 		// See LABEL_BAND_H for why there is no ellipsis and why that is stated here
 		// instead of apologised for.
 		const float budget = cell.w - LABEL_TEXT_PAD * 2.0f;
+		const int   full   = len;
 		while (len > 0 && textWidth(name, 1) > budget)
 			name[--len] = '\0';
 
+		// P24, wave 7 — AND THEN BACK TO THE LAST WHOLE WORD. The glyph rule above is
+		// still the mechanism; this only chooses a better place to stop.
+		//
+		// An emulator pass photographed three tiles in the FUEL category reading
+		// "SMALL TAN", "MEDIUM TA" and "LARGE TAN". Every one of those is the rule
+		// working exactly as written — and every one of them reads as a rendering bug
+		// to the person holding the console, which is the opposite of what a label is
+		// for. steve has called clipped text a defect in his own words about another
+		// screen, so a cut that lands mid-word is not a neutral outcome here.
+		//
+		// Cutting back to the last space turns "SMALL TAN" into "SMALL", which reads as
+		// a deliberate short name rather than as a broken long one. The dropped word
+		// costs nothing a player needs: the category tab already says FUEL, and the size
+		// line drawn a few lines below still gives the number that actually distinguishes
+		// one tank from another.
+		//
+		// Three conditions, all of them necessary. `len < full` means the glyph rule
+		// really did cut something — an untruncated label is left alone, so "SLIM TANK"
+		// and every other name that fits is untouched. The space must not be at index 0,
+		// or a first word too wide for the tile would take the whole label to empty and
+		// print nothing at all, which is strictly worse than a clipped word. And a name
+		// with no space in the part that survived (a single long word) keeps the glyph
+		// cut, because there is no better stopping point to find.
+		if (len < full) {
+			int w = len;
+			while (w > 0 && name[w - 1] != ' ')
+				w--;
+			if (w > 1)
+				name[len = w - 1] = '\0';   // drop the space itself, not just the tail
+		}
+
+		// P24 addendum — TWO "PROBE" TILES, and the sweep it triggered. An emulator pass on
+		// the COMMAND tab showed probe_core and probe_core_large both rendering "PROBE": the
+		// two labels share their first 9 uppercased glyphs ("PROBE COR"), so the glyph budget
+		// above cuts them identically before the word rule ever runs, and the word rule then
+		// backs BOTH off to the same word. Ordinarily the SIZE line below rescues a case like
+		// this — SLIM TANK S/M/L and SOLAR PANEL/ARRAY all collide on their first word too,
+		// but survive because a whole-metre size ("1X1"/"1X2"/"1X3", "2X1"/"4X1") still
+		// prints under it. probe_core and probe_core_large both have a 0.5 m height, which is
+		// not a whole metre, so THEIR size line never draws — nothing was left to tell the
+		// tiles apart. A full 48-part sweep (see the code-vault log for the run) found the
+		// exact same failure on docking_port / docking_port_large ("DOCKING"/"DOCKING", same
+		// 0.5 m height), and three MILDER cases where the pair still collides on its first
+		// word but at least one side keeps a size line (Small Chute/Small Legs on "SMALL",
+		// Large Chute/Large Legs on "LARGE", Battery/Battery Bank on "BATTERY") — left alone
+		// here because they are not indistinguishable, matching the accepted SLIM/SOLAR
+		// pattern, and steve did not ask for those to change.
+		//
+		// REVISED, same wave: those three milder cases were fixed after all. The reason given
+		// for leaving them was that a size line makes the pair legible, and it does — but
+		// "SMALL" above "2X1" beside "SMALL" above nothing is legible in the sense that a
+		// player CAN work it out, not in the sense that a shipped game reads as finished,
+		// which is the bar being aimed at. The renames put the NOUN first and let the size line
+		// carry the size, which is what it is already for: CHUTE / BIG CHUTE / LEGS / BIG LEGS,
+		// and BATTERY / BATT BANK. docking_port was then renamed on BOTH sides for a related
+		// reason — the first fix called the large one "Collar", which cleared the budget by
+		// discarding the one word a player scans the grid for. Someone hunting for a docking
+		// port does not look under C. It is now "Dock Port" and "Dock Ring", 9 glyphs each,
+		// neither truncated.
+		//
+		// SLIM (three tanks) and SOLAR (two panels) are deliberately STILL first-word
+		// collisions, and they are the case where that is right: size is the only thing that
+		// differs between those parts, so "1X1"/"1X2"/"1X3" under a shared "SLIM" is the
+		// honest presentation rather than an invented adjective. Both were also photographed
+		// rendering correctly in an earlier emulator pass, so changing them would trade a
+		// verified layout for an unverified one.
+		//
+		// The rule is machine-checked now rather than reasoned about: scratchpad/tile_labels.py
+		// replays this exact function — glyph cut, then the word snap, then the size line —
+		// over all 48 parts and exits non-zero if any two in one category render an identical
+		// label AND size. It was proven to go red on a synthetic same-label/same-size pair
+		// before being trusted on the real table.
+		//
+		// FIXED IN DATA, NOT HERE: this glyph rule cannot be made to show "Probe Core" and
+		// "Probe Core L" as different strings without either widening GRID_CELL (a layout
+		// change with its own ripple, rejected) or making this function aware of sibling
+		// labels in the same category (a real behaviour change, not a truncation-rule fix).
+		// The only two exact collisions were both an already-long first word plus a bare
+		// suffix letter — the one naming pattern none of this file's OTHER _large siblings
+		// use (Battery Bank, Solar Array, Heavy Capsule all pick a different second word
+		// instead) — so data/parts.txt renamed just those two labels: "Probe Core L" ->
+		// "Probe Bus" and "Docking Port L" -> "Collar", both short enough to clear the
+		// 9-glyph budget with no truncation at all. See their comments in data/parts.txt.
 		if (len > 0) {
 			const float lx = cell.x + (cell.w - textWidth(name, 1)) * 0.5f;
 			emit(textDraw(name, lx, cell.y + cell.h - LABEL_BAND_H,
@@ -2562,13 +3473,24 @@ void editorDraw(void)
 			for (int i = 0; i < SELMENU_COUNT; i++) {
 				UiRect r = { SELMENU_X, SELMENU_TOP + SELMENU_STEP * (float)i,
 				             SELMENU_W, SELMENU_H };
-				emit(uiDrawRect(&r, APSIS_BOT_H, 0.024f, 0.039f, 0.078f, 0.94f,
-				                &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
-				emit(uiDrawOutline(&r, 2.0f, APSIS_BOT_H,
-				                   i == s_menuSel ? 0.941f : 0.541f,
-				                   i == s_menuSel ? 0.706f : 0.573f,
-				                   i == s_menuSel ? 0.161f : 0.620f, 1.0f,
-				                   &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+				// P21. A RAISED PLATE UNDER THE HAIRLINE, not instead of it. The bevel is
+				// what makes the row look like something to press; the outline is what says
+				// WHICH row the D-pad is on, and amber-on-selected is a language this scene
+				// already speaks. Doing the bevel with the highlight colour instead would
+				// have merged the two into one signal, and then a row could not be both
+				// pressable and unselected.
+				//
+				// The fill is lifted off VOID to 0.09/0.11/0.15 because a bevel derived from
+				// near-black has nothing to be derived FROM: the highlight lands at 0.09 and
+				// the shadow clamps at zero, so the plate reads flat no matter what the
+				// bevel amount is. This is the smallest lift that gives both edges room.
+				emit(uiDrawButton(&r, 2.0f, 0.09f, false, APSIS_BOT_H,
+				                  0.090f, 0.110f, 0.150f, 0.94f,
+				                  &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
+				if (i == s_menuSel)
+					emit(uiDrawOutline(&r, 2.0f, APSIS_BOT_H,
+					                   0.941f, 0.706f, 0.161f, 1.0f,
+					                   &s_vbo[s_used], (int)(MAX_VERTS - s_used)));
 			}
 			const unsigned mCount = s_used - mFirst;
 			C3D_DrawArrays(GPU_TRIANGLES, mFirst, mCount);
@@ -2678,6 +3600,21 @@ void editorDraw(void)
 				textBind();
 				C3D_DrawArrays(GPU_TRIANGLES, confirmFirst, confirmCount);
 				metricsCountDraw(confirmCount, APSIS_BOT_W * APSIS_BOT_H);
+			}
+		}
+
+		// P16. THE NO-COMMAND-POD REFUSAL — its own span for the same reason the
+		// confirmation above has one, and a SEPARATE one from it because the two can
+		// legitimately be on screen together (arm the overwrite prompt with L, then tap
+		// LAUNCH) and one span cannot be bound twice.
+		if (s_noPodNotice > 0) {
+			const unsigned noPodFirst = s_used;
+			drawNoPodNotice();
+			const unsigned noPodCount = s_used - noPodFirst;
+			if (noPodCount > 0) {
+				textBind();
+				C3D_DrawArrays(GPU_TRIANGLES, noPodFirst, noPodCount);
+				metricsCountDraw(noPodCount, APSIS_BOT_W * APSIS_BOT_H);
 			}
 		}
 

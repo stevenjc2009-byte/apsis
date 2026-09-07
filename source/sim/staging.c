@@ -74,6 +74,25 @@ int stagingSplitAt(Craft *c, int slot)
 		if (c->part[i].group >= next)
 			next = c->part[i].group + 1;
 
+	// P24 — THE CEILING, which this was the only id-minting site to be missing.
+	// sim/placement.c guards it twice and sim/craftfile.c guards it on load; craftfile.c's
+	// own comment even lists the sites that guard it, and does not list this one.
+	//
+	// Ids are never recycled (staging.h says so deliberately), so the eighth separation of a
+	// flight computes 8 whether or not the earlier boosters have been evicted. Nothing
+	// crashed on that, which is why it was invisible: scene/world.c builds bodies with
+	// `for (g = 1; g < CRAFT_GROUP_MAX)`, so the subtree simply moved into an id no body is
+	// ever built for. A stage the player watched fire and then never saw again — drawn by
+	// nothing, simulated by nothing, reported nowhere.
+	//
+	// A refusal rather than a clamp: both callers in scene/world.c already treat a negative
+	// return as "this separation does not happen" and put the part groups back, so the player
+	// gets a decoupler that does nothing on a rocket that is still whole. Clamping to
+	// CRAFT_GROUP_MAX-1 would instead weld the new stage to whatever is already flying under
+	// that id, across whatever distance is between them.
+	if (next >= CRAFT_GROUP_MAX)
+		return -1;
+
 	// Only the parts still in THIS group. See craft.h on why the unfiltered version reaches
 	// down past a stage that separated earlier and takes that too.
 	craftGroupAssignSubtreeFrom(c, slot, group, next);

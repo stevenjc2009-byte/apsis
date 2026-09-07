@@ -24,6 +24,8 @@
 
 #pragma once
 
+#include <stdbool.h>
+
 #include "gfx/vertex.h"
 #include "sim/uilayout.h"
 
@@ -53,5 +55,30 @@ int uiDrawOutline(const UiRect *r, float thick, int screen_h,
 // part resized in data/parts.txt is drawn correctly here without anything being
 // restated.
 int uiDrawSprite(const UiRect *r, float pad, int sprite, int screen_h,
+                 float cr, float cg, float cb, float ca,
+                 Vertex *out, int max);
+
+// P21. A BUTTON THAT LOOKS PRESSABLE: the fill, plus a light edge along two sides and a
+// dark edge along the other two, so the plate reads as standing slightly proud of the
+// panel. `pressed` swaps which two sides get which, which is the whole illusion — a
+// released button is lit from the top left and a held one is lit from the bottom right,
+// and the eye reads the second as sunk. 30 vertices (one fill plus four bars).
+//
+// WHY THIS IS A PRIMITIVE AND NOT uiDrawRect + uiDrawOutline AT THE CALL SITE. An outline
+// is ONE colour on all four sides; a bevel is two, and which two depends on a state the
+// caller is tracking. Written out at each button that wants it, that is four near-identical
+// blocks per button and a guarantee that the light will end up coming from a different
+// direction in different corners of the same screen — which is exactly the thing that makes
+// a UI look homemade.
+//
+// THE EDGE COLOURS ARE DERIVED, NOT PASSED. They are the fill lightened and darkened by a
+// fixed amount, so every button in the project is lit by the same lamp no matter what colour
+// its owner chose, and a new button cannot get it subtly wrong. `bevel` is that amount, in
+// the 0..1 colour space — 0.18 is the value the editor uses and reads as a raised plate
+// without looking like a bezel from 1995.
+//
+// The bevel is drawn INSIDE the rect (uiDrawOutline's rule and for the same reason), so a
+// button flush against a panel edge cannot spill over it.
+int uiDrawButton(const UiRect *r, float thick, float bevel, bool pressed, int screen_h,
                  float cr, float cg, float cb, float ca,
                  Vertex *out, int max);

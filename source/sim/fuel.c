@@ -97,7 +97,10 @@ float craftFuelDensity(const Craft *c, const CraftFuel *f, int slot)
 
 	const Part *p    = &c->table->part[c->part[slot].part];
 	const float area = craftHullArea(p->hull, p->hull_count);
-	if (area <= 0.0f)
+	// P24, wave 7. Consistency with the guard above: `area <= 0.0f` is false for a NaN area.
+	// Reachability is low — hull geometry comes from the static data/parts.txt, not runtime
+	// input — so this is a consistency fix rather than a proven bug.
+	if (!(area > 0.0f))
 		return 0.0f;
 
 	return craftPartMassNow(c, f, slot) / area;
@@ -110,7 +113,16 @@ float craftFuelBurn(CraftFuel *f, const Craft *c, float kg)
 
 float craftGroupFuelBurn(CraftFuel *f, const Craft *c, int group, float kg)
 {
-	if (kg <= 0.0f)
+	// P24, wave 7. `kg <= 0.0f` is false for a NaN kg — every comparison against NaN is
+	// false — so a NaN burn request used to pass straight through to `frac = kg / total`
+	// below, which comes out NaN, and the per-tank loop then wrote NaN into EVERY tank in
+	// the group. Unlike heat, a poisoned tank never recovers: CraftFuel is per-flight state
+	// that lives on the CraftBody for the whole flight, so craftFuelRemaining, craftMassNow
+	// and craftFuelFraction would return NaN for the rest of that flight. `!(kg > 0.0f)`
+	// catches NaN the same way it rejects zero and negative, in one comparison — see
+	// sim/electric.c's craftGroupChargeMove, "SHAPED EXACTLY LIKE sim/fuel.h ON PURPOSE",
+	// which guards its own untrusted request the same way.
+	if (!(kg > 0.0f))
 		return 0.0f;
 
 	const float total = craftGroupFuelRemaining(f, c, group);
@@ -169,8 +181,13 @@ float craftMassFlow(const Craft *c, float throttle)
 
 float craftGroupMassFlow(const Craft *c, int group, float throttle)
 {
-	if (throttle < 0.0f) throttle = 0.0f;
-	if (throttle > 1.0f) throttle = 1.0f;
+	// P24, wave 7. Same NaN gap as engine.c's clamp01, and independently reachable: this
+	// function keeps its own copy of the clamp rather than sharing engine.c's, so fixing one
+	// does not fix the other. `throttle < 0.0f` / `> 1.0f` are both false for a NaN
+	// throttle, which would otherwise multiply straight into `m` below. Flipped the same
+	// way, landing a NaN on 0; every finite in-range throttle clamps exactly as before.
+	if (!(throttle > 0.0f)) throttle = 0.0f;
+	if (!(throttle < 1.0f)) throttle = 1.0f;
 
 	float m = 0.0f;
 	for (int i = 0; i < c->count; i++)

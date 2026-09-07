@@ -4,8 +4,6 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#include <3ds.h>
-
 #include "scene/slots.h"
 
 // See the header: ~46 KB does not go on a 32 KB stack. Save and load never overlap (the async
@@ -34,12 +32,27 @@ static void slotPath(char *out, size_t len)
 
 static bool ioWrite(int len)
 {
-	char path[64];
+	// P24 — WRITE ASIDE, THEN SWAP. The old shape opened the live slot with "wb", which
+	// truncates it to zero bytes BEFORE a single byte of the new save has been written. Every
+	// check after that was honest and every one of them was too late: a card that fills up or
+	// is pulled halfway through the fwrite left the player with a half file where their
+	// world used to be, worldStoreLoad's own truncation test rejected it on the next boot,
+	// and world.c fell back to a fresh world. A long flight, its mission log and its tallies,
+	// gone — with the failure correctly reported and nothing left to report it about.
+	//
+	// So the bytes go to a temporary beside the slot and the live file is only touched once
+	// they are all down and fclose has agreed. The window in which neither file is the good
+	// one shrinks from the length of a 46 KB write to the gap between two directory
+	// operations. The pattern is not new here: scene/slots.c:156 already moves the legacy
+	// saves across with rename for the same "same filesystem, so this is a move" reason.
+	char path[64], tmp[72];
 	slotPath(path, sizeof path);
-	FILE *f = fopen(path, "wb");
+	snprintf(tmp, sizeof tmp, "%s.tmp", path);
+
+	FILE *f = fopen(tmp, "wb");
 	if (!f) {
 		slotsEnsureDir(slotsActive());   // full parent chain, not just sdmc:/apsis
-		f = fopen(path, "wb");
+		f = fopen(tmp, "wb");
 		if (!f)
 			return false;
 	}
@@ -50,7 +63,33 @@ static bool ioWrite(int len)
 	// world file that is 90% written is one that loads. Checked, not assumed.
 	const bool closed = (fclose(f) == 0);
 
-	return closed && got == (size_t)len;
+	if (!closed || got != (size_t)len) {
+		remove(tmp);       // leave no half file behind to be mistaken for a save later
+		return false;      // and the previous save is still exactly where it was
+	}
+
+	// P24, wave 6 — THE MOVE IS TRIED FIRST, AND THE OLD FILE IS ONLY DESTROYED IF THE MOVE
+	// SAYS IT IS IN THE WAY. This used to `remove(path)` unconditionally and then rename, so
+	// there was a window in which the player's previous world was already gone and the new
+	// one was still under its temporary name: any rename failure in that window — a card
+	// pulled, a full directory, a read-only volume — lost BOTH halves of the save, and the
+	// comment two lines above promising "the previous save is still exactly where it was"
+	// stopped being true the moment control reached here.
+	//
+	// FAT's rename refuses to overwrite an existing file, which is the entire reason the
+	// remove was there in the first place; doing it second means it only ever runs when
+	// there really is something to displace. The retry then either succeeds or leaves the
+	// completed temporary file on the card, which is a far better failure than an empty
+	// slot. remove() stays unchecked for its original reason: a missing slot is the normal
+	// first-save case, and what matters is what the SECOND rename returns.
+	if (rename(tmp, path) != 0) {
+		remove(path);
+		if (rename(tmp, path) != 0) {
+			remove(tmp);
+			return false;
+		}
+	}
+	return true;
 }
 
 // The slot into s_buf. `*out_len` is only meaningful on true.
@@ -121,101 +160,22 @@ void worldStoreDelete(void)
 	remove(path);
 }
 
-// ---------------------------------------------------------------------------
-// 8.6 — saving on a worker thread
-// ---------------------------------------------------------------------------
-//
-// One thread, created per save and reaped by the poll — craftstore.c's reasoning for not parking
-// a persistent worker on an event applies unchanged: "a thread exists" and "a save is in flight"
-// staying the same fact is worth more than the ~0.1 ms threadCreate a persistent worker would
-// save.
-//
-// PRIORITY is derived from the calling thread, one step LOWER, for craftstore.c's reason: the
-// worker must never preempt the frame, only use the idle time the main thread already spends
-// blocked in gspWaitForVBlank.
-//
-// CORE is -2, the default appcore, for craftstore.c's reason: nothing here is worth an
-// APT_SetAppCpuTimeLimit dependency.
-//
-// SYNCHRONISATION is the same flag-then-blocking-join as craftstore.c, and for the same reason —
-// see scene/craftstore.c's 7.4c comment for the device measurement showing why a zero-timeout
-// "is it done yet" join reaps the wrong operation and reads results a save hasn't written yet.
-// `s_done` is volatile and the worker raises it behind a `__dsb()` so the results are visible
-// before the flag is.
-
-#define IO_THREAD_STACK 8192   // stdio's FILE machinery, with room; freed with the thread
-
-static Thread        s_thread;
-static int           s_writeLen;   // main -> worker, set before threadCreate
-static bool          s_result;     // worker -> main, read only once s_done is up
-static volatile bool s_done;       // worker -> main, the one flag poll is allowed to test
-
-static void ioEntry(void *arg)
+bool worldStorePreserveUnusable(void)
 {
-	(void)arg;
-	s_result = ioWrite(s_writeLen);
-	// LAST. The barrier is what makes the flag mean anything: without it the store to s_done may
-	// land before the store to s_result, and poll could read the flag it was waiting for next to
-	// a result it was not.
-	__dsb();
-	s_done = true;
-}
+	// See the header for the bug. The shape here is ioWrite's and slots.c's, third instance of
+	// it in this tree: TRY THE MOVE FIRST, and only clear the destination if the move says it is
+	// in the way. FAT's rename refuses to overwrite, so an existing world.sav.bad from an
+	// earlier failure is the one thing that can legitimately block this — clearing it second
+	// means the remove only ever runs when there really is something to displace, and a rename
+	// that fails for any other reason (card pulled, read-only volume) leaves BOTH files alone
+	// instead of destroying the destination on the way to not writing it.
+	char path[64], bad[72];
+	slotPath(path, sizeof path);
+	snprintf(bad, sizeof bad, "%s.bad", path);
 
-bool worldStoreBeginSave(const WorldSave *w, const Craft *c)
-{
-	if (s_thread)
-		return false;
+	if (rename(path, bad) == 0)
+		return true;
 
-	// Serialised HERE and not on the worker: the flight loop keeps mutating the world and the
-	// craft the instant this returns, and a worker reading either mid-mutation would save a
-	// world that never existed on any single frame — same reasoning as craftStoreBeginSave.
-	const int n = worldSaveWrite(w, c, s_buf, sizeof s_buf);
-	if (n <= 0)
-		return false;
-
-	s_writeLen = n;
-
-	s32 prio = 0x30;
-	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-	prio += 1;
-	if (prio > 0x3F)
-		prio = 0x3F;
-
-	s_result = false;
-	s_done   = false;
-	__dsb();      // s_done must be down before the thread that raises it can exist
-	s_thread = threadCreate(ioEntry, NULL, IO_THREAD_STACK, prio, -2, false);
-	return s_thread != NULL;
-}
-
-WorldStoreResult worldStorePoll(void)
-{
-	if (!s_thread)
-		return WORLDSTORE_IDLE;
-
-	// The flag, not the join, is the test — see the block above for the measurement that says
-	// why. Once it is up the join has nothing left to wait for, so blocking on it costs a
-	// context switch and not a frame.
-	if (!s_done)
-		return WORLDSTORE_IDLE;
-
-	threadJoin(s_thread, U64_MAX);
-	threadFree(s_thread);
-	s_thread = NULL;
-
-	return s_result ? WORLDSTORE_OK : WORLDSTORE_FAILED;
-}
-
-bool worldStoreBusy(void)
-{
-	return s_thread != NULL;
-}
-
-void worldStoreWait(void)
-{
-	if (!s_thread)
-		return;
-	threadJoin(s_thread, U64_MAX);
-	threadFree(s_thread);
-	s_thread = NULL;
+	remove(bad);
+	return rename(path, bad) == 0;
 }

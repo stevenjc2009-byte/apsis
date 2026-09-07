@@ -55,8 +55,19 @@
 // The format tag and version, written as the first line and checked on the way back in. It
 // is a version rather than a magic number alone because the first thing that will happen to
 // this format is a field being added to it.
+//
+// And that is exactly what happened. VERSION 2 (P18) appends a seventh field to each part
+// row — the flip bit, sim/craft.h — so a row is now:
+//
+//     part <id> <parent> <x> <y> <rot> <group> <stage_link> <flip>
+//
+// Version 1 rows are still READ, with flip taken as 0, which is what every part in every
+// version 1 craft was. They are never written again: the first save after this build
+// upgrades the file. An OLDER build handed a version 2 file refuses it by name rather than
+// dropping the field, which is the behaviour version 1 already had and the reason the
+// number is here at all.
 #define CRAFTFILE_MAGIC   "apsis-craft"
-#define CRAFTFILE_VERSION 1
+#define CRAFTFILE_VERSION 2
 
 // The biggest a serialised craft can be: CRAFT_PART_MAX parts at 128 bytes a line, plus the
 // header, plus the terminating NUL. A line is "part " + a 24-byte id + a parent + four numbers

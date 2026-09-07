@@ -35,13 +35,54 @@
 // 128 px. ATLAS_COLS is now a constant rather than ATLAS_W / ATLAS_CELL for that reason
 // — deriving it would have silently relaid every cell when the width changed, and the V
 // convention below was measured against the old layout.
-#define ATLAS_W    512
+// AND WHY IT GREW AGAIN (Phase 16, 2026-08-23)
+//
+// 512 x 256 laid out as 128 cells + 128 parts + 256 star tile, and the parts strip was
+// FULL: fourteen sprites at 16 texels/metre packed into 232 of its 256 rows, and
+// tools/gen_atlas.py's packer already said so out loud ("the parts region is full —
+// atlas.h needs a bigger one"). steve asked for command pods, fins, structural pieces,
+// separators, more nose cones, more tank sizes and bigger AND smaller engines; that is
+// roughly another 60,000 texels and there was room for 3,000.
+//
+// The width doubled rather than the height, because the PICA200 wants power-of-two
+// dimensions and doubling either costs exactly the same 512 KB of VRAM (1 MB total,
+// against the Old 3DS's 6 MB, of which the four framebuffers hold about 1.3 MB). Width
+// won because ATLAS_H is the divisor in every V calculation in this file: growing it
+// would have moved the cells' and the star tile's V coordinates, and the star tile's
+// 1:1 texel-to-pixel mapping is the one thing in here that cannot absorb a rescale.
+// Growing W moves only U, which is recomputed from ATLAS_W everywhere.
+//
+// AND THE RESERVE WAS SPENT (P18, 2026-08-24)
+//
+// 384 lasted one phase. It reached 87.5% full, and steve's overnight brief asks for the
+// whole tank matrix (small/medium/large at every width), structural blocks, command-pod
+// variants, probe cores, batteries, solar panels, RTGs, docking ports, drogue chutes and
+// more engines on top of that. So the strip that was "deliberately left" at 768..1024 is
+// now doing the job it was left for — the star tile slid right into it and the parts region
+// grew into the 256 texels the tile vacated.
+//
+// Sliding the tile rather than shrinking or re-laying it is the whole trick: it is drawn at
+// 1:1 texel-to-pixel and that is the one mapping in this atlas that cannot absorb a
+// rescale, but its X is a pure U offset every consumer recomputes from ATLAS_W, and 768 is
+// as texel-aligned as 512 was. The seam behaviour described further down is unchanged.
+//
+// The layout is now, left to right:
+//     0 .. 128     the Phase 1 spike's 32 px synthetic cells (UNMOVED — their numbers
+//                  are the H1 benchmark)
+//   128 .. 768     the parts region, 640 wide (was 384, was 128)
+//   768 .. 1024    the star tile (moved right from 512; it is the same 256 x 256 tile)
+//
+// There is no reserve left. The next part family needs a TALLER atlas, and ATLAS_H is the
+// divisor in every V calculation in this file — including the star tile's — so that is a
+// real piece of work rather than a constant change. tools/gen_atlas.py's packer stops with
+// a message when the region fills, so the failure is loud.
+#define ATLAS_W    1024
 #define ATLAS_H    256
 #define ATLAS_CELL 32
 #define ATLAS_COLS 4
 
-// The star tile: the right-hand 256 x 256 square. See source/sim/starfield.h.
-#define ATLAS_STAR_X 256
+// The star tile: a 256 x 256 square. See source/sim/starfield.h.
+#define ATLAS_STAR_X 768
 #define ATLAS_STAR_Y 0
 
 // Cell indices, row-major from the top-left.

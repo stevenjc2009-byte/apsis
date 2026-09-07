@@ -153,4 +153,113 @@ void test_plume(void)
 	// of sim/plume.h into sim/viewport.h so parts could share it, and the tests went with
 	// it to tests/test_viewport.c. A test left behind testing a wrapper is a test that
 	// stops noticing when the thing it wrapped changes.
+
+	// ---- P20: the flame, not just the flare -------------------------------------------
+	// steve, 2026-08-24: *"a proper redo of flame for the engine"*. plumeShape is still the
+	// law; plumeFlameShape is three copies of it — the flare, a white-hot core inside it, and
+	// shock diamonds that only exist in air. The assertions below are about the RELATIONSHIPS
+	// between those three, because that is what a picture can be wrong about: a core that
+	// outgrew its flare, a diamond that popped into existence at a threshold, a flicker that
+	// grew without bound. None of those is visible in a single screenshot.
+
+	printf("\n-- engine flames (P20) --\n");
+
+	// The two culls still fire, and they fire FIRST — nothing downstream of an invisible
+	// flare may be visible either, or a shut-down engine draws a white core in mid-air.
+	{
+		const PlumeFlame f = plumeFlameShape(NOZZLE, 0.0f, 1.0f, 0.0f, 0.0f);
+		CHECK_TRUE("a shut-down engine has no flare", !f.outer.visible);
+		CHECK_TRUE("...and no core", !f.core.visible);
+		CHECK_TRUE("...and no shock diamonds", f.disk_count == 0);
+	}
+	CHECK_TRUE("a part with no nozzle has no flame",
+	           !plumeFlameShape(0.0f, 1.0f, 1.0f, 0.0f, 0.0f).outer.visible);
+
+	// The core is a scaled copy and can never escape its own flare. Walked across the whole
+	// throttle x density square rather than sampled: the failure this guards against is
+	// exactly the one that only appears at a corner of that square.
+	{
+		bool ok = true;
+		for (int ti = 1; ti <= 20 && ok; ti++) {
+			for (int di = 0; di <= 20 && ok; di++) {
+				const PlumeFlame f = plumeFlameShape(NOZZLE, (float)ti / 20.0f,
+				                                     (float)di / 20.0f, 0.13f * (float)ti, 0.0f);
+				if (!f.outer.visible)
+					continue;
+				if (!(f.core.visible && f.core.length < f.outer.length
+				                     && f.core.width  < f.outer.width
+				                     && f.core.alpha  <= f.outer.alpha))
+					ok = false;
+			}
+		}
+		CHECK_TRUE("the core is always inside its own flare", ok);
+	}
+
+	// Shock diamonds need BOTH air and mass flow, and each gate has to fade rather than
+	// switch — a diamond that appeared at full alpha the instant the density crossed 0.30
+	// would pop, and popping is the thing a threshold always does if nobody checks.
+	CHECK_TRUE("no shock diamonds in vacuum",
+	           plumeFlameShape(NOZZLE, 1.0f, 0.0f, 0.0f, 0.0f).disk_count == 0);
+	CHECK_TRUE("none at the density threshold itself",
+	           plumeFlameShape(NOZZLE, 1.0f, PLUME_DISK_DENSITY, 0.0f, 0.0f).disk_count == 0);
+	CHECK_TRUE("none at a throttle below the flow threshold",
+	           plumeFlameShape(NOZZLE, PLUME_DISK_THROTTLE, 1.0f, 0.0f, 0.0f).disk_count == 0);
+	CHECK_TRUE("but there are some at sea level at full throttle",
+	           plumeFlameShape(NOZZLE, 1.0f, 1.0f, 0.0f, 0.0f).disk_count == PLUME_DISK_COUNT);
+	{
+		// Just past the density gate the alpha must be near zero, and at sea level it must be
+		// a real brightness. That pair is what "fades in" means as a number.
+		const PlumeFlame lo = plumeFlameShape(NOZZLE, 1.0f, PLUME_DISK_DENSITY + 0.01f,
+		                                      0.0f, 0.0f);
+		const PlumeFlame hi = plumeFlameShape(NOZZLE, 1.0f, 1.0f, 0.0f, 0.0f);
+		CHECK_TRUE("a diamond fades in from nothing", lo.disk.alpha < 0.05f);
+		CHECK_TRUE("...and reaches full brightness in thick air", hi.disk.alpha > 0.5f);
+		CHECK_TRUE("...and is never brighter than the flare it sits in",
+		           hi.disk.alpha <= hi.outer.alpha);
+	}
+
+	// The diamonds are stamped at fractions of the FLARE's length, so they must all land
+	// inside it — a node past the tip is a bright blob floating below the rocket.
+	{
+		const PlumeFlame f = plumeFlameShape(NOZZLE, 1.0f, 1.0f, 0.0f, 0.0f);
+		const float last = f.disk_at + f.disk_step * (float)(f.disk_count - 1);
+		CHECK_TRUE("the first shock diamond is below the nozzle", f.disk_at > 0.0f);
+		CHECK_TRUE("...and the last is still inside the flame", last < 1.0f);
+	}
+
+	// The flicker. Bounded, non-constant, and AREA-preserving to within a few percent — the
+	// last one is what makes it read as combustion rather than as the throttle moving, and it
+	// is the property a careless `length *= k` with no matching width term would break.
+	{
+		float lo = 1e9f, hi = -1e9f, area_lo = 1e9f, area_hi = -1e9f;
+		for (int i = 0; i < 400; i++) {
+			const PlumeFlame f = plumeFlameShape(NOZZLE, 1.0f, 1.0f, (float)i * 0.011f, 0.0f);
+			const float len  = f.outer.length;
+			const float area = f.outer.length * f.outer.width;
+			if (len < lo) lo = len;
+			if (len > hi) hi = len;
+			if (area < area_lo) area_lo = area;
+			if (area > area_hi) area_hi = area;
+		}
+		// The nominal sea-level full-throttle length is 4.0 m; the flicker is +-9% at worst.
+		CHECK_TRUE("the flame actually breathes", hi - lo > 0.1f);
+		CHECK_TRUE("...but never doubles", hi < 4.0f * 1.15f);
+		CHECK_TRUE("...and never collapses", lo > 4.0f * 0.85f);
+		CHECK_TRUE("...and the lit area barely moves", (area_hi - area_lo) / area_hi < 0.02f);
+	}
+
+	// Two engines on the same craft must not breathe in lockstep — that is the whole reason
+	// plumeDrawBuild passes an index-derived phase. Same time, different phase, different size.
+	{
+		const PlumeFlame a = plumeFlameShape(NOZZLE, 1.0f, 1.0f, 3.0f, 0.0f);
+		const PlumeFlame b = plumeFlameShape(NOZZLE, 1.0f, 1.0f, 3.0f, 0.37f);
+		CHECK_TRUE("engines flicker out of step with each other",
+		           fabsf(a.outer.length - b.outer.length) > 1e-3f);
+	}
+
+	// A constant clock gives a steady flame. This is the property that lets a screenshot
+	// comparison in tools/ mean anything at all, and it is free to assert.
+	CHECK_NEAR_F("a frozen clock gives a frozen flame",
+	             plumeFlameShape(NOZZLE, 1.0f, 1.0f, 7.0f, 0.0f).outer.length,
+	             plumeFlameShape(NOZZLE, 1.0f, 1.0f, 7.0f, 0.0f).outer.length, 0.0f);
 }

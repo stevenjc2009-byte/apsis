@@ -354,6 +354,28 @@ void test_node(void)
 		             wrapPi(nu_actual - nu_target), 0.0, 1e-9);
 	}
 
+	printf("\n-- node: nodeTimeAtTrue refuses a period jump that overflows (P24) --\n");
+	{
+		// Every INPUT to nodeTimeAtTrue is finite here, and the function still used to
+		// hand back an infinity. The whole-period jump computes k = ceil((after - t) /
+		// period) and then t += k * period; with t0 near the bottom of the double range
+		// and `after` near the top, the SUBTRACTION `after - t` is what overflows, k
+		// comes out infinite, and t follows. The `while (t < after)` mop-up then does
+		// nothing, because infinity is not less than anything, and the infinity leaves
+		// through *out_t with the function returning true — a manoeuvre node scheduled
+		// at the end of time that the caller has no reason to distrust.
+		//
+		// t0 is the reachable half of that: it is a simulation timestamp, and the sim
+		// clock is a double the player moves under time warp.
+		const Orbit o_far = { .mu = MU, .a = A_ECC, .e = E_ECC, .argp = ARGP_ECC,
+		                       .t0 = -1.0e308, .dir = 1 };
+
+		double t = -1.0;
+		const bool ok = nodeTimeAtTrue(&o_far, 1.234, 1.0e308, &t);
+		CHECK_TRUE("an overflowing period jump is refused rather than returned",
+		           !ok || isfinite(t));
+	}
+
 	printf("\n-- node: nodeTimeAtTrue on a hyperbolic orbit --\n");
 	{
 		const Orbit o_hyp = { .mu = MU, .a = -1.0e7, .e = 1.5, .argp = 0.0, .t0 = 0.0, .dir = 1 };

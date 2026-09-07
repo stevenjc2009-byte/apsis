@@ -2,6 +2,8 @@
 
 #include "phys/b2c.h"
 
+#include <new>
+
 #include <box2d/box2d.h>
 
 // The handles are never dereferenced on the C side, so casting straight across is
@@ -15,7 +17,18 @@ extern "C" {
 
 b2cWorld *b2cWorldCreate(float gravityX, float gravityY)
 {
-	return reinterpret_cast<b2cWorld *>(new b2World(b2Vec2(gravityX, gravityY)));
+	// P24, wave 7. NON-THROWING ALLOCATION. Plain `new` throws std::bad_alloc on failure, and
+	// every caller of this function is C, built with no exception model at all — every one of
+	// them is `extern "C"`, and an exception unwinding out of an extern "C" boundary is
+	// undefined behaviour, which on devkitARM is almost certainly a hard abort with no
+	// diagnostic. `std::nothrow` turns allocation failure into an ordinary NULL return, which
+	// is a value both callers in craftbody.c already handle: craftBodyInit and craftBodySplit
+	// each check `!cb->world` / `!dst->world` and return false rather than touch it. On a
+	// console with 64 MB of FCRAM shared with the whole system, and every stage separation,
+	// docking split and free-placed island allocating a fresh b2World, this is not a
+	// hypothetical worth leaving unhandled.
+	b2World *w = new (std::nothrow) b2World(b2Vec2(gravityX, gravityY));
+	return reinterpret_cast<b2cWorld *>(w);
 }
 
 void b2cWorldDestroy(b2cWorld *world)
@@ -199,33 +212,6 @@ void b2cBodySetVelocity(b2cBody *body, float vx, float vy, float angularRad)
 void b2cBodySetTransform(b2cBody *body, float x, float y, float angleRad)
 {
 	B(body)->SetTransform(b2Vec2(x, y), angleRad);
-}
-
-int b2cBodyFixtureCount(const b2cBody *body)
-{
-	int n = 0;
-	for (const b2Fixture *f = B(body)->GetFixtureList(); f; f = f->GetNext())
-		n++;
-	return n;
-}
-
-bool b2cBodySetDensities(b2cBody *body, const float *density, int n)
-{
-	if (n <= 0 || b2cBodyFixtureCount(body) != n)
-		return false;
-
-	// GetFixtureList() is REVERSE creation order — see b2c.h. Walking it forwards while
-	// reading `density` backwards puts each value on the fixture it was meant for.
-	int i = n - 1;
-	for (b2Fixture *f = B(body)->GetFixtureList(); f; f = f->GetNext(), i--)
-		f->SetDensity(density[i]);
-
-	return true;
-}
-
-void b2cBodyResetMassData(b2cBody *body)
-{
-	B(body)->ResetMassData();
 }
 
 void b2cBodySetMassData(b2cBody *body, float mass, float comX, float comY, float inertia)

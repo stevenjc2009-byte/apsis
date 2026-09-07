@@ -12,6 +12,8 @@
 // first test asserts it, so a later change to the cell size that quietly drops the palette to
 // 3 columns shows up here rather than on the handheld.
 
+#include <math.h>
+
 #include "../source/sim/uilayout.h"
 #include "test.h"
 
@@ -205,6 +207,28 @@ void test_uilayout(void)
 		             uiPaletteVisible(&zero, N, 0.0f, NULL, NULL), 0);
 		CHECK_NEAR_F("uilayout: a degenerate layout does not scroll",
 		             uiPaletteScrollMax(&zero, N), 0.0f, 0.001f);
+	}
+
+	// ---- P24, wave 7: a NaN layout field is not a positive one --------------------------
+	//
+	// uiPaletteCols's degeneracy guard was every field compared with `<=`/`<`, which is false
+	// for NaN just like every other IEEE-754 comparison: a NaN w/h/cell_w/cell_h would fall
+	// through to `(int)floorf(usable / pitchX(L))`, and converting a NaN float to int is
+	// undefined behaviour on ARM rather than the "0 columns" answer every other degenerate
+	// layout gets. gap keeps its `>= 0` form (a zero gap is legitimate), but a NaN gap must
+	// still be rejected, so its guard becomes `!(gap >= 0.0f)` rather than a flipped `>`.
+	{
+		const UiPaletteLayout nanW  = { 0.0f, 0.0f, (float)NAN, 200.0f, 56.0f, 56.0f, 8.0f };
+		const UiPaletteLayout nanH  = { 0.0f, 0.0f, 320.0f, (float)NAN, 56.0f, 56.0f, 8.0f };
+		const UiPaletteLayout nanCW = { 0.0f, 0.0f, 320.0f, 200.0f, (float)NAN, 56.0f, 8.0f };
+		const UiPaletteLayout nanCH = { 0.0f, 0.0f, 320.0f, 200.0f, 56.0f, (float)NAN, 8.0f };
+		const UiPaletteLayout nanG  = { 0.0f, 0.0f, 320.0f, 200.0f, 56.0f, 56.0f, (float)NAN };
+
+		CHECK_EQ_INT("uilayout: a NaN panel width has no columns, not UB", uiPaletteCols(&nanW), 0);
+		CHECK_EQ_INT("uilayout: a NaN panel height has no columns", uiPaletteCols(&nanH), 0);
+		CHECK_EQ_INT("uilayout: a NaN cell width has no columns", uiPaletteCols(&nanCW), 0);
+		CHECK_EQ_INT("uilayout: a NaN cell height has no columns", uiPaletteCols(&nanCH), 0);
+		CHECK_EQ_INT("uilayout: a NaN gap has no columns", uiPaletteCols(&nanG), 0);
 	}
 
 	// ---- 13.x: the EDITOR's real part-browser grid, and what virtual scrolling does -----

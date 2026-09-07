@@ -15,8 +15,14 @@ bool uiRectContains(const UiRect *r, float px, float py)
 
 int uiPaletteCols(const UiPaletteLayout *L)
 {
-	if (!L || L->w <= 0.0f || L->h <= 0.0f || L->cell_w <= 0.0f || L->cell_h <= 0.0f ||
-	    L->gap < 0.0f) {
+	// P24, wave 7: every comparison here used to be `<=`/`<`, which is false for a NaN
+	// operand exactly like every other IEEE-754 comparison — so a NaN w, h, cell_w or
+	// cell_h fell through this guard and reached `(int)floorf(usable / pitchX(L))` below,
+	// where converting a NaN float to int is undefined behaviour on ARM rather than the "0
+	// columns" answer every other degenerate layout gets. `gap` keeps its `>= 0` shape (a
+	// zero gap is legitimate) but is flipped the same way, so a NaN gap is still rejected.
+	if (!L || !(L->w > 0.0f) || !(L->h > 0.0f) || !(L->cell_w > 0.0f) ||
+	    !(L->cell_h > 0.0f) || !(L->gap >= 0.0f)) {
 		return 0;
 	}
 
@@ -59,7 +65,32 @@ float uiPaletteScrollMax(const UiPaletteLayout *L, int n)
 float uiPaletteScrollClamp(const UiPaletteLayout *L, int n, float scroll)
 {
 	const float max = uiPaletteScrollMax(L, n);
-	if (scroll < 0.0f) return 0.0f;
+
+	// P24, wave 7 sweep: the same family this file was already fixed for in uiPaletteCols,
+	// just shaped as a clamp instead of an early-out, which is why the first pass missed it.
+	// `scroll < 0.0f` is false for a NaN scroll just like every other IEEE-754 comparison, so
+	// a NaN used to fall through to `scroll > max ? max : scroll` below — also false for NaN
+	// — and come back out UNCLAMPED. This function's own header says callers hand it "their
+	// raw drag delta", i.e. this is the one place in the module documented to see genuinely
+	// untrusted input. A NaN that escaped here would reach uiPaletteVisible's
+	// `(int)floorf((scroll - L->gap) / pitchY(L))` and uiPaletteHit's
+	// `(int)floorf(ly / pitchY(L))` (ly folds `scroll` in directly) — the exact "NaN cast to
+	// int is UB, and a garbage POSITIVE result sails past a `< 0` check" shape already fixed
+	// at the top of uiPaletteCols, just one hop further downstream, and in uiPaletteHit's
+	// case landing on `row * cols + col` — an index into whatever tile/part list the caller
+	// is drawing.
+	//
+	// NOT REACHABLE TODAY: scene/editor.c is the only caller (its `s_scroll`), and every
+	// write to `s_scroll` is either the literal 0.0f or the output of THIS function or of
+	// finite, constant-derived rect arithmetic (source/scene/editor.c gridReveal) — nothing
+	// in the tree yet feeds it a raw touch delta. Fixed anyway because the header explicitly
+	// promises the raw-delta usage that would make it reachable, and closing it here is what
+	// protects uiPaletteItemRect, uiPaletteHit and uiPaletteVisible without touching any of
+	// them — one place, per this file's own "written twice, they will disagree" reasoning.
+	//
+	// Chose SILENTLY CLAMP TO ZERO for a NaN scroll — the same outcome a negative one already
+	// gets — over propagating it, matching every other degenerate-input answer in this file.
+	if (!(scroll > 0.0f)) return 0.0f;   // rejects NaN and non-positive alike; 0 is legitimate
 	return scroll > max ? max : scroll;
 }
 

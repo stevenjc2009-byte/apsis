@@ -114,7 +114,7 @@ Why procedural:
 
 | Atlas | Size | Format | Cost |
 |---|---|---|---|
-| Parts | 512×512 | RGBA5551 | 512 KB |
+| Parts | 1024×256 | RGBA5551 | 512 KB |
 | UI + font | 256×256 | RGBA5551 | 128 KB |
 | Effects (plume, flame, heat) | 128×128 | RGBA5551 | 32 KB |
 | Star tile | 128×128 | RGBA5551 | 32 KB |
@@ -123,8 +123,25 @@ Why procedural:
 
 Leaves roughly 5 MB of VRAM for framebuffers and headroom. Comfortable.
 
-**Scale rule:** 1 part-metre = 8 texels. A 2.5 m tank is 20 texels wide. Every part
+**Scale rule:** 1 part-metre = **16 texels**. A 2.5 m tank is 40 texels wide. Every part
 in the atlas obeys this so nothing needs per-part scale fudging.
+
+The number that decides it is `TEXELS_PER_METRE` in `tools/gen_atlas.py`, and that is the
+only authority — this line is documentation of it, not a second definition.
+
+It got there in two separate steps, a day apart, which an earlier version of this paragraph
+ran together into one sentence and mis-dated. Recorded properly:
+
+- **2026-08-22 (1.3.0).** `TEXELS_PER_METRE` doubled 8 → 16. The atlas did **not** grow with
+  it — it stayed pinned at 512×256, and the room was found by changing the packer to
+  first-fit-decreasing instead. See CHANGELOG.md's 1.3.0 entry, which says so explicitly.
+- **2026-08-23 (Phase 16.4).** The atlas widened 512 → 1024, a day later and for a different
+  reason: the part library grew and the sheet ran out, not the scale rule.
+
+The table above now reads 1024×256, which is what `ATLAS_W`/`ATLAS_H` in `tools/gen_atlas.py`
+actually are. It said 512×512 until 2026-09-07 — wrong on the height even before the widen,
+since the sheet has never been square. The 512 KB cost was right the whole time by luck:
+1024 × 256 × 2 bytes is the same 512 KB as the figure the wrong dimensions implied.
 
 ---
 

@@ -34,11 +34,14 @@
 // on the host, so the four constants it would supply are restated here and asserted
 // against the generated manifest below. source/gfx/atlas.c static-asserts the same pairs
 // the other way round on the device, so a change to the atlas layout cannot pass both.
-#define HOST_ATLAS_W      512
+#define HOST_ATLAS_W      1024
 #define HOST_ATLAS_H      256
 #define HOST_ATLAS_CELL   32
 #define HOST_ATLAS_COLS   4
-#define HOST_ATLAS_STAR_X 256
+// P18 moved the star tile right by 256 so the parts region could take the reserve strip.
+// This mirror has to move with it or the "parts region fits before the star tile" check
+// below silently passes on a layout the device would static-assert against.
+#define HOST_ATLAS_STAR_X 768
 
 static char *readWholeFile(const char *path, size_t *out_len)
 {

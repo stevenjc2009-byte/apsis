@@ -109,6 +109,21 @@ typedef struct {
 	// intent. sim/stagelist.h states why the ORDER stages fire in is deliberately NOT stored
 	// here and is read out of the attachment graph instead.
 	int stage_link;
+
+	// P18. Non-zero means this part is MIRRORED about its own local Y axis — steve's flip
+	// button, so that one fin part serves both sides of a rocket instead of needing a
+	// left-handed twin in data/parts.txt.
+	//
+	// It lives on the SLOT and not on the Part for the same reason `rot` does: it is where
+	// this copy was placed, not what the part is. Everything that reads geometry out of a
+	// slot goes through partHullPoint/partNodePoint (sim/part.h) rather than indexing
+	// `p->hull` directly, which is what makes one bit reach the collision hull, the aero
+	// cross-section, the welded body's mass properties and the drawn sprite together.
+	//
+	// An INT and not a bool because CraftPart is serialised as a row of integers by
+	// sim/craftfile.c, and a bool in the middle of that would be the one field needing its
+	// own conversion at both ends.
+	int flip;
 } CraftPart;
 
 typedef struct {
@@ -146,6 +161,20 @@ int craftAttach(Craft *c, const char *part_id,
 // craftAttach is now this with `rot` = 0, so there is one placement path and not two.
 int craftAttachAt(Craft *c, const char *part_id,
                   int to_slot, const char *to_node, const char *my_node, float rot);
+
+// P16. Whether ANY part on this craft can fly it — steve's launch rule, stated in his own
+// words on 2026-08-23: "rockets cannot launch unless they have a command pod".
+//
+// It lives here, in the sim layer, and not in scene/editor.c where the LAUNCH button is,
+// for the reason every predicate in this header lives here: the editor is the FIRST place
+// that asks the question, not the only place that ever will — a mission or a rescue
+// contract asks the same thing of a craft nobody is looking at — and a rule the PC test
+// suite can execute is a rule that goes red on a PC rather than on a handheld.
+//
+// It walks EVERY slot, including parts in islands the editor left detached, because the
+// question the launch gate is really asking is "is there a pilot on this thing at all".
+// A craft with no parts answers false, which is the answer an empty canvas deserves.
+bool craftHasCommand(const Craft *c);
 
 // Wet mass — dry plus a full load of propellant. Fuel BURN is 4.4's; until then a craft
 // weighs what it weighs on the pad, which is the only mass Phase 4.3 can be honest about.

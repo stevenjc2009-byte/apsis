@@ -58,6 +58,19 @@ typedef struct {
 	vec2  offset;
 	float rot;
 	float r, g, b, a;   // tint, modulated with the texture. 1,1,1,1 for unlit art.
+
+	// P18. Non-zero draws the sprite MIRRORED about its own local Y axis — the render half
+	// of craft.h's `flip` bit, which steve's flip button toggles (sim/placement.h). It is
+	// done by swapping the quad's u0 and u1, so it costs nothing per frame and, crucially,
+	// mirrors about the SPRITE'S OWN CENTRE — the same axis partHullPoint mirrors the
+	// collision hull about. If these two ever disagree the art stops describing the object.
+	//
+	// LAST FIELD ON PURPOSE. world.c's rebuildDrawLists builds a PartSprite from a
+	// POSITIONAL initialiser, so appending is the one change that cannot silently shift a
+	// tint into a rotation. It also means an omitted field is zero, and zero is "not
+	// flipped", which is the right default for every caller that has no craft behind it
+	// (the browser ghost, the leg preview).
+	int   flip;
 } PartSprite;
 
 // Six vertices per part appended to `out`, in screen pixels with the origin at the

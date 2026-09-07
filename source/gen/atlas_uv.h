@@ -12,16 +12,16 @@
 // Mirrors of the layout constants the generator used. source/gfx/atlas.c
 // static-asserts these against source/gfx/atlas.h, so a change to either side
 // that is not made to both is a COMPILE error rather than a wrong-looking rocket.
-#define ATLAS_GEN_W       512
+#define ATLAS_GEN_W       1024
 #define ATLAS_GEN_H       256
 #define ATLAS_PARTS_X     128
 #define ATLAS_PARTS_Y     0
-#define ATLAS_PARTS_W     128
+#define ATLAS_PARTS_W     640
 #define ATLAS_PARTS_H     256
 
 // Rows actually used, rounded up to the PICA200's 8-texel tile height. Only these
 // rows are in data/parts_atlas.bin; the rest of the region is transparent.
-#define ATLAS_PARTS_BLOB_H 232
+#define ATLAS_PARTS_BLOB_H 184
 #define ATLAS_PARTS_BLOB_BYTES (ATLAS_PARTS_W * ATLAS_PARTS_BLOB_H * 4)
 
 // Art scale, from BRANDING.md: every sprite is exactly its part's size in metres
@@ -29,20 +29,54 @@
 #define ATLAS_TEXELS_PER_METRE 16
 
 enum {
+	ATLAS_SPRITE_TANK_LARGE,
 	ATLAS_SPRITE_TANK_MED,
+	ATLAS_SPRITE_ENGINE_HUGE,
 	ATLAS_SPRITE_TANK_WIDE,
+	ATLAS_SPRITE_BLOCK_FOUR,
+	ATLAS_SPRITE_NOSE_CONE_LONG,
 	ATLAS_SPRITE_TANK_SMALL,
+	ATLAS_SPRITE_COMMAND_POD_LARGE,
 	ATLAS_SPRITE_ENGINE_BIG,
+	ATLAS_SPRITE_NOSE_CONE_WIDE,
+	ATLAS_SPRITE_ENGINE_VAC,
+	ATLAS_SPRITE_FIN_LARGE,
+	ATLAS_SPRITE_TANK_SLIM_LARGE,
+	ATLAS_SPRITE_ADAPTER_WIDE,
+	ATLAS_SPRITE_TANK_WIDE_HALF,
 	ATLAS_SPRITE_ENGINE_MID,
+	ATLAS_SPRITE_BLOCK_TWO,
+	ATLAS_SPRITE_COMMAND_POD,
 	ATLAS_SPRITE_NOSE_CONE,
 	ATLAS_SPRITE_TANK_HALF,
+	ATLAS_SPRITE_FIN_SMALL,
+	ATLAS_SPRITE_GIRDER,
+	ATLAS_SPRITE_TANK_SLIM_MED,
 	ATLAS_SPRITE_ENGINE_SMALL,
+	ATLAS_SPRITE_PARACHUTE_LARGE,
+	ATLAS_SPRITE_COMMAND_POD_SMALL,
+	ATLAS_SPRITE_RTG,
+	ATLAS_SPRITE_SOLAR_PANEL_LARGE,
+	ATLAS_SPRITE_LEGS_LARGE,
+	ATLAS_SPRITE_BATTERY_LARGE,
+	ATLAS_SPRITE_BLOCK_ONE,
 	ATLAS_SPRITE_PARACHUTE_SMALL,
+	ATLAS_SPRITE_SOLAR_PANEL,
 	ATLAS_SPRITE_TANK_TINY,
+	ATLAS_SPRITE_ENGINE_TINY,
+	ATLAS_SPRITE_SEPARATOR_RADIAL,
+	ATLAS_SPRITE_TANK_SLIM_SMALL,
+	ATLAS_SPRITE_PARACHUTE_DROGUE,
+	ATLAS_SPRITE_SEPARATOR_WIDE,
 	ATLAS_SPRITE_DECOUPLER_SMALL,
+	ATLAS_SPRITE_DOCKING_PORT_LARGE,
 	ATLAS_SPRITE_LEGS_SMALL,
+	ATLAS_SPRITE_PROBE_CORE_LARGE,
 	ATLAS_SPRITE_RCS_BLOCK,
+	ATLAS_SPRITE_BATTERY_SMALL,
 	ATLAS_SPRITE_DOCKING_PORT,
+	ATLAS_SPRITE_PROBE_CORE,
+	ATLAS_SPRITE_RCS_NOZZLE,
 	ATLAS_SPRITE_COUNT
 };
 
@@ -52,19 +86,53 @@ typedef struct {
 } AtlasSprite;
 
 static const AtlasSprite atlas_sprites[ATLAS_SPRITE_COUNT] = {
-	{ "tank_med", 128, 0, 32, 96 },
-	{ "tank_wide", 161, 0, 64, 64 },
-	{ "tank_small", 128, 97, 32, 64 },
-	{ "engine_big", 161, 97, 64, 48 },
-	{ "engine_mid", 128, 162, 48, 32 },
-	{ "nose_cone", 177, 162, 32, 32 },
-	{ "tank_half", 210, 162, 32, 32 },
-	{ "engine_small", 128, 195, 32, 24 },
-	{ "parachute_small", 161, 195, 32, 16 },
-	{ "tank_tiny", 194, 195, 32, 16 },
-	{ "decoupler_small", 128, 220, 32, 8 },
-	{ "legs_small", 161, 220, 32, 8 },
-	{ "rcs_block", 194, 220, 32, 8 },
-	{ "docking_port", 226, 0, 16, 8 },
+	{ "tank_large", 128, 0, 64, 128 },
+	{ "tank_med", 193, 0, 32, 96 },
+	{ "engine_huge", 226, 0, 96, 64 },
+	{ "tank_wide", 323, 0, 64, 64 },
+	{ "block_four", 388, 0, 32, 64 },
+	{ "nose_cone_long", 421, 0, 32, 64 },
+	{ "tank_small", 454, 0, 32, 64 },
+	{ "command_pod_large", 487, 0, 64, 48 },
+	{ "engine_big", 552, 0, 64, 48 },
+	{ "nose_cone_wide", 617, 0, 64, 48 },
+	{ "engine_vac", 682, 0, 32, 48 },
+	{ "fin_large", 715, 0, 32, 48 },
+	{ "tank_slim_large", 748, 0, 16, 48 },
+	{ "adapter_wide", 128, 129, 64, 32 },
+	{ "tank_wide_half", 193, 129, 64, 32 },
+	{ "engine_mid", 258, 129, 48, 32 },
+	{ "block_two", 307, 129, 32, 32 },
+	{ "command_pod", 340, 129, 32, 32 },
+	{ "nose_cone", 373, 129, 32, 32 },
+	{ "tank_half", 406, 129, 32, 32 },
+	{ "fin_small", 439, 129, 16, 32 },
+	{ "girder", 456, 129, 16, 32 },
+	{ "tank_slim_med", 473, 129, 16, 32 },
+	{ "engine_small", 490, 129, 32, 24 },
+	{ "parachute_large", 523, 129, 32, 24 },
+	{ "command_pod_small", 556, 129, 16, 24 },
+	{ "rtg", 573, 129, 16, 24 },
+	{ "solar_panel_large", 590, 129, 64, 16 },
+	{ "legs_large", 655, 129, 48, 16 },
+	{ "battery_large", 704, 129, 32, 16 },
+	{ "block_one", 128, 162, 32, 16 },
+	{ "parachute_small", 161, 162, 32, 16 },
+	{ "solar_panel", 194, 162, 32, 16 },
+	{ "tank_tiny", 227, 162, 32, 16 },
+	{ "engine_tiny", 737, 129, 16, 16 },
+	{ "separator_radial", 260, 162, 16, 16 },
+	{ "tank_slim_small", 277, 162, 16, 16 },
+	{ "parachute_drogue", 294, 162, 32, 12 },
+	{ "separator_wide", 327, 162, 64, 8 },
+	{ "decoupler_small", 392, 162, 32, 8 },
+	{ "docking_port_large", 425, 162, 32, 8 },
+	{ "legs_small", 458, 162, 32, 8 },
+	{ "probe_core_large", 491, 162, 32, 8 },
+	{ "rcs_block", 524, 162, 32, 8 },
+	{ "battery_small", 557, 162, 16, 8 },
+	{ "docking_port", 574, 162, 16, 8 },
+	{ "probe_core", 591, 162, 16, 8 },
+	{ "rcs_nozzle", 608, 162, 16, 8 },
 };
 

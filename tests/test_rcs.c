@@ -15,6 +15,8 @@
 
 #include "sim/rcs.h"
 
+#include <math.h>
+
 #include "test.h"
 
 // The standard block. Force is 500 N a thruster, which at a 1 m arm is 500 N*m each.
@@ -231,5 +233,38 @@ void test_rcs(void)
 		CHECK_EQ_INT("nor is it opened to push the way it faces",
 		             rcsSolve(dead, 2, com, 0.0f, v2(-1.0f, 0.0f), lvl), 0);
 		CHECK_NEAR_F("  it stays shut", lvl[0], 0.0f, 1e-6f);
+	}
+
+	// -- P24, wave 7: a NaN force is not a positive force ---------------------------------
+	//
+	// `t[i].force <= 0.0f` and `l <= 0.0f` are both false for NaN, so a thruster whose force
+	// (or a caller's level array entry) came back NaN was NOT being skipped by the old spelling
+	// — it was falling through into `torqueOf`/`v2Scale`, poisoning the sum with a NaN torque
+	// or force that `rcsResultant`/`rcsTorqueAuthority` would then hand the caller as gospel.
+	// force comes from data/parts.txt via craftbody.c, and part.c already rejects a non-finite
+	// value at parse time, so this is not reachable today — fixed anyway for consistency with
+	// fuel.c/electric.c/mechanics.c/heating.c, which all carry this exact guard already.
+	{
+		float lvl[1];
+		const RcsThruster nanForce[1] = {
+			{ .at = { -1.0f, 3.0f }, .dir = { -1.0f, 0.0f }, .force = (float)NAN },
+		};
+
+		CHECK_EQ_INT("rcsSolve never opens a NaN-force thruster to rotate",
+		             rcsSolve(nanForce, 1, com, 1.0f, v2(0.0f, 0.0f), lvl), 0);
+		CHECK_EQ_INT("...nor to translate",
+		             rcsSolve(nanForce, 1, com, 0.0f, v2(-1.0f, 0.0f), lvl), 0);
+
+		CHECK_NEAR_F("rcsTorqueAuthority ignores a NaN-force thruster (ccw)",
+		             rcsTorqueAuthority(nanForce, 1, com, true), 0.0f, 1e-6f);
+		CHECK_NEAR_F("...and (cw)",
+		             rcsTorqueAuthority(nanForce, 1, com, false), 0.0f, 1e-6f);
+
+		// rcsResultant's guard is on the LEVEL array, not the thruster's own force, so this
+		// exercises it with an ordinary thruster and a NaN level instead.
+		const float nanLevel[1] = { (float)NAN };
+		const Wrench w = rcsResultant(BLOCK, nanLevel, 1, com);
+		CHECK_TRUE("rcsResultant with a NaN level contributes nothing, not a NaN wrench",
+		           w.force.x == 0.0f && w.force.y == 0.0f && w.torque == 0.0f);
 	}
 }

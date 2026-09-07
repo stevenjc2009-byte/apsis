@@ -46,6 +46,14 @@ void test_atmosphere(void)
 		CHECK_NEAR_D("below the ground it clamps rather than exploding",
 		             atmosphereDensity(&a, -1000.0), 1.0, 1e-12);
 
+		// P24, wave 7: a NaN altitude is not "at or below the ground". `altitude <= 0.0` and
+		// `altitude >= a->height` are both false for NaN, so the old code fell through to the
+		// exp() curve and returned NaN — which atmosphereBakeGradient then turns into an
+		// undefined-behaviour `(unsigned char)` cast, and atmosphereBuildBand's caller (this
+		// file's section 5) blends straight into a vertex colour.
+		CHECK_TRUE("a NaN altitude returns a finite density, not a NaN",
+		           isfinite(atmosphereDensity(&a, (double)NAN)));
+
 		// Monotonic, and actually curved — a linear ramp would pass a monotonicity test
 		// just as well, so the midpoint is checked against the straight line.
 		int decreasing = 1;
@@ -290,5 +298,31 @@ void test_atmosphere(void)
 		                    SCREEN_W, SCREEN_H, NULL, &huge);
 		CHECK_TRUE("a screen wider than the planet does not produce a NaN band",
 		           isfinite(huge.band_lo) && isfinite(huge.band_hi));
+	}
+
+	// ---------------------------------------------------------------------------
+	// 7. P24, wave 7: a NaN camera or ground radius is not "outside the atmosphere".
+	// ---------------------------------------------------------------------------
+	//
+	// world.c:6600 reads camera_radius off cameraRadius(&s_cam) with no finiteness guard of
+	// its own before handing it to atmosphereBuildBand, mirroring trajSegmentVisible's fix in
+	// trajectory.c: one upfront isfinite check on every caller-supplied radius, rather than
+	// patching the `alt_cam >= a->height` and `hi <= lo` comparisons individually and hoping
+	// every path through them stays covered. A NaN camera_radius makes `alt_cam` NaN, which
+	// fails the `>= a->height` outside-check, then fails the `hi <= lo` clip-away check too —
+	// so info->visible ended up true with NaN vertices reaching the renderer.
+	{
+		AtmoVertex q[4];
+		AtmoBandInfo info;
+
+		const int n_cam = atmosphereBuildBand(&a, (double)NAN, GROUND_R, 20.0,
+		                                      SCREEN_W, SCREEN_H, q, &info);
+		CHECK_EQ_INT("a NaN camera radius emits no vertices", n_cam, 0);
+		CHECK_TRUE("...and is not reported visible", !info.visible);
+
+		const int n_gnd = atmosphereBuildBand(&a, GROUND_R + 2000.0, (double)NAN, 20.0,
+		                                      SCREEN_W, SCREEN_H, q, &info);
+		CHECK_EQ_INT("a NaN ground radius emits no vertices", n_gnd, 0);
+		CHECK_TRUE("...and is not reported visible", !info.visible);
 	}
 }

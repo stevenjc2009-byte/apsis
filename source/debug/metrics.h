@@ -137,4 +137,3 @@ void metricsMemory(unsigned *linear_used, unsigned *linear_peak,
 // the pre-worker logger's (tools/frame_stats.py parses it by column).
 bool metricsLogOpen(const char *path);
 void metricsLogClose(void);
-bool metricsLogging(void);

@@ -84,10 +84,6 @@ static void probeRow(const char *op, u64 tCpu, u64 tMkdir, u64 tOpen, u64 tIo, u
 // Both the blocking entry points and the worker thread go through these two, so there is one
 // copy of the open-retry rule and one copy of the truncation check no matter which way in.
 
-// `len` bytes of s_buf to the slot. The mkdir is the RETRY and not the first move: the probe
-// measured it at 24.449 ms and it always failed, because sdmc:/apsis has existed since the
-// first frame of the run wrote frames.csv into it. A card that has genuinely never run this
-// build still gets the directory — it just costs the fopen that proves it was needed.
 // The active world slot's craft file. 13.x: four named worlds at worlds/w1..w4; the
 // title picks the slot before the editor or the flight scene runs.
 static void slotPath(char *out, size_t len)
@@ -95,17 +91,28 @@ static void slotPath(char *out, size_t len)
 	snprintf(out, len, "sdmc:/apsis/worlds/w%d/craft.txt", slotsActive() + 1);
 }
 
+// `len` bytes of s_buf to the slot. The mkdir is the RETRY and not the first move: the probe
+// measured it at 24.449 ms and it always failed, because sdmc:/apsis has existed since the
+// first frame of the run wrote frames.csv into it. A card that has genuinely never run this
+// build still gets the directory — it just costs the fopen that proves it was needed.
 static bool ioWrite(int len)
 {
 	PROBE_TICK(t0);
 	PROBE_TICK(t1);   // no mkdir on the fast path; the two ticks make the column read 0.000
 
-	char path[64];
+	// P24 — WRITE ASIDE, THEN SWAP, for the reason spelled out in scene/worldstore.c's copy
+	// of this function: "wb" on the live slot truncates the player's saved craft before the
+	// first byte of the new one is written, so a card that fills up or is pulled mid-write
+	// destroys the old craft as well as failing to store the new one. The bytes go to a
+	// temporary and the live file is only touched once fclose has agreed.
+	char path[64], tmp[72];
 	slotPath(path, sizeof path);
-	FILE *f = fopen(path, "wb");
+	snprintf(tmp, sizeof tmp, "%s.tmp", path);
+
+	FILE *f = fopen(tmp, "wb");
 	if (!f) {
 		slotsEnsureDir(slotsActive());   // full parent chain, not just sdmc:/apsis
-		f = fopen(path, "wb");
+		f = fopen(tmp, "wb");
 		if (!f)
 			return false;
 	}
@@ -127,7 +134,26 @@ static bool ioWrite(int len)
 	}
 #endif
 
-	return closed && got == (size_t)len;
+	if (!closed || got != (size_t)len) {
+		remove(tmp);       // no half file left behind to be mistaken for a save
+		return false;      // and the previous craft is still exactly where it was
+	}
+
+	// P24, wave 6 — MOVE FIRST, DESTROY ONLY IF THE MOVE SAYS THE DESTINATION IS IN THE WAY.
+	// Exactly the change made in worldstore.c's ioWrite and in scene/slots.c's legacy
+	// migration, for exactly the same reason: `remove(path)` before the rename opened a
+	// window in which the player's saved craft was already deleted and its replacement was
+	// still under a temporary name, so any failure in that window lost both. See the longer
+	// note in worldstore.c. remove() stays unchecked — a missing slot is the normal
+	// first-save case, and the thing that decides the outcome is the second rename.
+	if (rename(tmp, path) != 0) {
+		remove(path);
+		if (rename(tmp, path) != 0) {
+			remove(tmp);
+			return false;
+		}
+	}
+	return true;
 }
 
 // The slot into s_buf. `*out_len` is only meaningful on true.

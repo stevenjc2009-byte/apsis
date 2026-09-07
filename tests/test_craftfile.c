@@ -197,8 +197,19 @@ void test_craftfile(void)
 			  "a file with no header is refused" },
 			{ "apsis-craft\npart tank_small -1 0 0 0 0 0\n",
 			  "a header with no version is refused" },
-			{ "apsis-craft 2\npart tank_small -1 0 0 0 0 0\n",
+			{ "apsis-craft 3\npart tank_small -1 0 0 0 0 0 0\n",
 			  "a version this build does not know is refused" },
+			{ "apsis-craft 0\npart tank_small -1 0 0 0 0 0\n",
+			  "a version below the first one is refused too" },
+			// P18. The flip field is required BY THE HEADER, not by whether a token happens
+			// to be on the line, so a truncated version 2 row is an error rather than being
+			// read as an unflipped part.
+			{ "apsis-craft 2\npart tank_small -1 0 0 0 0 0\n",
+			  "a version 2 part line missing the flip field is refused" },
+			{ "apsis-craft 2\npart tank_small -1 0 0 0 0 0 7\n",
+			  "a flip that is neither 0 nor 1 is refused" },
+			{ "apsis-craft 2\npart tank_small -1 0 0 0 0 0 0 extra\n",
+			  "a version 2 part line with a field too many is refused" },
 			{ "apsis-craft 1\npart no_such_part -1 0 0 0 0 0\n",
 			  "an unknown part id is refused" },
 			{ "apsis-craft 1\npart tank_small -1 0 0 0 0\n",
@@ -217,6 +228,17 @@ void test_craftfile(void)
 			  "a parent that does not exist yet is refused" },
 			{ "apsis-craft 1\npart tank_small -1 0 0 0 -1 0\n",
 			  "a negative group is refused" },
+			// P24. The other end of the same range, which was NOT checked. sim/craft.h:243
+			// has flight finding every island by scanning 0..CRAFT_GROUP_MAX-1, so a part
+			// filed under group 8 is loaded, drawn in the editor, and then simply never
+			// given a body at launch — present on screen, absent from the simulation, with
+			// nothing reported. Every in-game path that assigns a group already refuses
+			// past the ceiling (placement.c, docking.c); the file loader is the one path
+			// that takes a number from outside, so it is the one that has to say no.
+			{ "apsis-craft 1\npart tank_small -1 0 0 0 8 0\n",
+			  "a group at the island ceiling is refused" },
+			{ "apsis-craft 1\npart tank_small -1 0 0 0 200 0\n",
+			  "a group far past the island ceiling is refused" },
 			{ "apsis-craft 1\npart tank_small -1 0 0 0 0 7\n",
 			  "a link that is neither 0 nor 1 is refused" },
 			{ "apsis-craft 1\nrocket tank_small -1 0 0 0 0 0\n",
@@ -315,5 +337,59 @@ void test_craftfile(void)
 		CHECK_TRUE("and reads back",
 		           craftFileParse(&b, &s_table, buf, (size_t)n, &err));
 		CHECK_EQ_INT("with every part present", b.count, CRAFT_PART_MAX);
+	}
+
+	// ---- P18: THE FLIP BIT SURVIVES A ROUND TRIP --------------------------------------------
+	//
+	// The reason CRAFTFILE_VERSION went to 2. A flipped fin that reads back unflipped is a
+	// rocket that loads with its fins pointing the wrong way and no error to say so.
+	{
+		Craft a;
+		craftInit(&a, &s_table);
+		craftSetRoot(&a, "tank_small");
+		const int fin = craftAttach(&a, "fin_small", 0, "right", "root");
+		CHECK_TRUE("a fin is on the craft", fin > 0);
+		CHECK_EQ_INT("and starts unflipped", a.part[fin].flip, 0);
+		editorFlip(&a, fin);
+		CHECK_EQ_INT("now it is flipped", a.part[fin].flip, 1);
+
+		const int n = craftFileWrite(&a, buf, sizeof buf);
+		CHECK_TRUE("the flipped craft writes", n > 0);
+		CHECK_TRUE("and the file says version 2",
+		           strncmp(buf, CRAFTFILE_MAGIC " 2\n", strlen(CRAFTFILE_MAGIC) + 3) == 0);
+
+		Craft b;
+		CHECK_TRUE("and reads back", craftFileParse(&b, &s_table, buf, (size_t)n, &err));
+		CHECK_EQ_INT("with the same parts", b.count, a.count);
+		CHECK_EQ_INT("the tank is still unflipped", b.part[0].flip, 0);
+		CHECK_EQ_INT("and the fin is still flipped", b.part[fin].flip, 1);
+		CHECK_NEAR_F("at the position the flip left it in",
+		             b.part[fin].offset.x, a.part[fin].offset.x, 1e-4f);
+	}
+
+	// ---- P18: A VERSION 1 FILE STILL LOADS ---------------------------------------------------
+	//
+	// Every craft on the SD card before this build is a version 1 file. Refusing them would
+	// silently empty the player's world slots, so the reader takes the six-field row and calls
+	// every part unflipped — which is what every part in every version 1 craft was.
+	{
+		static const char v1[] =
+			"apsis-craft 1\n"
+			"part tank_small -1 0.000000 0.000000 0.000000 0 0\n"
+			"part fin_small 0 1.500000 0.000000 0.000000 0 1\n";
+
+		Craft b;
+		CHECK_TRUE("a version 1 craft still parses",
+		           craftFileParse(&b, &s_table, v1, strlen(v1), &err));
+		CHECK_EQ_INT("with both parts", b.count, 2);
+		CHECK_EQ_INT("the root is unflipped", b.part[0].flip, 0);
+		CHECK_EQ_INT("and so is the fin", b.part[1].flip, 0);
+		CHECK_EQ_INT("its staging link came through", b.part[1].stage_link, 1);
+
+		// And saving it again upgrades the file: the next load reads the flip field.
+		const int n = craftFileWrite(&b, buf, sizeof buf);
+		CHECK_TRUE("it rewrites", n > 0);
+		CHECK_TRUE("as version 2",
+		           strncmp(buf, CRAFTFILE_MAGIC " 2\n", strlen(CRAFTFILE_MAGIC) + 3) == 0);
 	}
 }

@@ -30,7 +30,7 @@
 #   time, before the emulator is even launched - never a silent no-op.
 #
 #   Touch is delivered by SendInput (MOUSEEVENTF_MOVE|ABSOLUTE|VIRTUALDESK, then a
-#   separate LEFTDOWN/LEFTUP) at the real screen pixel over the Qt6111QWindowOwnDCIcon
+#   separate LEFTDOWN/LEFTUP) at the real screen pixel over the Qt<n>QWindowOwnDCIcon
 #   child window that Azahar's render surface actually is - found by walking
 #   descendants of the emulator's main window, never a hard-coded HWND. Two earlier
 #   mechanisms were tried and measured NOT to work first (2026-08-19): PostMessage
@@ -135,12 +135,17 @@ public class ApsisKeys {
     [DllImport("user32.dll")] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
 
-    public const string TouchChildClass = "Qt6111QWindowOwnDCIcon";
+    // There is deliberately NO class-name constant here. A `TouchChildClass` const
+    // pinning "Qt6111QWindowOwnDCIcon" used to sit at this line; it was dead (nothing
+    // read it) and it was WRONG, because the Qt version is baked into that name and
+    // moves with the emulator build. The single source of truth is the
+    // ^Qt\d+QWindowOwnDCIcon$ regex in FindTouchChild below. Do not reintroduce a
+    // literal: a stale one reads as "the app broke" after an Azahar update.
 
     // Diagnostic: every child class name seen on the last FindTouchChild call, so a
     // failed lookup can print what WAS there instead of just "not found".
     public static List<string> SeenClasses = new List<string>();
-    // Diagnostic: every candidate that matched TouchChildClass, hwnd + client size, so
+    // Diagnostic: every candidate matching that regex, hwnd + client size, so
     // a wrong pick can be told apart from a genuinely missing window.
     public static List<string> Candidates = new List<string>();
     // Diagnostic (requested 2026-08-19): EVERY descendant, class + client size +
@@ -217,9 +222,34 @@ public class ApsisKeys {
         inputs[0].mi.dwExtraInfo = IntPtr.Zero;
         SendInput(1, inputs, Marshal.SizeOf(typeof(SENDINPUT_DATA)));
     }
-    public static void TouchDown(int screenX, int screenY) { SendMouseAbs(screenX, screenY, SI_LEFTDOWN); }
+    // CRASH FIX (2026-09-07): TouchDown used to fire MOVE and LEFTDOWN as flags on
+    // the SAME SendInput call — an instant move+press with nothing to separate it,
+    // in time, from Focus()'s own mouse messages just before it. Split into a plain
+    // MOVE, a short pause, then a separate DOWN-only SendInput (no ABSOLUTE/MOVE
+    // flags on the second call — the cursor is already there) so the two physical
+    // actions are unambiguously two distinct, paced events instead of one packet.
+    // The game only needs discrete taps, so the extra ~40ms costs nothing.
+    public static void TouchDown(int screenX, int screenY) {
+        SendMouseAbs(screenX, screenY, 0);
+        System.Threading.Thread.Sleep(40);
+        SENDINPUT_DATA[] inputs = new SENDINPUT_DATA[1];
+        inputs[0].type = INPUT_MOUSE;
+        inputs[0].mi.dwFlags = SI_LEFTDOWN;
+        SendInput(1, inputs, Marshal.SizeOf(typeof(SENDINPUT_DATA)));
+    }
     public static void TouchMove(int screenX, int screenY) { SendMouseAbs(screenX, screenY, 0); }
-    public static void TouchUp(int screenX, int screenY)   { SendMouseAbs(screenX, screenY, SI_LEFTUP); }
+    // No coordinates, deliberately. This used to take (screenX, screenY) and the
+    // parameters went unread once the crash fix removed the SendMouseAbs that preceded
+    // the LEFTUP — a signature that says "release at this point" while the release
+    // actually happens wherever the cursor already is, which is the end of the last
+    // TouchMove. Callers log their own last position; they do not pass it here.
+    public static void TouchUp() {
+        System.Threading.Thread.Sleep(40);
+        SENDINPUT_DATA[] inputs = new SENDINPUT_DATA[1];
+        inputs[0].type = INPUT_MOUSE;
+        inputs[0].mi.dwFlags = SI_LEFTUP;
+        SendInput(1, inputs, Marshal.SizeOf(typeof(SENDINPUT_DATA)));
+    }
 
     // Window sizing. Three attempts on 2026-08-18 appeared to fail (a 1222-px-tall
     // request, a width derived back from the desktop height, and SW_MAXIMIZE), and
@@ -257,11 +287,29 @@ public class ApsisKeys {
     //     input completely, including a B hold that had previously worked.
     //   - Click at 30% height: comfortably inside the top screen, clear of the menu
     //     bar, and never on the touch-sensitive bottom screen.
+    //
+    // CRASH FIX (2026-09-07): this used to click UNCONDITIONALLY, every step, up to
+    // six real click-down/click-up pairs each time — even when the window already
+    // had focus, which is the common case once a run gets going (nothing else on
+    // the desktop is taking focus away from it mid-run). Measured: a diagnostic that
+    // did ONLY these repeated clicks (scratchpad/diag_focus_only.ps1) survived 90s
+    // clean, but the full harness — same clicks PLUS SendInput touch on top — died
+    // with Azahar's libstdc++ std::terminate() abort (0x40000015) on the 2nd of 2
+    // runs. The clicks and the touch SendInput calls both post real mouse messages
+    // into the same Qt event queue; six of one immediately followed by the other is
+    // the racy combination. Fix: check GetForegroundWindow() FIRST and only fall
+    // back to the click loop if the window genuinely does not have focus. A
+    // keyboard-only step, or any step after the first once the window is already
+    // foreground, now sends ZERO synthetic mouse clicks.
+    public static bool LastFocusClicked = false;
     public static bool Focus(IntPtr h) {
+        LastFocusClicked = false;
+        if (GetForegroundWindow() == h) { return true; }
         RECT r; if (!GetWindowRect(h, out r)) return false;
         POINT old; GetCursorPos(out old);
         int x = (r.Left + r.Right) / 2;
         int y = r.Top + (int)((r.Bottom - r.Top) * 0.30);
+        LastFocusClicked = true;
         for (int i = 0; i < 6; i++) {
             SetCursorPos(x, y);
             mouse_event(LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
@@ -359,12 +407,21 @@ $proc = Start-Process -FilePath $Emu -ArgumentList "`"$Rom`"" -PassThru
 Write-Output "launched pid=$($proc.Id) rom=$Rom"
 
 # Give the window a size that fits both screens before anything is captured.
+#
+# $mainHwnd CACHES the top-level window the moment it first exists. Do not read
+# $proc.MainWindowHandle again once this is set: measured 2026-08-23, after a touch step
+# the property comes back EMPTY (not IntPtr.Zero), and `-ne 0` is true for empty, so the
+# next Focus() call threw MethodArgumentConversionInvalidCastArgument and killed the run.
+# The window itself is alive the whole time - only .NET's cached view of it goes stale -
+# so the handle from boot stays valid for the run's lifetime.
+$mainHwnd = [IntPtr]::Zero
 for ($i = 0; $i -lt 40; $i++) {
     Start-Sleep -Milliseconds 250
     $proc.Refresh()
     if ($proc.MainWindowHandle -ne 0) {
-        [void][ApsisKeys]::Resize($proc.MainWindowHandle, $WinW, $WinH)
-        Write-Output "sized window to ${WinW}x${WinH} logical px"
+        $mainHwnd = $proc.MainWindowHandle
+        [void][ApsisKeys]::Resize($mainHwnd, $WinW, $WinH)
+        Write-Output "sized window to ${WinW}x${WinH} logical px (hwnd=$mainHwnd)"
         break
     }
 }
@@ -430,7 +487,7 @@ $origCursor = New-Object POINT
 if ($needsTouch) {
     [void][ApsisKeys]::GetCursorPos([ref]$origCursor)
 
-    # Azahar reuses the SAME class name ("Qt6111QWindowOwnDCIcon" here) for more than
+    # Azahar reuses the SAME class name (Qt<n>QWindowOwnDCIcon) for more than
     # one window - a tiny 128x128 icon/preview surface exists under that class from
     # the moment the process starts, and the real render surface (measured ~865x1024
     # before this script's own resize, larger after it) is created a little later.
@@ -456,11 +513,11 @@ if ($needsTouch) {
         }
         Start-Sleep -Milliseconds 250
     }
-    Write-Output ("touch: Qt6111QWindowOwnDCIcon candidates: " + ([ApsisKeys]::Candidates -join " | "))
+    Write-Output ("touch: Qt<n>QWindowOwnDCIcon candidates: " + ([ApsisKeys]::Candidates -join " | "))
     Write-Output ("touch: ALL descendants (class, client size, visibility, traversal/z order): ")
     foreach ($d in [ApsisKeys]::AllDescendants) { Write-Output "  $d" }
     if ($touchHwnd -eq [IntPtr]::Zero) {
-        Write-Output "WARNING: Qt6111QWindowOwnDCIcon child window (bigger than ${sizeFloor}px) not found - touch steps will be skipped"
+        Write-Output "WARNING: Qt<n>QWindowOwnDCIcon child window (bigger than ${sizeFloor}px) not found - touch steps will be skipped"
         Write-Output ("child classes seen: " + ([ApsisKeys]::SeenClasses -join ", "))
     } else {
         if ($tw -le 0 -or $th -le 0) {
@@ -502,18 +559,34 @@ foreach ($step in $plan) {
     Start-Sleep -Seconds ([Math]::Max(0, $step.T - $elapsed - 1))
 
     $proc.Refresh()
-    if ($proc.MainWindowHandle -ne 0) {
-        if (-not [ApsisKeys]::Focus($proc.MainWindowHandle)) {
+    if ($mainHwnd -ne [IntPtr]::Zero) {
+        if (-not [ApsisKeys]::Focus($mainHwnd)) {
             Write-Output "WARNING: could not focus emulator for step $($step.T):$($step.Keys) - keys will not arrive"
         }
+    } else {
+        # Focus() is the ONLY writer of LastFocusClicked, so skipping it leaves whatever
+        # the PREVIOUS step set — and the drain guard below reads it. Clear it here so a
+        # step that never focused cannot inherit a stale true (a needless 400 ms) or, worse,
+        # a stale false that skips the drain the crash fix exists to provide.
+        [ApsisKeys]::LastFocusClicked = $false
     }
     Start-Sleep -Milliseconds 300
+
+    # CRASH FIX (2026-09-07): if Focus() just had to fall back to its real-click
+    # loop (window was not already foreground), give Qt extra time to fully drain
+    # those synthetic mouse messages BEFORE any SendInput touch follows them - the
+    # two interleaving back-to-back was the measured trigger for Azahar's
+    # libstdc++ std::terminate() abort. Keyboard-only steps and steps where the
+    # window was already focused (the common case, mid-run) pay nothing extra.
+    if ($step.IsTouch -and [ApsisKeys]::LastFocusClicked) {
+        Start-Sleep -Milliseconds 400
+    }
 
     if ($step.IsTouch) {
         if ($touchHwnd -eq [IntPtr]::Zero) {
             Write-Output "WARNING: no touch child window - skipping step $($step.T):$($step.Keys)"
         } elseif ($step.IsTouchUp) {
-            [ApsisKeys]::TouchUp($lastTX, $lastTY)
+            [ApsisKeys]::TouchUp()
             Write-Output "touch UP at screen ($lastTX,$lastTY)"
             $touchDown = $false
         } else {
@@ -562,7 +635,7 @@ foreach ($step in $plan) {
 
 foreach ($k in $held) { [ApsisKeys]::Up($VK[$k]) }
 if ($touchDown -and $touchHwnd -ne [IntPtr]::Zero) {
-    [ApsisKeys]::TouchUp($lastTX, $lastTY)
+    [ApsisKeys]::TouchUp()
     Write-Output "final cleanup: released stylus at screen ($lastTX,$lastTY)"
 }
 if ($needsTouch) {

@@ -112,6 +112,12 @@ SS     = 2     # sheet texels per screen pixel at zoom 1 (the supersample factor
 HPAD = 1
 VPAD = 1
 
+# How far a glyph's antialiased edge may reach past its own advance box before the build
+# fails. One texel is half a screen pixel and is what Consolas actually does on four
+# glyphs; see the long note in build_sheet's UV loop for why cropping it is the right
+# trade and what a larger number would really mean.
+INK_OVERHANG_TEXELS = 1
+
 GRID_COLS = 16
 GRID_ROWS = 6          # 96 slots for 95 glyphs — see the "holes" note below
 
@@ -268,10 +274,40 @@ def build_sheet(face_path, m):
 
     alpha = canvas.load()
 
-    # Tight ink boxes, scanned off the rasterized canvas rather than trusted from
-    # getbbox(): the canvas is the thing being shipped, so it is also the thing being
-    # measured. A fully blank cell (space, and any future blank slot) yields an empty
-    # rect, which text.c reads as "advance only, draw nothing".
+    # The ink is still SCANNED off the rasterized canvas — the canvas is the thing being
+    # shipped, so it is also the thing being measured — but only to answer two questions:
+    # is this cell blank, and does its ink stay inside the advance box. A fully blank cell
+    # (space, and any future blank slot) yields an empty rect, which text.c reads as
+    # "advance only, draw nothing".
+    #
+    # THE RECT EMITTED IS THE ADVANCE BOX, NOT THE TIGHT INK BOX. Fixed 2026-08-24; the
+    # module docstring above always said "the UV rect spans the glyph's ADVANCE BOX, not
+    # merely its ink", and the code below said otherwise, which is a bug you can only see
+    # by looking at the screen.
+    #
+    # WHY IT MATTERS: source/gfx/text.c sizes every glyph quad from the ADVANCE and the
+    # LINE HEIGHT (FONT_ADV_PX[idx] * z wide, FONT_LINE_PX * z tall) — it has no per-glyph
+    # offset table and therefore no way to place a smaller rect inside a larger box. Handed
+    # a tight ink rect, it stretched that ink to fill the whole cell. Every glyph came out
+    # distorted by its own private factor, which is most of the "blurry font": nearest
+    # sampling at a non-integer magnification thickens and thins stems along a string.
+    # The small glyphs were not merely soft, they were WRONG — MEASURED on Azahar
+    # 2026-08-24, scratchpad/p20warp: '-' (ink 8x2 texels) rendered as a solid full-height
+    # vertical bar, so the HUD's "-15 W" read as a block followed by "15 W", and '.' (ink
+    # 4x4) rendered as a fat mid-height square, so "4.9 t" read as "4[block]9 t".
+    #
+    # With the advance box, the quad is adv_px x 12 screen pixels sampling adv_px*SS x
+    # CELL_H = adv_px*2 x 24 texels: exactly SS texels per pixel in BOTH axes, which is
+    # the one-for-one nearest mapping the whole generator was designed around. The full
+    # cell height also means every glyph on a line shares one top and one bottom, so
+    # baselines line up by construction rather than by luck.
+    #
+    # THE OVERHANG. Pillow lays a faint antialiased texel just past the advance on four
+    # glyphs of Consolas — MEASURED: '&', 'Q', 'Y', '_', one texel each, i.e. half a
+    # screen pixel of edge coverage. Clipping that is invisible; stretching every glyph
+    # to avoid it was not. One texel is tolerated and anything worse is a hard failure,
+    # because a face whose ink genuinely leaves its advance box needs a real bearing
+    # table in text.c, not a silently cropped sheet.
     uvs = []   # per glyph: (u_x0, v_y0, u_x1, v_y1) in blob texels, exclusive x1/y1
     for code in range(ASCII_FIRST, ASCII_LAST + 1):
         index = code - ASCII_FIRST
@@ -289,14 +325,21 @@ def build_sheet(face_path, m):
         if x1 < x0:
             uvs.append(None)                       # blank glyph — space or spare slot
             continue
-        # Outward to even boundaries, clamped to this cell so a snapped edge can never
-        # reach into the neighbour's territory (padding guarantees there is room).
-        rx0 = max(cx, snap_down_even(x0))
-        ry0 = max(cy, snap_down_even(y0))
-        rx1 = min(cx + CELL_W, snap_up_even(x1 + 1))
-        ry1 = min(cy + CELL_H, snap_up_even(y1 + 1))
-        assert rx0 >= cx and rx1 <= cx + CELL_W, "snapped X rect escaped cell %r" % ch
-        assert ry0 >= cy and ry1 <= cy + CELL_H, "snapped Y rect escaped cell %r" % ch
+
+        ch = chr(code)
+        # The SAME pen and advance the rasterizing loop above used, recomputed from the
+        # same two inputs rather than carried across in a third list.
+        adv_tex = advances_px[index] * SS
+        pen     = cx + snap_down_even((CELL_W - adv_tex) // 2)
+
+        rx0, ry0 = pen, cy
+        rx1, ry1 = pen + adv_tex, cy + CELL_H
+        assert rx0 >= cx and rx1 <= cx + CELL_W, "advance box escaped cell %r" % ch
+        assert x0 >= rx0 - INK_OVERHANG_TEXELS and x1 <= rx1 - 1 + INK_OVERHANG_TEXELS, (
+            "ink of %r leaves its advance box by more than %d texel(s): ink x %d..%d, "
+            "box x %d..%d — this face needs a bearing table in text.c"
+            % (ch, INK_OVERHANG_TEXELS, x0, x1, rx0, rx1 - 1))
+        assert y0 >= ry0 and y1 <= ry1 - 1, "ink of %r leaves its cell vertically" % ch
         uvs.append((rx0, ry0, rx1, ry1))
 
     # L coverage -> RGBA blob: opaque white ink, alpha = coverage. Text is tinted by the
@@ -507,9 +550,17 @@ def render_zoomed_line(text, zoom, advances_px, uvs, sheet_over_void_rgba):
                 for pxx in range(adv * zoom):
                     tx = x0 + (pxx * SS // zoom)
                     o = ((ty) * BLOB_W + tx) * 4
-                    a = sheet_over_void_rgba[o + 3:o + 4]
+                    # The whole RGBA texel, not just its alpha byte. Fixed 2026-08-24:
+                    # this used to read [o+3:o+4] — ONE byte — and assign it into a
+                    # FOUR-byte slice of a bytearray, and a bytearray slice assignment
+                    # of the wrong length RESIZES the buffer rather than failing. Every
+                    # glyph therefore shortened the image by three bytes and shifted
+                    # everything after it, so the proof's specimen lines came out as
+                    # colour noise and the PNG ended three bytes short per texel — which
+                    # is why Pillow called the file truncated.
+                    px4 = sheet_over_void_rgba[o:o + 4]
                     d = ((py) * w + cursor * zoom + pxx) * 4
-                    img[d:d + 4] = a
+                    img[d:d + 4] = px4
         cursor += adv
     return w, h, bytes(img)
 

@@ -24,6 +24,98 @@
 // The leg extension FRACTION (P14) is the one piece of gear state here, and it is still
 // a number rather than a drawing: this module advances it and hands it to whoever draws
 // the craft and to the one contact site in phys/craftbody.c, with no opinion about either.
+//
+// P17 ADDED TWO MORE SUCH NUMBERS, AND NO DRAWING
+// ------------------------------------------------
+// steve, 2026-08-23: *"Make sure parachutes actually function, deploy, have an animation,
+// and wobble."* An audit of this module against that sentence found the first two true and
+// the last two absent: the phase snapped between PACKED, DROGUE and FULL in one frame, and
+// nothing anywhere swung. So `inflate` and `sway` join `leg_frac` as gear state — an
+// INFLATION fraction that opens the canopy over a fifth of a second instead of instantly,
+// and a SWAY angle that hangs the canopy off its risers like a pendulum and never quite
+// settles. Both are still numbers, advanced here and drawn by scene/world.c, for the reason
+// the leg fraction is: the host suite can run a whole descent in a loop and assert that the
+// canopy inflates monotonically and that the swing stays inside its limit, and neither of
+// those is a question anybody should have to answer by looking at a handheld.
+//
+// P18 MADE THE INFLATION FRACTION THE DRAG, AND ADDED A WAY TO LOSE THE CANOPY
+// -----------------------------------------------------------------------------
+// P17 left a scope line here saying the drawn inflation deliberately did NOT touch the
+// drag, and that `mechChuteArea` still stepped with the PHASE. That was defensible while
+// the canopy was only being animated. It is not defensible as physics, and steve's
+// 2026-08-24 brief — *"Make sure there are parachutes and drogue chutes that fully deploy
+// and work"*, *"Aerodynamics work properly as well as air resistance"* — is about the
+// physics. Stepping the AREA with the phase meant the drag force multiplied by exactly
+// four (1/MECH_CHUTE_DROGUE_FRACTION) inside a single 1/60 s substep at the drogue-to-full
+// transition, and by infinity-from-zero at deployment. A step change in force is the one
+// input an explicit integrator cannot take: it is what the clamp in phys/craftbody.c spent
+// its whole comment block apologising for, and the craft visibly jerked.
+//
+// So `inflate` is now the single source of canopy size, the physics reads it, and it is
+// advanced by mechChuteUpdate rather than by mechChuteAnimate — the state machine owns it,
+// so a caller that runs the machine cannot get a canopy with no area. Area is `inflate`
+// SQUARED because `inflate` is a linear size: a settled drogue is 0.5 linear and therefore
+// 0.25 of the area, which is MECH_CHUTE_DROGUE_FRACTION exactly, and a settled main is 1
+// and 1. Both endpoints are bit-identical to what P17 shipped; only the path between them
+// changed, from a step to a ramp about a tenth of a second long.
+//
+// The second half is MECH_CHUTE_TORN. A canopy that got through the deployment gates and
+// was then driven back up — a powered dive under chute, an aerobraking pass into thicker
+// air — used to survive any speed at all, for ever, because the gates were only ever
+// checked once at deployment. It now tears at MECH_CHUTE_RIP_Q and collapses; see there.
+
+// -------------------------------------------------------------------------------
+// P17 chute animation and wobble
+// -------------------------------------------------------------------------------
+//
+// The canopy's linear size in the drogue phase. It is the SQUARE ROOT of
+// MECH_CHUTE_DROGUE_FRACTION, and it is written as a separate constant with that fact stated
+// rather than as a sqrtf() call, because 0.5f is exact in binary and sqrtf(0.25f) is a
+// function call in a header's worth of comment: the identity is the thing worth pinning, and
+// tests/test_mechanics.c pins it. P17 called this "the DRAWN canopy's" size because the
+// renderer was its only reader; since P18 it is also the size mechChuteArea squares, so the
+// drawn drogue and the integrated drogue are the same number by construction rather than by
+// two constants agreeing.
+#define MECH_CHUTE_DROGUE_SCALE 0.5f
+
+// Inflation travel in linear-size fractions per second. A real canopy fills in a few tenths
+// of a second — fast enough to read as a snatch, slow enough to have frames in it. At 4.5/s
+// a main goes drogue-to-full (0.5 to 1.0) in ~0.11 s and packed-to-drogue in the same, which
+// is six or seven frames on a 60 Hz handheld: an animation rather than a teleport, and short
+// enough that it still feels like something let go rather than unfolded.
+#define MECH_CHUTE_INFLATE_RATE 4.5f
+
+// Largest swing off the risers, radians. 0.30 rad is 17 degrees — the top of what a stable
+// canopy actually does, and past which the drawn canopy starts to lie about where its drag
+// is coming from (the force is applied along the riser in phys/craftbody.c, and this angle
+// deliberately does NOT feed back into it — see WOBBLE IS A DRAWING below).
+#define MECH_CHUTE_SWAY_MAX 0.30f
+
+// Lateral airspeed, m/s, that deflects the canopy fully to MECH_CHUTE_SWAY_MAX. A descent
+// under canopy in still air is a few m/s of drift; 25 m/s is a genuine crosswind-equivalent,
+// so ordinary descents use a fraction of the range and a craft still moving sideways fast
+// after deployment pins it over. Linear to the cap rather than quadratic: this is a picture
+// of a hanging load, not a drag law.
+#define MECH_CHUTE_SWAY_REF 25.0f
+
+// The pendulum itself. A canopy-and-payload hangs on risers metres long, which puts its
+// natural swing under half a hertz — slow enough to watch. Damping is deliberately LIGHT
+// (zeta 0.12): a well-damped canopy stops swinging within a second and then hangs dead
+// straight, which is precisely the "no wobble" this was written to fix.
+#define MECH_CHUTE_SWAY_HZ   0.45f
+#define MECH_CHUTE_SWAY_ZETA 0.12f
+
+// And the thing that keeps it moving once the lateral speed has bled off. A real canopy
+// never hangs still — it sheds vortices off its own rim — so a small oscillating term is
+// added to the target angle. Its frequency is deliberately NOT the natural one: at 0.31 Hz
+// against a 0.45 Hz pendulum the two beat against each other and the swing never repeats on
+// a period the eye can catch, which is what separates a wobble from a metronome.
+//
+// DETERMINISTIC, NOT RANDOM. rand() would make two runs of the same descent differ, which
+// would make every screenshot comparison in tools/ useless, and the beat above already buys
+// the irregularity randomness would have.
+#define MECH_CHUTE_DRIVE_HZ  0.31f
+#define MECH_CHUTE_DRIVE_RAD 0.12f
 
 #pragma once
 
@@ -78,6 +170,26 @@
 // is therefore 4x the drogue. Stated as the fraction rather than two areas so data/parts.txt
 // declares ONE number (the full canopy) and the ladder between phases is fixed physics.
 #define MECH_CHUTE_DROGUE_FRACTION 0.25f
+
+// P18. Dynamic pressure, pascals, at which an OPEN canopy tears away and stops being a
+// parachute. Expressed as q rather than as a speed on purpose: fabric fails to LOAD, not
+// to velocity, and a chute streaming at 400 m/s through the top of Mars' atmosphere is
+// carrying less than one at 120 m/s at Earth sea level. A speed limit would rip the first
+// and spare the second, which is backwards.
+//
+// The number is a structural margin over the worst opening the gates can legally allow.
+// mechChuteCanDeploy lets a canopy out at up to MECH_CHUTE_SAFE_SPEED, and the densest air
+// in the game is Earth sea level, rho 1.225 — so the hardest legal opening load is
+//
+//     q_open = 0.5 * 1.225 * 250^2 = 38,281 Pa
+//
+// and the canopy must obviously survive that, because the game hands it out. Doubling it
+// is the ordinary way a fabric structure is rated — design load, then a factor of two —
+// and it lands at 76,562 Pa, which the same craft reaches at about 354 m/s at sea level.
+// So a chute opened inside the rules is never at risk from its own deployment, and one
+// driven back up past roughly 1.4x the deployment cap in dense air is gone. Both halves
+// of that sentence are what makes this a rule rather than a punishment.
+#define MECH_CHUTE_RIP_Q 76562.5f
 
 // Metres a deployed leg's foot sits below the part's own hull bottom. Measured from the
 // LEG's hull, not the craft's: wherever the builder mounts legs_small, its feet reach 0.8 m
@@ -142,7 +254,13 @@
 typedef enum {
 	MECH_CHUTE_PACKED = 0,   // stowed; contributes no area, refuses nothing
 	MECH_CHUTE_DROGUE = 1,   // small canopy out: stabilises, then buys time
-	MECH_CHUTE_FULL   = 2    // main canopy out: full area until the body dies
+	MECH_CHUTE_FULL   = 2,   // main canopy out: full area until the body dies
+	// P18. Torn off at MECH_CHUTE_RIP_Q. Terminal and IRRECOVERABLE — mechChuteTryDeploy
+	// refuses it exactly as it refuses DROGUE and FULL, because a chute you can re-pack in
+	// flight is a chute the rip limit costs nothing to hit. Appended rather than inserted
+	// so PACKED/DROGUE/FULL keep the integers phys/craftbody.h's craftBodyChutePhase has
+	// been handing to the HUD since P6.
+	MECH_CHUTE_TORN   = 3
 } MechChutePhase;
 
 typedef struct {
@@ -151,6 +269,31 @@ typedef struct {
 	// Seconds accumulated in the CURRENT phase. Meaningless while PACKED (there is no
 	// timer to run) and frozen while FULL (nothing is waited for).
 	float t_in_phase;
+
+	// The canopy's linear size, 0 packed to 1 fully out, eased toward whatever the phase
+	// commands. A separate number from `phase` for the same reason `leg_frac` is separate
+	// from `legs_out`: the command is instant and the fabric is not.
+	//
+	// P18 moved its advance out of mechChuteAnimate and into mechChuteUpdate, and made
+	// mechChuteArea read it. It is no longer only a drawing — it is the canopy's size, and
+	// the physics squares it. The move is the point: a caller that ticks the state machine
+	// and never animates now gets a chute that opens and brakes, where before it would have
+	// got one that changed phase with `inflate` stuck at zero.
+	float inflate;
+
+	// P17. The pendulum: the canopy's swing off the riser in radians, and its rate in
+	// radians per second. Two floats rather than one because a swing that has no velocity
+	// is not a swing — it is a value being set, and it stops the moment the thing driving
+	// it stops. See MECH_CHUTE_SWAY_HZ.
+	float sway;
+	float sway_v;
+
+	// P17. Seconds since this chute left PACKED, and unlike `t_in_phase` it never resets
+	// or freezes. It exists solely to drive the vortex-shedding term in mechChuteAnimate,
+	// which needs a clock that keeps running after the canopy reaches FULL — the exact
+	// moment `t_in_phase` stops. Wrapped in mechChuteAnimate rather than left to grow, so
+	// a craft that hangs under canopy for an hour keeps its float precision.
+	float t_live;
 } MechChuteState;
 
 // The deployment gates, as one predicate so the caller and the state machine cannot grow
@@ -165,13 +308,29 @@ bool mechChuteCanDeploy(float altitude_m, float speed_ms);
 // pressed the button.
 bool mechChuteTryDeploy(MechChuteState *cs, float altitude_m, float speed_ms);
 
-// Advance the timer by `dt` seconds. DROGUE transitions to FULL once it has held for
-// MECH_CHUTE_FULL_DELAY; every other phase is a no-op. Safe to call at any cadence — the
-// timer accumulates whatever the caller feeds it.
-void mechChuteUpdate(MechChuteState *cs, float dt);
+// Advance the state machine by `dt` seconds through air of density `rho` kg/m^3 at an
+// airspeed of `speed_ms`. Three things happen here, in this order:
+//
+//   1. THE RIP CHECK, first, because a canopy that tore this tick must not also spend the
+//      tick inflating. An open chute at a dynamic pressure above MECH_CHUTE_RIP_Q goes to
+//      MECH_CHUTE_TORN and never comes back. A PACKED chute is not exposed to the airflow
+//      and cannot tear, whatever the craft is doing.
+//   2. THE TIMER. DROGUE transitions to FULL once it has held for MECH_CHUTE_FULL_DELAY;
+//      every other phase has nowhere to go. Safe to call at any cadence — the timer
+//      accumulates whatever the caller feeds it.
+//   3. THE INFLATION, eased toward the size the (possibly just-changed) phase commands at
+//      MECH_CHUTE_INFLATE_RATE. P18 moved this here from mechChuteAnimate because
+//      mechChuteArea now reads it and the physics must not depend on the renderer's tick.
+//
+// A non-positive `dt` still runs the rip check — a chute does not survive a paused frame by
+// being paused — but advances neither the timer nor the inflation.
+void mechChuteUpdate(MechChuteState *cs, float speed_ms, float rho, float dt);
 
-// Canopy area in m^2 right now: 0 when packed, MECH_CHUTE_DROGUE_FRACTION of `full_area`
-// in DROGUE, all of it in FULL.
+// Canopy area in m^2 right now: `full_area` scaled by the SQUARE of the inflation fraction,
+// because that fraction is a linear size. A settled drogue is 0.5 linear and so exactly
+// MECH_CHUTE_DROGUE_FRACTION of the area; a settled main is exactly all of it; and the ramp
+// between them takes about a tenth of a second instead of one substep. Zero when PACKED,
+// whatever `inflate` holds, so a chute that has never been ticked cannot brake.
 float mechChuteArea(const MechChuteState *cs, float full_area);
 
 // Chute drag in newtons, opposite `vel`, through air of density `rho` kg/m^3:
@@ -183,6 +342,38 @@ float mechChuteArea(const MechChuteState *cs, float full_area);
 // The direction convention matches aero.h's: pass the SAME velocity vector you got from
 // the solver, get back a force that opposes it.
 vec2 mechChuteDrag(const MechChuteState *cs, float full_area, vec2 vel, float rho);
+
+// P17. Advance the canopy's SWING by `dt` seconds under `lateral_ms` — the component of the
+// body's airspeed ACROSS the riser, in metres per second, signed, so a craft sliding
+// screen-right pushes the canopy screen-left.
+//
+// P18 took the INFLATION out of here; mechChuteUpdate owns it now, because the physics reads
+// it. What is left is the pendulum, which is still nothing but a drawing.
+//
+// WOBBLE IS A DRAWING, NOT A FORCE. The swing angle is never fed back into mechChuteDrag and
+// never reaches phys/craftbody.c's force application: the drag stays along the riser exactly
+// as it always has. Making the canopy's swing pull the craft would be a flight-model change
+// nobody asked for, and it would put a lightly-damped oscillator inside a solver loop where
+// its stability is bounded by the substep rather than by this file's own arithmetic. The
+// canopy hangs and swings; the rocket underneath it descends the way it always did.
+//
+// Separate from mechChuteUpdate rather than folded into it because a caller that skips
+// drawing can skip this one and keep the physics bit-identical — which since P18 is a
+// stronger claim than it was, and the reason the inflation had to move out of here rather
+// than the swing moving in.
+//
+// A non-positive dt animates nothing, matching mechLegStep: a paused frame must not move.
+void mechChuteAnimate(MechChuteState *cs, float lateral_ms, float dt);
+
+// P17. The drawn canopy's linear size right now, 0..1 — `inflate`, clamped, and 0 for a NULL
+// state. Named rather than read off the struct so scene/world.c's draw path asks a question
+// instead of reaching into gear state it does not own.
+float mechChuteInflation(const MechChuteState *cs);
+
+// P17. The canopy's current swing off the riser, radians, positive one way and negative the
+// other. Clamped to MECH_CHUTE_SWAY_MAX on the way out rather than only on the way in, so a
+// caller drawing from it cannot be handed an angle the header promised could not happen.
+float mechChuteSway(const MechChuteState *cs);
 
 // -------------------------------------------------------------------------------
 // Landing legs

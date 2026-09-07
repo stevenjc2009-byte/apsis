@@ -165,6 +165,17 @@ bool nodeTimeAtTrue(const Orbit *o, double nu, double after, double *out_t)
 			t += k * period;
 			while (t < after)
 				t += period;
+
+			// P24, wave 6 — THE JUMP GETS ITS OWN FINITENESS CHECK. Every input to this
+			// function is checked above, but `k * period` is a product of two finite
+			// numbers that can still overflow to infinity: `after` is a simulation time
+			// the player can drag arbitrarily far ahead under time warp, and a short
+			// period divides into it to give an enormous k. An infinite t then walks
+			// straight past the `while` (infinity is not less than anything) and out
+			// through *out_t as a manoeuvre node scheduled at the end of time, which the
+			// caller has no reason to distrust because this function returned true.
+			if (!isfinite(t))
+				return false;
 		}
 	} else {
 		// An open orbit passes through any given true anomaly exactly once, ever.

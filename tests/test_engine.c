@@ -205,6 +205,66 @@ void test_engine(void)
 		             craftFuelBurn(&s_fuel, &s_ship, 10.0f), 0.0f, 0.0f);
 	}
 
+	// ---- NaN burn request defence (P24, wave 7) ------------------------------------------
+	// `kg <= 0.0f` is false for a NaN kg, so the old guard let it straight through to
+	// `frac = kg / total`, which came out NaN, and the per-tank loop then wrote NaN into
+	// EVERY tank in the group. Refilled fresh here so the dry tanks left by the block above
+	// cannot mask a poisoned tank as "already zero".
+	{
+		craftFuelInit(&s_fuel, &s_ship);
+		const float before_total = craftFuelRemaining(&s_fuel);
+		const float before_tank0 = s_fuel.remaining[0];
+		const float before_tank1 = s_fuel.remaining[1];
+
+		const float got = craftFuelBurn(&s_fuel, &s_ship, NAN);
+		CHECK_NEAR_F("a NaN burn request returns zero", got, 0.0f, 0.0f);
+		CHECK_TRUE("...and leaves the engine's tank bit-for-bit untouched",
+		           s_fuel.remaining[0] == before_tank0);
+		CHECK_TRUE("...and the fuel tank's too",
+		           s_fuel.remaining[1] == before_tank1);
+		CHECK_TRUE("...neither of which is now NaN",
+		           !isnan(s_fuel.remaining[0]) && !isnan(s_fuel.remaining[1]));
+		CHECK_NEAR_F("...and total remaining fuel is unchanged",
+		             craftFuelRemaining(&s_fuel), before_total, 0.0f);
+
+		// Positive control: an ordinary burn right after still drains exactly what it asks
+		// for. Without this a guard broad enough to reject every request would pass the
+		// checks above for the wrong reason.
+		const float got2 = craftFuelBurn(&s_fuel, &s_ship, 200.0f);
+		CHECK_NEAR_F("an ordinary burn afterwards still removes exactly 200 kg",
+		             got2, 200.0f, 1e-3f);
+		CHECK_NEAR_F("...leaving 3400 kg", craftFuelRemaining(&s_fuel), 3400.0f, 1e-2f);
+	}
+
+	// ---- NaN throttle defence (P24, wave 7) ----------------------------------------------
+	// Neither craftGroupMassFlow's own `< 0 / > 1` pair nor engine.c's identical clamp01 stop
+	// a NaN throttle — every comparison against NaN is false — so both used to let it
+	// straight through to the multiply that produces the mass flow or thrust figure.
+	{
+		// Fresh, full, valid tanks of its own — not the tanks the NaN-burn test above just
+		// exercised. Without this, craftThrust's own craftGroupHasFuel check would see a
+		// NaN sum from an already-poisoned tank, return false, and short-circuit BEFORE the
+		// clamp this test exists to exercise — a pass for the wrong reason.
+		CraftFuel fresh_fuel;
+		craftFuelInit(&fresh_fuel, &s_ship);
+
+		CHECK_NEAR_F("a NaN throttle gives zero mass flow, not NaN",
+		             craftMassFlow(&s_ship, NAN), 0.0f, 0.0f);
+		CHECK_NEAR_F("a NaN throttle gives zero engine thrust, not NaN",
+		             engineThrust(eng, NAN, 1.0f), 0.0f, 0.0f);
+		CHECK_NEAR_F("a NaN throttle gives zero craft thrust, not NaN",
+		             craftThrust(&s_ship, &fresh_fuel, NAN, 1.0f), 0.0f, 0.0f);
+
+		// Positive control: an ordinary throttle right next to it still gives the real
+		// figures, so the guards above are not just refusing everything.
+		CHECK_NEAR_F("...while an ordinary mass flow is still the real 42.935 kg/s",
+		             craftMassFlow(&s_ship, 1.0f), 42.9354f, 1e-3f);
+		CHECK_NEAR_F("...and an ordinary engine thrust is still the real 120 kN",
+		             engineThrust(eng, 1.0f, 0.0f), 120000.0f, 1.0f);
+		CHECK_NEAR_F("...and an ordinary craft thrust with fresh tanks is the real 105.26 kN",
+		             craftThrust(&s_ship, &fresh_fuel, 1.0f, 1.0f), 105263.16f, 1.0f);
+	}
+
 	// ---- burn time, integrated the way the game will --------------------------------------
 	// 3600 kg at 42.9354 kg/s is 83.85 s. Stepped at 1/60 s so the loop is the real one,
 	// not a division dressed up as a test.

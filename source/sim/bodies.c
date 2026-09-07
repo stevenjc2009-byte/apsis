@@ -39,17 +39,37 @@
 // there, and it is the only honest way to make Mars feel like Mars — see the note on
 // `atmo_rho0` in aero.c.
 //
-// GAS GIANTS (P8) — the fields exist, the rows do not yet. `star`, `gas`, `cloud_top` and
-// `kill_radius` are live in sim/celestial_rules.h and fully host-tested, but no row in THIS
-// table is gas-classed: PLAN.md:19-20 scoped the launch system to "inner system + moons",
-// and appending Jupiter or Saturn is a content change with a save-format consequence —
-// worldsave.c's mission line writes exactly BODIES_COUNT earned[] bytes — so it waits for
-// the phase that owns it, per the append-only rule on the enum in bodies.h. When they are
-// added, the sane values are already decided: cloud tops at the reference radius plus
-// APSIS_KM(300) of haze (Jupiter's real cloud decks sit within a few hundred kilometres of
-// the 1-bar level), crush at the reference radius itself — reach the "surface" and pressure
-// has you — and an atmosphere whose height reaches the cloud tops with a rho0 in the tens,
-// which is what makes the pass-through drag heavy without any new force code.
+// GAS GIANTS (P5) — the rows now exist, and they are the ones P8 said they would be. `star`,
+// `gas`, `cloud_top` and `kill_radius` have been live in sim/celestial_rules.h since P8 with
+// nothing in this table to apply to; steve reversed PLAN.md:19-20's "no Jupiter at launch"
+// and the two rows below fill them in at exactly the values P8's note had already settled:
+//
+//   cloud_top   = APSIS_KM(300) of haze above the reference radius. Jupiter's real cloud
+//                 decks sit within a few hundred kilometres of the 1-bar level, so 300 real
+//                 km is the honest depth and it scales like every other length.
+//   kill_radius = the reference radius itself. Reach the "surface" and pressure has you;
+//                 there is no surface to land on, which is the whole point of the class.
+//   the air     = an atmosphere whose height reaches exactly the cloud tops, so the drag
+//                 band and celestialInGasCloud's zone are the same band, with a rho0 in the
+//                 tens so the pass-through is heavy without any new force code.
+//
+// THE ONE PLACE THIS IS NOT REAL DATA is that rho0. Jupiter's density AT the 1-bar level is
+// 0.16 kg/m^3 and Saturn's is 0.19 — thinner than Earth's air, which would make a fall into
+// a giant a fall through nothing. The band being modelled is not the 1-bar level though: it
+// is the whole crushing descent below it, compressed into APSIS_KM(300), and Jupiter's real
+// atmosphere passes tens of kg/m^3 a few hundred kilometres down. So the number written is
+// the deep-atmosphere density the band stands for, not the 1-bar one, and the RATIO between
+// the two rows is kept exactly real — 0.19 / 0.16 = 1.1875, so Saturn's 38 is Jupiter's 32
+// times that. Saturn really is the less dense giant at depth and the denser one at 1 bar.
+//
+// The consequence, stated because it is a gameplay fact and not a bug: a 300-scaled-km band
+// on a body whose orbital speed is 9.4 km/s is about a second and a half of drag before the
+// crush rule fires. The giant kills by pressure, not by aerobraking, which is what
+// celestial_rules.h says it does.
+//
+// NO RINGS. Saturn's row carries no ring data because a ring is a thing to DRAW and this
+// file is a thing to fly; when rings arrive they are a scene/ asset keyed off BODY_SATURN,
+// not a column here.
 // ---------------------------------------------------------------------------------------
 
 static const BodyDef s_bodies[BODIES_COUNT] = {
@@ -132,6 +152,67 @@ static const BodyDef s_bodies[BODIES_COUNT] = {
 		.a = APSIS_KM(23463.2), .e = 0.00033,
 		.argp = DEG(0.0), .m0 = DEG(90.0),
 	},
+
+	// ---- the gas giants (P5) --------------------------------------------------------
+	//
+	// Appended after the Martian moons rather than inserted after Mars, because the enum
+	// is an append-only index — see bodies.h. Read the system by `a`, not by row order.
+	//
+	// The radius of a giant is a CONVENTION, not a surface: both figures below are the
+	// NASA fact sheets' equatorial radius at the 1-bar level, which is the reference every
+	// other number about the body is quoted against, and it is what `kill_radius` is set
+	// to. Surface gravity is likewise the 1-bar equatorial figure, and like every other
+	// row it is left REAL — a 1:20 Jupiter you could leave with a Moon lander would not be
+	// Jupiter.
+	[BODY_JUPITER] = {
+		.name = "Jupiter", .parent = BODY_SUN,
+		// 71,492 km at 1 bar, 24.79 m/s^2. Scaled radius 3,574,600 m — eleven times
+		// Earth's, exactly as in reality, because both divide by the same 20.
+		.radius = APSIS_KM(71492.0), .surface_g = 24.79, .seed = 0xff51afd7u,
+		// 778,479,000 km, e = 0.0489. Longitude of perihelion 14.75 degrees; mean
+		// longitude at J2000 is 34.40, so m0 = 34.40 - 14.75 = 19.64 — the same
+		// reduction every planet above uses.
+		.a = APSIS_KM(778479000.0), .e = 0.0489,
+		.argp = DEG(14.75), .m0 = DEG(19.64),
+		// Height = cloud_top exactly: the drag band IS the pass-through zone. Scale
+		// height keeps its real ratio to Earth's, as Venus's and Mars's do — Jupiter's
+		// real 27 km against Earth's 8.5 km is 3.176x, so 3.176 * 10,000 = 31,760. It is
+		// twice the depth of the band, which is the point: the air does not thin out on
+		// the way down, it only gets worse.
+		.atmo_height = 15000.0, .atmo_scale_height = 31760.0, .atmo_rho0 = 32.0,
+		.atmo_colour = { 216, 176, 140 },
+		.gas = true,
+		.cloud_top   = APSIS_KM(300.0),
+		.kill_radius = APSIS_KM(71492.0),
+	},
+	[BODY_SATURN] = {
+		.name = "Saturn", .parent = BODY_SUN,
+		// 60,268 km at 1 bar, 10.44 m/s^2 — the giant a player can fall towards for a
+		// long time before anything happens, which is the character worth preserving.
+		.radius = APSIS_KM(60268.0), .surface_g = 10.44, .seed = 0xc4ceb9feu,
+		// 1,426,666,000 km — 9.53668 au, the J2000 semi-major axis, and NOT the
+		// 1,433,530,000 km the fact sheets print under "mean orbital distance" beside
+		// it. Those are different quantities: the mean distance is the time-averaged
+		// radius, which for an eccentric orbit is larger than a, and it is 0.48% larger
+		// here. Every other row in this table is a true semi-major axis — Mars's
+		// 227,939,366 km reproduces its 686.98-day year to 0.01 days — and putting the
+		// mean distance in this slot would give Saturn a 10,833-day year against the
+		// real 10,759, which is a visible 0.7% and would show up as a transfer window
+		// that drifts. Checked both ways before this line was written.
+		// e = 0.0565. Longitude of perihelion 92.43 degrees; mean longitude at J2000 is
+		// 49.95, so m0 = 49.95 - 92.43 = -42.48, taken into 0..360 as 317.52.
+		.a = APSIS_KM(1426666000.0), .e = 0.0565,
+		.argp = DEG(92.43), .m0 = DEG(317.52),
+		// Saturn's real scale height is 59.5 km, exactly 7x Earth's 8.5, so 70,000. Its
+		// air is the most stretched-out of any body in the table, which is real and is
+		// why a Saturn pass-through decelerates less per metre than a Jovian one even
+		// though its rho0 is the higher of the two.
+		.atmo_height = 15000.0, .atmo_scale_height = 70000.0, .atmo_rho0 = 38.0,
+		.atmo_colour = { 228, 205, 150 },
+		.gas = true,
+		.cloud_top   = APSIS_KM(300.0),
+		.kill_radius = APSIS_KM(60268.0),
+	},
 };
 
 const BodyDef *bodiesTable(void)
@@ -205,7 +286,18 @@ int bodiesBuild(System *s, double t)
 			.dir  = 1,
 		};
 
-		const double E  = orbitSolveKepler(b->m0, b->e);
+		// `m0` is the mean anomaly at the EPOCH, which for this table is time zero. `t` is
+		// the time the caller wants the system built at, and it was being ignored: every
+		// body was placed at its epoch position and then handed to systemAddBody stamped
+		// as being at `t`. On a fresh game that is invisible, because t is 0. On a LOADED
+		// SAVE it is a solar system that snaps back to its epoch positions the moment the
+		// world is rebuilt — silently moving every planet, and with it every SOI the
+		// player's saved trajectory was drawn against.
+		//
+		// M(t) = m0 + n t. orbitSolveKepler wraps M itself, so a t of several thousand
+		// years still solves in the same handful of Newton steps.
+		const double M  = b->m0 + orbitMeanMotion(&o) * t;
+		const double E  = orbitSolveKepler(M, b->e);
 		const double nu = orbitTrueFromEccentric(E, b->e);
 
 		wvec2 r, v;

@@ -892,4 +892,121 @@ void test_camera(void)
 			         through, worst, ctrl_through, ctrl_worst);
 		}
 	}
+
+	// ---------------------------------------------------------------------------
+	// 11. cameraFitRadius — the widest zoom that still fits a planet on screen.
+	//
+	// P24, wave 7. Nothing above ever called it: every makeCamera() in this file sets
+	// mpp_max by hand, the way the shipping camera used to be configured before this
+	// function existed to derive it FROM a planet instead. The formula (camera.c:220)
+	// is 2 * r * (1 + margin), the inflated on-screen diameter at 1 m/px, divided by
+	// whichever screen axis is SHORTER — fitting the longer one would clip the planet
+	// top and bottom, which is exactly what the header warns about.
+	// ---------------------------------------------------------------------------
+	{
+		// A camera with the shipping screen, so the hand-derived numbers below can be
+		// checked against a familiar shorter axis: 240 px (SCREEN_H < SCREEN_W).
+		Camera c = makeCamera(1000.0, 0.0, 1.0);
+
+		const double want0 = 2.0 * PLANET_R / (double)SCREEN_H;
+		CHECK_NEAR_D("zero margin is exactly the diameter over the shorter axis",
+		             cameraFitRadius(&c, PLANET_R, 0.0), want0, want0 * 1e-9);
+
+		// A margin of 1.0 (100% extra room) must exactly DOUBLE the answer — the
+		// trickiest claim here, because a margin bug that used (1 + margin) as a
+		// divisor rather than a multiplier would still return a plausible-looking
+		// smaller number instead of the doubled one. Proven able to fail below.
+		const double want1 = 2.0 * PLANET_R * 2.0 / (double)SCREEN_H;
+		CHECK_NEAR_D("a margin of 1.0 exactly doubles the near-zero-margin result",
+		             cameraFitRadius(&c, PLANET_R, 1.0), want1, want1 * 1e-9);
+		CHECK_NEAR_D("...and it is exactly twice the margin-0 answer",
+		             cameraFitRadius(&c, PLANET_R, 1.0), 2.0 * want0, want0 * 1e-9);
+
+		// The SHORTER axis governs, whichever one it is: a portrait screen (240 wide,
+		// 400 tall) has the same 240 px shorter side as the landscape one above and
+		// must give the IDENTICAL answer.
+		Camera portrait;
+		cameraInit(&portrait, wv(PLANET_R + 1000.0, 0.0), 1.0, 240, 400);
+		CHECK_NEAR_D("a portrait screen with the same shorter axis gives the same answer",
+		             cameraFitRadius(&portrait, PLANET_R, 0.0), want0, want0 * 1e-9);
+
+		// A bigger planet needs a larger far-zoom limit — a strict ordering rather than
+		// a second hand-derived number, so this does not just repeat the arithmetic
+		// above under a different name.
+		CHECK_TRUE("a bigger planet needs a larger far-zoom limit",
+		           cameraFitRadius(&c, PLANET_R * 2.0, 0.0) >
+		           cameraFitRadius(&c, PLANET_R, 0.0));
+
+		// Degenerate screen: cameraFitRadius falls back to the camera's OWN mpp rather
+		// than dividing by a shorter axis of zero. Exercised on both axes, because
+		// `shorter` picks whichever is smaller and either one being zero must trip it.
+		Camera zero_w, zero_h, zero_both;
+		cameraInit(&zero_w,    wv(PLANET_R, 0.0), 77.0, 0,   240);
+		cameraInit(&zero_h,    wv(PLANET_R, 0.0), 77.0, 400, 0);
+		cameraInit(&zero_both, wv(PLANET_R, 0.0), 77.0, 0,   0);
+		CHECK_NEAR_D("a zero screen WIDTH falls back to the camera's own mpp",
+		             cameraFitRadius(&zero_w, PLANET_R, 0.0), 77.0, 1e-9);
+		CHECK_NEAR_D("a zero screen HEIGHT falls back to the camera's own mpp",
+		             cameraFitRadius(&zero_h, PLANET_R, 0.0), 77.0, 1e-9);
+		CHECK_NEAR_D("a zero-by-zero screen also falls back rather than dividing by zero",
+		             cameraFitRadius(&zero_both, PLANET_R, 0.0), 77.0, 1e-9);
+
+		// P24, wave 7 — A NaN POSITION, WHICH IS THE CASE THE THREE DEGENERATE-CENTRE
+		// GUARDS WERE WRITTEN FOR AND THE ONE THEY LET THROUGH.
+		//
+		// camera.h states the contract in its own words: a camera with no defined "up"
+		// falls back to +y "rather than returning NaN". All three guards spelled that as
+		// `r <= 0.0`, and `NaN <= 0.0` is FALSE — so a NaN position was the single input
+		// the fallback existed for and the single input that skipped it. Zero was handled;
+		// NaN walked past and came out the other side.
+		//
+		// Why it matters more here than in most places: the camera multiplies EVERY vertex
+		// the frame draws. camera.c's own comment two lines above cameraUp says it — a
+		// screen full of NaN draws nothing at all and looks identical to a dead renderer,
+		// so the player sees a black screen with no error and nothing to report. And
+		// cameraFollow's clamp is worse than transient: with r NaN both `r < lo` and
+		// `r > r_max` are false, so the clamp declines to clamp and writes the NaN
+		// straight back into c->pos. Once in, it never leaves.
+		//
+		// All three are exercised, not just the one with the documented contract, because
+		// they are three separate copies of the same misspelling and a fix applied to one
+		// proves nothing about the other two. Proven able to fail: against the `<= 0.0`
+		// spelling all three of these reported NaN.
+		{
+			Camera nan_cam;
+			cameraInit(&nan_cam, wv((double)NAN, (double)NAN), 10.0, 400, 240);
+
+			const wvec2 up = cameraUp(&nan_cam);
+			CHECK_TRUE("a NaN camera position still has a finite up vector",
+			           isfinite(up.x) && isfinite(up.y));
+			CHECK_NEAR_D("...and it is the documented +y fallback (x)", up.x, 0.0, 1e-12);
+			CHECK_NEAR_D("...and it is the documented +y fallback (y)", up.y, 1.0, 1e-12);
+
+			// Panning from a NaN position must RECOVER to somewhere real, the same way
+			// panning from dead centre lifts to the inner limit, rather than carrying the
+			// NaN forward into the new position.
+			Camera nan_pan;
+			cameraInit(&nan_pan, wv((double)NAN, (double)NAN), 10.0, 400, 240);
+			cameraSetRadiusRange(&nan_pan, PLANET_R, PLANET_R * 100.0);
+			cameraPan(&nan_pan, 1.0, 0.0, 1.0 / 60.0);
+			CHECK_TRUE("panning from a NaN position recovers to a finite one",
+			           isfinite(nan_pan.pos.x) && isfinite(nan_pan.pos.y));
+
+			// cameraFollow ends in a clamp that reads r and decides whether to correct it.
+			// A NaN r fails both comparisons, so the clamp silently agrees the position is
+			// fine and stores it — the failure mode where a guard runs, finds nothing to
+			// object to, and is wrong.
+			Camera nan_follow;
+			cameraInit(&nan_follow, wv((double)NAN, (double)NAN), 10.0, 400, 240);
+			cameraSetRadiusRange(&nan_follow, PLANET_R, PLANET_R * 100.0);
+			cameraFollow(&nan_follow, wv(PLANET_R, 0.0), wv(PLANET_R, 100.0));
+			CHECK_TRUE("following from a NaN position does not store a NaN back",
+			           isfinite(nan_follow.pos.x) && isfinite(nan_follow.pos.y));
+		}
+
+		TEST_LOG("      (Earth, margin 0: %.1f m/px; margin 1.0: %.1f m/px; portrait "
+		         "agrees: %.1f m/px)\n",
+		         cameraFitRadius(&c, PLANET_R, 0.0), cameraFitRadius(&c, PLANET_R, 1.0),
+		         cameraFitRadius(&portrait, PLANET_R, 0.0));
+	}
 }

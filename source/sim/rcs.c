@@ -32,7 +32,12 @@ int rcsSolve(const RcsThruster *t, int n, vec2 centre,
 	for (int i = 0; i < n; i++) {
 		out_level[i] = 0.0f;
 
-		if (t[i].force <= 0.0f)
+		// P24, wave 7: `force <= 0.0f` is false for NaN. Not reachable today — part.c
+		// rejects a non-finite force at parse time, before it ever reaches a RcsThruster —
+		// but widened for consistency with fuel.c/electric.c/mechanics.c/heating.c's
+		// identical guards, all of which treat this as a one-line insurance policy against
+		// whatever the next data-driven source of a thruster turns out to be.
+		if (!(t[i].force > 0.0f))
 			continue;
 
 		bool help = false;
@@ -74,7 +79,8 @@ Wrench rcsResultant(const RcsThruster *t, const float *level, int n, vec2 centre
 
 	for (int i = 0; i < n; i++) {
 		const float l = level ? level[i] : 1.0f;
-		if (l <= 0.0f)
+		// P24, wave 7: same NaN blind spot as rcsSolve's force guard above.
+		if (!(l > 0.0f))
 			continue;
 
 		const vec2 f = v2Scale(t[i].dir, t[i].force * l);
@@ -99,7 +105,8 @@ float rcsTorqueAuthority(const RcsThruster *t, int n, vec2 centre, bool ccw)
 	// directions, not zero in each.
 	float sum = 0.0f;
 	for (int i = 0; i < n; i++) {
-		if (t[i].force <= 0.0f)
+		// P24, wave 7: same NaN blind spot as rcsSolve's force guard.
+		if (!(t[i].force > 0.0f))
 			continue;
 		const float tau = torqueOf(&t[i], centre);
 		if (ccw ? (tau > 0.0f) : (tau < 0.0f))

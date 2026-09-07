@@ -2,6 +2,10 @@
 # or `make -f Makefile.host test` (host), so none of it belongs in the history.
 build/
 build-host/
+# Every parallel and red-arm build dir too. Verification runs pass BUILD=build-redarm,
+# BUILD=build-huddbg, BUILD=build-host-a3 and so on precisely so two concurrent builds
+# cannot corrupt each other's objects, and each one leaves a directory behind.
+build-*/
 cia/build/
 external/box2d/build-3ds/
 external/box2d/build-host/
@@ -14,6 +18,10 @@ apsis.3dsx
 apsis.smdh
 apsis.cia
 apsis.bnr
+# The alternate TARGET= names a verification run links alongside them.
+apsis_*.elf
+apsis_*.3dsx
+apsis_*.smdh
 
 # Emulator captures from the measurement runs. Kept out because they are evidence
 # for one run on one day, and the numbers taken off them are already written down

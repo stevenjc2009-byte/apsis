@@ -10,9 +10,15 @@
 #
 # Node positions are part-local metres too. `engine` names a node defined ABOVE it.
 #
-# SIZES MUST BE WHOLE TEXELS. BRANDING.md fixes the art scale at 1 part-metre = 8 texels,
-# and tools/gen_atlas.py rasterises each sprite at exactly `size * 8` — so a size of 1.6 m
-# would want 12.8 texels and the script stops rather than round it. Keep sizes on 0.125 m.
+# SIZES MUST BE WHOLE TEXELS. The art scale is 1 part-metre = 16 texels — that is
+# TEXELS_PER_METRE in tools/gen_atlas.py, which is the authority, and the script rasterises
+# each sprite at exactly `size * 16`. A size of 1.03 m would want 16.48 texels and the
+# script stops rather than round it. KEEP SIZES ON 0.0625 m.
+#
+# It was 8 until 2026-08-22, when the atlas widened to 1024 and the scale doubled with it.
+# Several per-part comments further down this file still say "8 per metre" and quote texel
+# counts from the old scale; they are stale prose, not a second source of truth. When a
+# comment and TEXELS_PER_METRE disagree, the script wins.
 #
 # Phase 4 was "one part that flies", so it defined exactly two: something to hold the
 # fuel and something to burn it. Phase 5.2 adds the third — something to let go.
@@ -46,7 +52,7 @@
 # demands.
 part tank_half
 	label   Half Tank
-	category tanks
+	category fuel
 	sprite  tank_half
 	size    2.0 2.0
 	mass    200
@@ -56,11 +62,13 @@ part tank_half
 	hull    -1.0 -1.0   1.0 -1.0   1.0 1.0   -1.0 1.0
 	node    top     0.0  1.0
 	node    bottom  0.0 -1.0
+	node    left   -1.0  0.0
+	node    right   1.0  0.0
 end
 
 part tank_small
 	label   Small Tank
-	category tanks
+	category fuel
 	sprite  tank_small
 	size    2.0 4.0
 	mass    400
@@ -70,6 +78,8 @@ part tank_small
 	hull    -1.0 -2.0   1.0 -2.0   1.0 2.0   -1.0 2.0
 	node    top     0.0  2.0
 	node    bottom  0.0 -2.0
+	node    left   -1.0  0.0
+	node    right   1.0  0.0
 end
 
 # THE TANK LAW, now that five tanks obey it and it can be written down once instead of
@@ -86,7 +96,7 @@ end
 # tools/gen_atlas.py demands.
 part tank_tiny
 	label   Tiny Tank
-	category tanks
+	category fuel
 	sprite  tank_tiny
 	size    2.0 1.0
 	mass    100
@@ -96,6 +106,8 @@ part tank_tiny
 	hull    -1.0 -0.5   1.0 -0.5   1.0 0.5   -1.0 0.5
 	node    top     0.0  0.5
 	node    bottom  0.0 -0.5
+	node    left   -1.0  0.0
+	node    right   1.0  0.0
 end
 
 # tank_med is tank_small at one and a half times the height: 2.0 x 6.0 m, one and a half
@@ -104,7 +116,7 @@ end
 # break. Whole texels (16 x 48) as tools/gen_atlas.py demands.
 part tank_med
 	label   Medium Tank
-	category tanks
+	category fuel
 	sprite  tank_med
 	size    2.0 6.0
 	mass    600
@@ -114,6 +126,8 @@ part tank_med
 	hull    -1.0 -3.0   1.0 -3.0   1.0 3.0   -1.0 3.0
 	node    top     0.0  3.0
 	node    bottom  0.0 -3.0
+	node    left   -1.0  0.0
+	node    right   1.0  0.0
 end
 
 # tank_wide is the first part broader than 2.0 m: 4.0 x 4.0 m beside tank_small's
@@ -122,7 +136,7 @@ end
 # (32 x 32) as tools/gen_atlas.py demands.
 part tank_wide
 	label   Wide Tank
-	category tanks
+	category fuel
 	sprite  tank_wide
 	size    4.0 4.0
 	mass    800
@@ -132,6 +146,8 @@ part tank_wide
 	hull    -2.0 -2.0   2.0 -2.0   2.0 2.0   -2.0 2.0
 	node    top     0.0  2.0
 	node    bottom  0.0 -2.0
+	node    left   -2.0  0.0
+	node    right   2.0  0.0
 end
 
 # nose_cone caps a stack, and honesty first about what it does NOT do: the drag model
@@ -146,7 +162,7 @@ end
 # Whole texels (16 x 16).
 part nose_cone
 	label   Nose Cone
-	category utility
+	category aerodynamics
 	sprite  nose_cone
 	size    2.0 2.0
 	mass    100
@@ -163,7 +179,7 @@ end
 # climbs, which looks like a drag bug and is not one.
 part engine_small
 	label   Kestrel
-	category engines
+	category propulsion
 	sprite  engine_small
 	size    2.0 1.5
 	mass    300
@@ -196,7 +212,7 @@ end
 # that fits under it without overhang. All whole texels: 24 x 16 and 32 x 24.
 part engine_mid
 	label   Saker
-	category engines
+	category propulsion
 	sprite  engine_mid
 	size    3.0 2.0
 	mass    450
@@ -213,7 +229,7 @@ end
 
 part engine_big
 	label   Condor
-	category engines
+	category propulsion
 	sprite  engine_big
 	size    4.0 3.0
 	mass    700
@@ -239,7 +255,7 @@ end
 # is 4 texels, and 2.0 x 0.5 lands on whole texels as tools/gen_atlas.py demands.
 part decoupler_small
 	label   Separator
-	category utility
+	category separation
 	sprite  decoupler_small
 	size    2.0 0.5
 	mass    100
@@ -307,7 +323,12 @@ end
 # phase flies at a quarter of this (37.5 m^2), enough to pull a tumbling stack straight
 # without snatching, then the full canopy opens 2.5 s later.
 part parachute_small
-	label   Small Chute
+	# P24, wave 7 — the UTILITY grid had FOUR tiles reading "SMALL" or "LARGE": both chutes and
+	# both leg sets. "Small Chute" is 11 glyphs, cut to 9 and then stripped of its trailing word,
+	# which leaves the size adjective and discards the noun — exactly backwards, because the size
+	# is also printed on the tile's own WxH line and the noun is not printed anywhere else.
+	# Putting the noun first fixes all four at once: CHUTE / BIG CHUTE / LEGS / BIG LEGS.
+	label   Chute
 	category utility
 	sprite  parachute_small
 	size    2.0 1.0
@@ -331,7 +352,8 @@ end
 # assembly arriving at 7 m/s on two legs (~0.57 m of the 0.8 m travel); this entry only
 # states the reach, because reach is geometry and stiffness is physics.
 part legs_small
-	label   Small Legs
+	# P24, wave 7 — see parachute_small: noun first, size to the tile's own WxH line.
+	label   Legs
 	category utility
 	sprite  legs_small
 	size    2.0 0.5
@@ -366,7 +388,11 @@ end
 # that causes it lives. 60 kg: half the separator's shell at half the width - a ring and
 # a latch, mostly air.
 part docking_port
-	label   Docking Port
+	# P24, wave 7 — "Docking Port" is 12 glyphs against a 9-glyph tile budget, so it rendered
+	# as "DOCKING" and collided with docking_port_large. "Dock Port" is exactly 9 and survives
+	# whole, which keeps the word a player actually scans the grid for. Paired with the note
+	# above docking_port_large.
+	label   Dock Port
 	category utility
 	sprite  docking_port
 	size    1.0 0.5
@@ -375,6 +401,860 @@ part docking_port
 	dock    3.0
 	strength 4000000
 	hull    -0.5 -0.25   0.5 -0.25   0.5 0.25   -0.5 0.25
+	node    top     0.0  0.25
+	node    bottom  0.0 -0.25
+end
+
+
+# ======================================================================================
+# PHASE 16 (2026-08-23) — the families the master spec names and steve asked for by hand:
+# "structural pieces working and deployable landing legs, parachutes, more nose cones,
+# different size fuel tanks, different looking engines ... bigger engines, smaller
+# engines, RCS thrusters, command pods".
+#
+# THE SEVEN CATEGORIES are the master spec's, and every part above has been re-filed into
+# them: Fuel, Command, Propulsion, Utility, Aerodynamics, Separation, Structural. The old
+# three (tanks / engines / utility) are gone as names, not as parts — `tanks` became
+# `fuel` and `engines` became `propulsion` so the rail reads the way the spec writes it.
+#
+# THE SIDE NODES ON THE FIVE TANKS are new here too. Every node in this file used to sit
+# on the centreline at a part's top or bottom, so nothing could mount on a FLANK and a fin
+# had nowhere to go. `left` and `right` at half-width, mid-height give radial parts a host.
+# Saves store offsets and never node indices (sim/craftfile.c), so no craft file changed
+# meaning when they appeared.
+# ======================================================================================
+
+# --------------------------------------------------------------------------------------
+# COMMAND. The category the launch gate cares about: steve's rule is that a rocket cannot
+# launch without a command pod, and `crew` is the number that says a part is one (see the
+# field note in source/sim/part.h — it is a count of people, so it is an int, and it is
+# also the flag, like every other capability in this file).
+# --------------------------------------------------------------------------------------
+
+# The pod is the one part in the game shaped like the thing it is rather than like a tube:
+# a truncated cone, wide at the heat shield and narrow at the docking collar. That is the
+# Spaceflight Simulator silhouette, and the measured reason it reads as crew there is not
+# a window — its capsule has none — but VALUE and SHAPE: it is the only DARK, TAPERED part
+# among pale cylinders. gen_atlas.py paints it that way (dark body, tan shield band at the
+# base, one bright collar strip at the top) and nothing else in the atlas competes for it.
+#
+# 500 kg is heavier than any shell here (the nose cone's 100 kg, the separator's 100) and
+# lighter than a full small tank: a pod is structure plus seats plus avionics plus a heat
+# shield, and the point of the mass is that carrying the crew costs you something.
+part command_pod
+	label   Command Pod
+	category command
+	sprite  command_pod
+	size    2.0 2.0
+	mass    500
+	crew    1
+	drag    0.30
+	strength 4000000
+	hull    -1.0 -1.0   1.0 -1.0   0.45 1.0   -0.45 1.0
+	node    top     0.0  1.0
+	node    bottom  0.0 -1.0
+end
+
+# --------------------------------------------------------------------------------------
+# FUEL — two more rungs of THE TANK LAW stated above: 50 kg of structure and 450 kg of
+# fuel per square metre of drawn size. Both land on it exactly.
+# --------------------------------------------------------------------------------------
+
+# The heavy-lift core: 4.0 x 8.0 m, 32 m^2, so 1600 kg dry and 14400 kg of fuel — four
+# times tank_wide and the biggest single part in the game. It exists so a first stage can
+# be ONE join instead of three, which is the same argument tank_med was added on, scaled
+# up. Whole texels (64 x 128).
+part tank_large
+	label   Large Tank
+	category fuel
+	sprite  tank_large
+	size    4.0 8.0
+	mass    1600
+	fuel    14400
+	drag    0.30
+	strength 4000000
+	hull    -2.0 -4.0   2.0 -4.0   2.0 4.0   -2.0 4.0
+	node    top     0.0  4.0
+	node    bottom  0.0 -4.0
+	node    left   -2.0  0.0
+	node    right   2.0  0.0
+end
+
+# tank_wide at half its height: 4.0 x 2.0 m, 8 m^2, 400 kg dry and 3600 kg of fuel. The
+# wide family's short rung — what tank_half is to tank_small — for trimming a fat stage
+# without stepping the diameter. Whole texels (64 x 32).
+part tank_wide_half
+	label   Wide Half Tank
+	category fuel
+	sprite  tank_wide_half
+	size    4.0 2.0
+	mass    400
+	fuel    3600
+	drag    0.30
+	strength 4000000
+	hull    -2.0 -1.0   2.0 -1.0   2.0 1.0   -2.0 1.0
+	node    top     0.0  1.0
+	node    bottom  0.0 -1.0
+	node    left   -2.0  0.0
+	node    right   2.0  0.0
+end
+
+# --------------------------------------------------------------------------------------
+# PROPULSION — "bigger engines, smaller engines ... different looking engines because
+# they all look the same".
+#
+# The three that were here (120 / 180 / 300 kN) were one silhouette at three scales. These
+# three are deliberately three DIFFERENT machines, and the difference is carried by the
+# one number the art reads: the ratio of throat width to exit width, which gen_atlas.py
+# turns into how hard the bell flares. Measured off the Spaceflight Simulator sprites on
+# 2026-08-23: Hawk flares 1.47x, Titan 1.50x, Frontier 2.31x, and the Frontier is also the
+# only BRIGHT bell in that game's whole engine set. This file supplies the flare through
+# the hull; ENGINE_TIERS in tools/gen_atlas.py supplies the rib count and the brightness.
+# --------------------------------------------------------------------------------------
+
+# The smallest engine in the game, and the only one narrower than a 2 m tank: a lander and
+# probe motor. 40 kN is a third of the Kestrel, and the isp is slightly WORSE (240/275, not
+# better) because a small chamber runs cooler and loses proportionally more to the walls —
+# the ladder has to cost something at the bottom as well as at the top. Its gimbal is the
+# widest here at 6 degrees: a light nozzle is the easy one to swing. Whole texels (16 x 16).
+part engine_tiny
+	label   Sparrow
+	category propulsion
+	sprite  engine_tiny
+	size    1.0 1.0
+	mass    100
+	thrust  40000
+	isp     240 275
+	drag    0.40
+	strength 4000000
+	gimbal  6
+	hull    -0.5 -0.5   0.5 -0.5   0.3 0.5   -0.3 0.5
+	node    top     0.0  0.5
+	node    bottom  0.0 -0.5
+	engine  bottom
+end
+
+# The heavy-lift motor: 750 kN, two and a half times the Condor, under a 6 m mount that is
+# wider than any tank so a cluster reads as a first stage rather than as a pedestal. isp
+# 280/320 continues the drift the three original engines established (longer bell buys
+# vacuum performance) and the gimbal falls to 2 degrees for the same reason it fell to 3 —
+# nozzles get heavier to swing. 1400 kg is twice the Condor's metal. Whole texels (96 x 64).
+part engine_huge
+	label   Titan
+	category propulsion
+	sprite  engine_huge
+	size    6.0 4.0
+	mass    1400
+	thrust  750000
+	isp     280 320
+	drag    0.40
+	strength 4000000
+	gimbal  2
+	hull    -3.0 -2.0   3.0 -2.0   2.1 2.0   -2.1 2.0
+	node    top     0.0  2.0
+	node    bottom  0.0 -2.0
+	engine  bottom
+end
+
+# THE VACUUM ENGINE, and the one whose numbers look wrong until you read them: 120 s at sea
+# level against the Kestrel's 250, and 355 s in vacuum against its 285. That is what a big
+# expansion ratio actually does — a bell sized for vacuum over-expands in thick air and
+# wastes most of its exhaust, then beats every sea-level nozzle above the atmosphere. Fly
+# it off the pad and it is the worst engine in the game; fly it as an upper stage and it is
+# the best. 90 kN and 350 kg keep it an upper stage rather than a lifter.
+#
+# The hull is what makes it look like one: a 0.45 m throat under a 1.0 m exit is a 2.22x
+# flare, against the Kestrel's 1.43x, and tools/gen_atlas.py paints its bell BRIGHT and
+# rib-free — the two things that separate the Frontier from every other engine on the
+# reference sheet. Whole texels (32 x 48).
+part engine_vac
+	label   Frontier
+	category propulsion
+	sprite  engine_vac
+	size    2.0 3.0
+	mass    350
+	thrust  90000
+	isp     120 355
+	drag    0.40
+	strength 4000000
+	gimbal  4
+	hull    -1.0 -1.5   1.0 -1.5   0.45 1.5   -0.45 1.5
+	node    top     0.0  1.5
+	node    bottom  0.0 -1.5
+	engine  bottom
+end
+
+# --------------------------------------------------------------------------------------
+# AERODYNAMICS — "more nose cones", plus the fins, which are the first parts in this file
+# whose drag number is the POINT of them rather than a tax on them.
+#
+# WHY FINS ACTUALLY WORK, and it is worth writing down because it would be easy to add
+# them as decoration: Phase 3 moved drag off the centre of mass and onto a computed CENTRE
+# OF PRESSURE (source/sim/aero.c). That CoP is the cd-weighted, span-weighted mean of every
+# part's offset — so a high-cd part mounted BEHIND the centre of mass drags the CoP aft,
+# and area behind the mass is exactly what makes a rocket weathercock instead of tumble.
+# `drag 0.90` on a fin against `0.30` on a tank is what buys that, and tests/test_aero.c
+# already pins the restoring-versus-diverging sign. Mount them low and the ascent settles.
+# --------------------------------------------------------------------------------------
+
+# The wide cap for the 4 m stack: 4.0 x 3.0 m tapering to a 1.0 m tip. 200 kg is the plain
+# nose cone's 100 kg shell at twice the frontal area. Whole texels (64 x 48).
+part nose_cone_wide
+	label   Wide Cone
+	category aerodynamics
+	sprite  nose_cone_wide
+	size    4.0 3.0
+	mass    200
+	drag    0.30
+	strength 4000000
+	hull    -2.0 -1.5   2.0 -1.5   0.5 1.5   -0.5 1.5
+	node    top     0.0  1.5
+	node    bottom  0.0 -1.5
+end
+
+# The long slender cap: 2.0 x 4.0 m to a 0.4 m tip, twice the plain cone's height on the
+# same 2 m base. 150 kg — half again the shell, because it is half again the skin. It is
+# the one that makes a rocket look fast. Whole texels (32 x 64).
+part nose_cone_long
+	label   Long Cone
+	category aerodynamics
+	sprite  nose_cone_long
+	size    2.0 4.0
+	mass    150
+	drag    0.30
+	strength 4000000
+	hull    -1.0 -2.0   1.0 -2.0   0.2 2.0   -0.2 2.0
+	node    top     0.0  2.0
+	node    bottom  0.0 -2.0
+end
+
+# A delta fin, and the first part here that is a TRIANGLE. The vertical edge is the root
+# (x = -0.5), the single `root` node sits on it at mid-height, and it snaps to a tank's new
+# `left` / `right` node — so the fin hangs outside the hull with its straight edge against
+# it and its leading edge sweeping up and in. Rotate it 180 degrees for the other flank.
+#
+# 50 kg and cd 0.90: three times a hull segment's drag on a fifth of a small tank's mass,
+# which is the trade a fin is. Whole texels (16 x 32).
+part fin_small
+	label   Small Fin
+	category aerodynamics
+	sprite  fin_small
+	size    1.0 2.0
+	mass    50
+	drag    0.90
+	strength 4000000
+	hull    -0.5 -1.0   0.5 -1.0   -0.5 1.0
+	node    root   -0.5  0.0
+end
+
+# The same wedge at twice the span: 2.0 x 3.0 m, 120 kg, cd 1.20. For a first stage that
+# needs real authority rather than a nudge. Whole texels (32 x 48).
+part fin_large
+	label   Large Fin
+	category aerodynamics
+	sprite  fin_large
+	size    2.0 3.0
+	mass    120
+	drag    1.20
+	strength 4000000
+	hull    -1.0 -1.5   1.0 -1.5   -1.0 1.5
+	node    root   -1.0  0.0
+end
+
+# --------------------------------------------------------------------------------------
+# SEPARATION — the Separator was alone in `utility` and is now the founding member of its
+# own rail entry, with the two shapes a two-stage rocket actually needs: one for the wide
+# stack, and a radial one for strap-on boosters.
+# --------------------------------------------------------------------------------------
+
+# The 4 m separator. Same 0.5 m seam and the same impulse-over-mass reasoning as the small
+# one, scaled: 8000 N s is twice 4000 because the stage above a 4 m stack is roughly twice
+# the mass of the one above a 2 m stack, so the separation SPEED comes out the same ~0.9
+# m/s. 200 kg is twice the shell. Whole texels (64 x 8).
+part separator_wide
+	label   Wide Separator
+	category separation
+	sprite  separator_wide
+	size    4.0 0.5
+	mass    200
+	drag    0.30
+	separate 8000
+	strength 4000000
+	hull    -2.0 -0.25   2.0 -0.25   2.0 0.25   -2.0 0.25
+	node    top     0.0  0.25
+	node    bottom  0.0 -0.25
+end
+
+# The RADIAL separator: it mounts on a tank's flank like a fin (one `root` node on its
+# inner edge) and cuts that join instead of an axial one, which is how a strap-on booster
+# leaves. 3000 N s against a booster of a couple of tonnes is about 1.5 m/s sideways —
+# more than the axial pair get, on purpose, because a booster has to clear the core rather
+# than merely drift off the end of it. Whole texels (16 x 16).
+part separator_radial
+	label   Radial Separator
+	category separation
+	sprite  separator_radial
+	size    1.0 1.0
+	mass    50
+	drag    0.30
+	separate 3000
+	strength 4000000
+	hull    -0.5 -0.5   0.5 -0.5   0.5 0.5   -0.5 0.5
+	node    root   -0.5  0.0
+	node    out     0.5  0.0
+end
+
+# --------------------------------------------------------------------------------------
+# STRUCTURAL — "structural pieces working". Neither of these stores, burns, separates or
+# steers anything: they exist to make a stack fit together, which is the whole job.
+# --------------------------------------------------------------------------------------
+
+# The diameter adapter, and the part that makes the 4 m and 2 m families one rocket: a 4 m
+# bottom node and a 2 m top node, 2 m tall, so a wide first stage can carry a narrow upper
+# one without the two hulls meeting edge-to-edge. 300 kg of load-bearing cone. Whole texels
+# (64 x 32).
+part adapter_wide
+	label   Adapter
+	category structural
+	sprite  adapter_wide
+	size    4.0 2.0
+	mass    300
+	drag    0.30
+	strength 4000000
+	hull    -2.0 -1.0   2.0 -1.0   1.0 1.0   -1.0 1.0
+	node    top     0.0  1.0
+	node    bottom  0.0 -1.0
+end
+
+# An open lattice strut: 1.0 x 2.0 m of girder, 60 kg, for spacing an engine off a stage or
+# giving a lander legs something to stand on. It is DRAWN as a lattice — X-braced frame,
+# transparent between the members, the same "structure only" treatment the landing leg
+# already gets in tools/gen_atlas.py — because a solid rectangle called a girder is a lie
+# you can see. Its hull stays the full rectangle: the sprite is a subset of what it
+# collides as, which is the invariant the whole atlas is built on. Whole texels (16 x 32).
+part girder
+	label   Girder
+	category structural
+	sprite  girder
+	size    1.0 2.0
+	mass    60
+	drag    0.30
+	strength 4000000
+	hull    -0.5 -1.0   0.5 -1.0   0.5 1.0   -0.5 1.0
+	node    top     0.0  1.0
+	node    bottom  0.0 -1.0
+	node    left   -0.5  0.0
+	node    right   0.5  0.0
+end
+
+# --------------------------------------------------------------------------------------
+# UTILITY — the second rung of each arrival-gear family, so the parts that were single
+# entries become ladders like the tanks and the engines already are.
+# --------------------------------------------------------------------------------------
+
+# The heavy chute: 400 m^2 against parachute_small's 150, on the same MECH_CHUTE_CD 1.4 and
+# the same fixed drogue ladder. At 1.4 and sea-level density that brings a 2500 kg stage
+# down at sqrt(2 * 2500 * 9.81 / (1.225 * 1.4 * 400)) = 7.6 m/s, so it does for a whole
+# upper stage roughly what the small one does for a bare capsule. BOTTOM NODE ONLY, same as
+# the small chute and for the same reason: nothing is ever built above a parachute.
+# 160 kg. Whole texels (32 x 24).
+part parachute_large
+	# P24, wave 7 — see parachute_small. "Big Chute" is 9 glyphs and survives whole.
+	label   Big Chute
+	category utility
+	sprite  parachute_large
+	size    2.0 1.5
+	mass    160
+	drag    0.30
+	chute   400
+	strength 4000000
+	hull    -1.0 -0.75   1.0 -0.75   1.0 0.75   -1.0 0.75
+	node    bottom  0.0 -0.75
+end
+
+# The heavy landing leg: 1.4 m of reach against legs_small's 0.8, on a 3 m body, for the
+# 4 m stack. The reach is geometry and the spring that uses it is physics in
+# sim/mechanics.h — this entry states only how far the foot goes. 260 kg is roughly twice
+# the small leg's struts at nearly twice the length. Whole texels (48 x 16).
+part legs_large
+	# P24, wave 7 — see parachute_small. "Big Legs" is 8 glyphs and survives whole.
+	label   Big Legs
+	category utility
+	sprite  legs_large
+	size    3.0 1.0
+	mass    260
+	drag    0.30
+	legs    1.4
+	strength 4000000
+	hull    -1.5 -0.5   1.5 -0.5   1.5 0.5   -1.5 0.5
+	node    top     0.0  0.5
+	node    bottom  0.0 -0.5
+end
+
+# A RADIAL RCS nozzle, for the flanks: the block above is an inline segment and can only go
+# in a stack, so a craft that wants attitude control near its nose has to break the stack to
+# get it. This one mounts on a tank's side like a fin. 250 N per nozzle is half the block's
+# 500 because it is half the hardware; the four-nozzle convention is fixed in sim/part.h and
+# is not per-part data. Whole texels (16 x 8).
+part rcs_nozzle
+	label   RCS Nozzle
+	category utility
+	sprite  rcs_nozzle
+	size    1.0 0.5
+	mass    40
+	drag    0.30
+	rcs     250
+	strength 4000000
+	hull    -0.5 -0.25   0.5 -0.25   0.5 0.25   -0.5 0.25
+	node    root   -0.5  0.0
+end
+
+
+# ======================================================================================
+# P19 (2026-08-24) — THE CATALOGUE steve ASKED FOR
+#
+# From his overnight brief, verbatim where it matters:
+#
+#   *"make it. So there are more parts, different command pod variants, different sizes,
+#   fuel tanks. So each size, like, width fuel tank for example, there's... let's say, for
+#   example, this is not what's in game, but from what I can think of, if there's, like, a
+#   one meter width, make sure there's small, medium, and large for that one meter. And
+#   then for the next size, there's small, medium, and large. You know what I mean? Um,
+#   make sure there is a bunch of structural pieces, like one little block, two block,
+#   four block ... Make sure there are parachutes and drogue chutes that fully deploy and
+#   work ... please add on that electrical tab in the categories and batteries, solar
+#   panels, RTG's, stuff like that ... and probe cores. So, like, satellite probe cores
+#   that can be unmanned ... make sure there's docking ports that have been added that
+#   function and work."*
+#
+# WHAT THE WIDTH FAMILIES LOOK LIKE AFTER THIS. He asked for small/medium/large at each
+# width, and the two widths that already existed had grown by accident rather than by a
+# rule — four rungs at 2 m, three at 4 m, and nothing at all at 1 m even though engines,
+# fins and RCS nozzles are built at that width. The gap was the 1 m family, so that is
+# what this adds; the 2 m and 4 m families already have three or more rungs each and
+# renaming their parts to say so would break every craft anyone has saved (the ids are
+# what sim/craftfile.c writes into the file).
+#
+#   1 m  Slim S / Slim M / Slim L        <- NEW, this block
+#   2 m  Tiny / Half / Small / Medium
+#   4 m  Wide Half / Wide / Large
+#
+# THE TANK LAW is unchanged and every new tank lands on it exactly: 50 kg of structure and
+# 450 kg of propellant per square metre of drawn size. That is the rule the whole fuel
+# ladder has been built on since Phase 4, and a family that quietly used a different one
+# would make the ladder a lie.
+# ======================================================================================
+
+# 1.0 x 1.0 m, 1 m^2: 50 kg dry, 450 kg of fuel. The smallest tank in the game — a probe's
+# monopropellant can, or the last drop of margin under a lander. Whole texels (16 x 16).
+part tank_slim_small
+	label   Slim Tank S
+	category fuel
+	sprite  tank_slim_small
+	size    1.0 1.0
+	mass    50
+	fuel    450
+	drag    0.30
+	strength 4000000
+	hull    -0.5 -0.5   0.5 -0.5   0.5 0.5   -0.5 0.5
+	node    top     0.0  0.5
+	node    bottom  0.0 -0.5
+	node    left   -0.5  0.0
+	node    right   0.5  0.0
+end
+
+# 1.0 x 2.0 m, 2 m^2: 100 kg dry, 900 kg of fuel. The middle rung, and the one a 1 m stack
+# is actually built out of. Whole texels (16 x 32).
+part tank_slim_med
+	label   Slim Tank M
+	category fuel
+	sprite  tank_slim_med
+	size    1.0 2.0
+	mass    100
+	fuel    900
+	drag    0.30
+	strength 4000000
+	hull    -0.5 -1.0   0.5 -1.0   0.5 1.0   -0.5 1.0
+	node    top     0.0  1.0
+	node    bottom  0.0 -1.0
+	node    left   -0.5  0.0
+	node    right   0.5  0.0
+end
+
+# 1.0 x 3.0 m, 3 m^2: 150 kg dry, 1350 kg of fuel. Tall enough to earn a mid-height weld
+# bead in the art (tools/gen_atlas.py draws one above 24 rows; this is 48). Whole texels
+# (16 x 48).
+part tank_slim_large
+	label   Slim Tank L
+	category fuel
+	sprite  tank_slim_large
+	size    1.0 3.0
+	mass    150
+	fuel    1350
+	drag    0.30
+	strength 4000000
+	hull    -0.5 -1.5   0.5 -1.5   0.5 1.5   -0.5 1.5
+	node    top     0.0  1.5
+	node    bottom  0.0 -1.5
+	node    left   -0.5  0.0
+	node    right   0.5  0.0
+end
+
+# ======================================================================================
+# STRUCTURAL — *"a bunch of structural pieces, like one little block, two block, four
+# block"*.
+#
+# Read literally: one block, two blocks, four blocks, so the ladder is 1, 2 and 4 units of
+# the same thing rather than three arbitrary sizes. The unit is one metre of the 2 m main
+# stack, which makes them stack spacers rather than a second girder family — the girder is
+# 1 m wide, open, and drawn as a lattice, and duplicating it at a different length would
+# have added three parts and no new capability.
+#
+# 30 kg per square metre, which is the girder's own figure (60 kg at 1 x 2 m) and half a
+# tank's 50: structure with no plumbing, no pressure vessel and nothing to hold.
+#
+# THEY ARE SOLID, and drawn as bolted plate rather than as lattice, precisely so the two
+# structural families do not look like each other at a glance in the browser.
+# ======================================================================================
+
+# One block: 2.0 x 1.0 m, 2 m^2, 60 kg. Whole texels (32 x 16).
+part block_one
+	label   Block x1
+	category structural
+	sprite  block_one
+	size    2.0 1.0
+	mass    60
+	drag    0.30
+	strength 4000000
+	hull    -1.0 -0.5   1.0 -0.5   1.0 0.5   -1.0 0.5
+	node    top     0.0  0.5
+	node    bottom  0.0 -0.5
+	node    left   -1.0  0.0
+	node    right   1.0  0.0
+end
+
+# Two blocks: 2.0 x 2.0 m, 4 m^2, 120 kg. Whole texels (32 x 32).
+part block_two
+	label   Block x2
+	category structural
+	sprite  block_two
+	size    2.0 2.0
+	mass    120
+	drag    0.30
+	strength 4000000
+	hull    -1.0 -1.0   1.0 -1.0   1.0 1.0   -1.0 1.0
+	node    top     0.0  1.0
+	node    bottom  0.0 -1.0
+	node    left   -1.0  0.0
+	node    right   1.0  0.0
+end
+
+# Four blocks: 2.0 x 4.0 m, 8 m^2, 240 kg. Whole texels (32 x 64).
+part block_four
+	label   Block x4
+	category structural
+	sprite  block_four
+	size    2.0 4.0
+	mass    240
+	drag    0.30
+	strength 4000000
+	hull    -1.0 -2.0   1.0 -2.0   1.0 2.0   -1.0 2.0
+	node    top     0.0  2.0
+	node    bottom  0.0 -2.0
+	node    left   -1.0  0.0
+	node    right   1.0  0.0
+end
+
+# ======================================================================================
+# COMMAND — *"different command pod variants"* and *"probe cores. So, like, satellite
+# probe cores that can be unmanned"*.
+#
+# The rule the whole rail turns on is P16's: a rocket cannot launch without something in
+# `command` (craftHasCommand, checked at the LAUNCH button). Until now that meant exactly
+# one part, so every craft in the game had the same 2 x 2 m capsule bolted to it. These
+# four give the rule something to choose between — two crewed capsules either side of the
+# original, and two UNCREWED cores that satisfy the launch rule with no seats at all,
+# which is what makes a satellite possible.
+#
+# A probe core carries `probe 1` and `crew 0`. sim/part.h keeps those as separate fields on
+# purpose: crew is what makes a part a capsule and probe is what makes it a computer, and a
+# part with neither cannot fly a rocket.
+# ======================================================================================
+
+# The lander can: 1.0 x 1.5 m, 250 kg, one seat. Half the width of the standard pod and a
+# quarter of the frontal area, for a craft that has to come home from somewhere small.
+# Whole texels (16 x 24).
+part command_pod_small
+	label   Lander Can
+	category command
+	sprite  command_pod_small
+	size    1.0 1.5
+	mass    250
+	crew    1
+	drag    0.30
+	strength 4000000
+	hull    -0.5 -0.75   0.5 -0.75   0.25 0.75   -0.25 0.75
+	node    top     0.0  0.75
+	node    bottom  0.0 -0.75
+end
+
+# The three-seat capsule: 4.0 x 3.0 m, 1400 kg. It sits on the 4 m stack the way the
+# standard pod sits on the 2 m one, and it is the heaviest thing in `command` by a factor
+# of nearly three — a crew of three is a crew of three. Whole texels (64 x 48).
+part command_pod_large
+	label   Heavy Capsule
+	category command
+	sprite  command_pod_large
+	size    4.0 3.0
+	mass    1400
+	crew    3
+	drag    0.30
+	strength 4000000
+	hull    -2.0 -1.5   2.0 -1.5   0.9 1.5   -0.9 1.5
+	node    top     0.0  1.5
+	node    bottom  0.0 -1.5
+end
+
+# The satellite core: 1.0 x 0.5 m, 40 kg, no seats. 15 W continuous, which is the exact
+# figure sim/electric.h's own worked example is written around ("a 40 W RTG running a 15 W
+# probe core for a six-hour coast is 540 kJ of margin") — the number was chosen there
+# first and this part is what makes that sentence true. Whole texels (16 x 8).
+part probe_core
+	label   Probe Core
+	category command
+	sprite  probe_core
+	size    1.0 0.5
+	mass    40
+	probe   1
+	draw    15
+	drag    0.30
+	strength 4000000
+	hull    -0.5 -0.25   0.5 -0.25   0.5 0.25   -0.5 0.25
+	node    top     0.0  0.25
+	node    bottom  0.0 -0.25
+end
+
+# The 2 m core: 2.0 x 0.5 m, 90 kg, 22 W. Wider avionics for a wider stack, and it costs
+# proportionally MORE to run than the small one rather than less — a bigger bus is a bigger
+# bus. Whole texels (32 x 8).
+#
+# LABEL, RENAMED (emulator pass, builder COMMAND tab): this was "Probe Core L". Both this
+# part's uppercased label and probe_core's share the first 9 glyphs — "PROBE COR" — because
+# editor.c's tile truncation budget is 58 px / 9 glyphs (LABEL_TEXT_PAD off a 66 px cell) and
+# the two labels are identical up to their 10th character. The word-boundary snap-back
+# (editor.c ~3286) then backs BOTH of them off the same trailing partial word, so both tiles
+# read "PROBE" — and there is no size line to save it the way SLIM TANK S/M/L are saved,
+# because this part's height is 0.5 m, not a whole metre (drawBrowserLabels omits the size
+# line unless both dimensions are whole). Renamed to "Probe Bus" instead of appending a
+# letter: the comment above already calls this part "a bigger bus", the name is short enough
+# to clear the 9-glyph budget with NO truncation at all (9 glyphs exactly), and it follows the
+# same pattern as this file's other _large siblings (Battery -> Battery Bank, Solar Panel ->
+# Solar Array, Command Pod -> Heavy Capsule) — a distinct second word, not a bare suffix
+# letter that only Probe Core and Docking Port were using and that is exactly what collided.
+part probe_core_large
+	label   Probe Bus
+	category command
+	sprite  probe_core_large
+	size    2.0 0.5
+	mass    90
+	probe   1
+	draw    22
+	drag    0.30
+	strength 4000000
+	hull    -1.0 -0.25   1.0 -0.25   1.0 0.25   -1.0 0.25
+	node    top     0.0  0.25
+	node    bottom  0.0 -0.25
+	node    left   -1.0  0.0
+	node    right   1.0  0.0
+end
+
+# ======================================================================================
+# ELECTRICAL — *"please add on that electrical tab in the categories and batteries, solar
+# panels, RTG's, stuff like that. I also want you to add [things that] use electricity."*
+#
+# A NEW CATEGORY, which is the eighth rail entry in source/scene/editor.c and the reason
+# RAIL_ENTRY_H had to shrink there — seven entries filled the top screen exactly.
+#
+# EVERY NUMBER HERE IS SI, joules and watts, because sim/part.h's units rule has no
+# conversions in it anywhere. That is worth the slightly unfriendly magnitudes: 150000 J
+# and 15 W can be divided into "ten thousand seconds", and 41.7 Wh and 15 W cannot be
+# divided into anything without a factor somebody has to remember.
+#
+# THE LADDER IS DELIBERATELY SHALLOW — two batteries, two panels, one RTG. Five parts is
+# enough for the choice to be real (store vs generate, sun vs no sun) without turning the
+# tab into a shopping list before anything in flight actually consumes a watt.
+# ======================================================================================
+
+# 1.0 x 0.5 m, 25 kg, 150 kJ. Ten thousand seconds of a 15 W probe core, which is a little
+# under three hours — enough to cross a night side, not enough to ignore the sun.
+# Whole texels (16 x 8).
+part battery_small
+	label   Battery
+	category electrical
+	sprite  battery_small
+	size    1.0 0.5
+	mass    25
+	battery 150000
+	drag    0.30
+	strength 4000000
+	hull    -0.5 -0.25   0.5 -0.25   0.5 0.25   -0.5 0.25
+	node    top     0.0  0.25
+	node    bottom  0.0 -0.25
+	node    left   -0.5  0.0
+	node    right   0.5  0.0
+end
+
+# 2.0 x 1.0 m, 90 kg, 900 kJ. Six times the store for three and a half times the mass, so
+# the big battery is the better deal by weight — as it should be, since it is also six
+# times the volume and the casing does not scale with the cells inside it.
+# Whole texels (32 x 16).
+part battery_large
+	# P24, wave 7 — "Battery Bank" is 12 glyphs, cut to 9 and stripped of its trailing word,
+	# leaving "BATTERY" — identical to the small battery's tile. "Batt Bank" is 9 and survives
+	# whole, so the ELECTRICAL grid reads BATTERY / BATT BANK instead of BATTERY / BATTERY.
+	label   Batt Bank
+	category electrical
+	sprite  battery_large
+	size    2.0 1.0
+	mass    90
+	battery 900000
+	drag    0.30
+	strength 4000000
+	hull    -1.0 -0.5   1.0 -0.5   1.0 0.5   -1.0 0.5
+	node    top     0.0  0.5
+	node    bottom  0.0 -0.5
+	node    left   -1.0  0.0
+	node    right   1.0  0.0
+end
+
+# 2.0 x 1.0 m, 35 kg, 60 W in full unoccluded sunlight at Earth's distance. Four probe
+# cores' worth of daylight, and nothing at all in shadow — sim/electric.h scales this by
+# the inverse square of the real distance and by whether the primary body is in the way.
+# Whole texels (32 x 16).
+part solar_panel
+	label   Solar Panel
+	category electrical
+	sprite  solar_panel
+	size    2.0 1.0
+	mass    35
+	solar   60
+	drag    0.30
+	strength 4000000
+	hull    -1.0 -0.5   1.0 -0.5   1.0 0.5   -1.0 0.5
+	node    top     0.0  0.5
+	node    bottom  0.0 -0.5
+	node    left   -1.0  0.0
+	node    right   1.0  0.0
+end
+
+# 4.0 x 1.0 m, 70 kg, 140 W. Twice the area for twice the mass and slightly MORE than twice
+# the output, because a long array spends proportionally less of itself on the frame.
+# Whole texels (64 x 16).
+part solar_panel_large
+	label   Solar Array
+	category electrical
+	sprite  solar_panel_large
+	size    4.0 1.0
+	mass    70
+	solar   140
+	drag    0.30
+	strength 4000000
+	hull    -2.0 -0.5   2.0 -0.5   2.0 0.5   -2.0 0.5
+	node    top     0.0  0.5
+	node    bottom  0.0 -0.5
+	node    left   -2.0  0.0
+	node    right   2.0  0.0
+end
+
+# 1.0 x 1.5 m, 160 kg, 40 W forever. Four and a half times the mass of the solar panel
+# for two thirds of its best-case output — and that is the trade, in one sentence: the RTG
+# is the part that does not care whether the sun is up, how far away it is, or which way
+# the craft is pointing. Out past the asteroids it is the only thing that still works.
+#
+# 40 W is sim/electric.h's own worked example. Decay is deliberately not modelled; see the
+# note on `rtg_output` in sim/part.h. Whole texels (16 x 24).
+part rtg
+	label   RTG
+	category electrical
+	sprite  rtg
+	size    1.0 1.5
+	mass    160
+	rtg     40
+	drag    0.30
+	strength 4000000
+	hull    -0.5 -0.75   0.5 -0.75   0.5 0.75   -0.5 0.75
+	node    top     0.0  0.75
+	node    bottom  0.0 -0.75
+	node    left   -0.5  0.0
+	node    right   0.5  0.0
+end
+
+# ======================================================================================
+# UTILITY — the drogue chute, and a 2 m docking port.
+# ======================================================================================
+
+# THE DROGUE. *"Make sure there are parachutes and drogue chutes that fully deploy and
+# work."*
+#
+# Until now every chute in the game was a MAIN that happened to pass through a drogue PHASE
+# on the way open — MECH_CHUTE_DROGUE_FRACTION, a quarter of its own area, held for
+# MECH_CHUTE_FULL_DELAY and then let go. That is the right model for one canopy, and it is
+# not a drogue chute: a real drogue is a separate, much smaller canopy you deploy FIRST, at
+# a speed a main would tear at, to slow the craft to where the main can be opened safely.
+#
+# 40 m^2 against parachute_small's 150 and parachute_large's 400 — about a quarter of the
+# small one, which is what puts it in a different job rather than a different size. At
+# MECH_CHUTE_CD 1.4 and sea-level density it brings a 2500 kg stage to
+# sqrt(2 * 2500 * 9.81 / (1.225 * 1.4 * 40)) = 24 m/s: far too fast to land on, and exactly
+# slow enough that a main can then be opened inside MECH_CHUTE_SAFE_SPEED.
+#
+# It is 60 kg and 2.0 x 0.75 m — shorter than the small chute because there is less fabric
+# to pack. BOTTOM NODE ONLY, the same as every other chute and for the same reason: nothing
+# is ever built above a parachute. Whole texels (32 x 12).
+part parachute_drogue
+	label   Drogue Chute
+	category utility
+	sprite  parachute_drogue
+	size    2.0 0.75
+	mass    60
+	chute   40
+	drag    0.30
+	strength 4000000
+	hull    -1.0 -0.375   1.0 -0.375   1.0 0.375   -1.0 0.375
+	node    bottom  0.0 -0.375
+end
+
+# The 2 m docking port, for joining stacks rather than probes: 2.0 x 0.5 m, 110 kg, and
+# 6.0 m of magnetic capture reach.
+#
+# The reach is not a new number. `dock` is METRES of capture, not a scale factor
+# (source/sim/part.h), and the 1 m port is on 3.0 m — three port diameters. Six is that
+# same rule carried across to a collar twice as wide. A wider collar forgives a worse
+# approach, and that is the only thing the extra diameter buys. Whole texels (32 x 8).
+#
+# LABEL, RENAMED (same sweep that found Probe Core L — see probe_core_large's comment for
+# the mechanism). "Docking Port" and "Docking Port L" share their first 9 uppercased glyphs
+# ("DOCKING P"), editor.c's word-boundary snap-back backs both off to "DOCKING", and this
+# part's 0.5 m height means no size line renders to tell them apart either — so the builder's
+# UTILITY tab showed two identical "DOCKING" tiles, exactly like the two "PROBE" tiles. There
+# is no room to keep both words: "Docking" alone is 7 of the 9-glyph budget, leaving nothing
+# for "Port" plus a suffix letter to survive the whole-word rule.
+#
+# REVISED, same wave. The first attempt at this renamed the part to "Collar" — a word the
+# comment above happened to use — and that fixed the collision by throwing away the only word
+# a player scans the grid for. Someone hunting for a docking port does not look under C. The
+# pair is now "Dock Port" and "Dock Ring", both exactly 9 glyphs, both surviving whole with no
+# truncation, both keeping the domain word in first position where the eye lands.
+part docking_port_large
+	label   Dock Ring
+	category utility
+	sprite  docking_port_large
+	size    2.0 0.5
+	mass    110
+	dock    6.0
+	drag    0.30
+	strength 4000000
+	hull    -1.0 -0.25   1.0 -0.25   1.0 0.25   -1.0 0.25
 	node    top     0.0  0.25
 	node    bottom  0.0 -0.25
 end

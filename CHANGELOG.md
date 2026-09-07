@@ -6,20 +6,211 @@ All notable changes to APSIS. Format loosely follows
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-09-07
+
 ### Added
+
+- **You can get out and walk around.** Land a crewed craft, hold **SELECT** and press **B**,
+  and an astronaut climbs out of the hatch and stands on the ground five metres away. The
+  circle pad walks them, at 2.4 m/s, with a stride that advances by distance covered rather
+  than by time, so the boots do not skate. The camera follows them instead of the rocket, and
+  every rocket control is dead while they are outside — no throttle, no staging, no chute, no
+  legs — because they are standing next to it. Walk back within seven metres and the same
+  chord puts them back aboard. The footer says which of those you can do: **EVA - WALK BACK TO
+  THE CRAFT** turns into **EVA - SELECT+B TO BOARD** when you are close enough. Trying it in a
+  probe-cored craft says **NO CREW ABOARD - CANNOT WALK**, because a probe core commands a
+  rocket but there is nobody inside it to get out.
+
+- **A settings screen.** OPTIONS on the title menu opens a real list instead of jumping
+  straight to the updater: **VOLUME** with a minus and a plus, **PARTICLES**, **TRAJECTORY**
+  and **METRICS** as switches, and **UPDATES** as the way into the update panel. The top
+  screen says what the highlighted row does. Every row is wired to something a running frame
+  reads, and every change is written to `apsis/config.txt` the moment it is made — nothing
+  here is a switch with nothing behind it. TRAJECTORY is new: it turns off the predicted
+  orbit line and its Ap/Pe marks.
+
+- **The update panel has buttons.** **CHECK FOR UPDATE** is a plate you can tap, and it
+  comes back saying **UP TO DATE** or **UPDATE AVAILABLE** with both version numbers. The
+  same plate becomes **INSTALL NOW** when there is something to install and **RESTART NOW**
+  once it is in, and it goes flat and reads **PLEASE WAIT** while the worker owns the job.
+  **BACK** is a button too.
+
+- **The builder's buttons look like buttons.** Every control on the build screen — LAUNCH,
+  zoom in, zoom out, FLIP and the four rows of the SELECT menu — is drawn as a bevelled
+  plate that visibly goes down under the stylus and comes back up when it is released, so a
+  tap that did nothing can be told apart from a tap that missed. **LAUNCH** is now the one
+  accented control on the screen: a solid teal plate with a dark label, so the primary
+  action is the thing the eye lands on first.
+
+- **The bottom screen flies the rocket now.** In flight the touch screen is a real
+  instrument panel instead of a repeat of the top: three gauges — **FUEL**, **POWER** and
+  **THROTTLE** — over a readout block carrying altitude, vertical speed, orbital speed,
+  thrust-to-weight, mass and skin temperature, with the primary body's name in the header
+  and a footer line for the states that are simply on or off. The power gauge is fed by the
+  new electrical parts: batteries store, solar panels charge at a rate that follows the
+  real sun angle (the footer prints **SUN n%**), RTGs charge regardless, and probe cores,
+  RCS and reaction wheels draw. An unmanned craft whose bank runs flat prints **BUS DARK -
+  NO CONTROL** and stops answering the controls until something charges it.
+
+- **A LANDING GEAR readout, and gear that deploys where you actually need it.**
+  **SELECT+X** toggles the legs, and the footer says which of three things is true —
+  **GEAR UP**, **GEAR ...** while the struts are swinging out over eight tenths of a
+  second, and **GEAR DOWN** once they are locked. The chord works with either key pressed
+  first.
+
+- **Docking says something.** The magnet always did the work silently; now the footer reads
+  **DOCKING - HOLD STILL** for as long as the ports are being pulled together, and
+  **DOCKED** for five seconds once the two craft are one. Only your own dock is announced.
+
+- **Engine flame, redone.** A layered plume instead of a triangle: a bright core inside a
+  wider translucent envelope, shock diamonds down the throat of an engine running in
+  vacuum, and a length that answers to throttle and to ambient pressure.
+
+- **Separators throw a puff.** Firing a stage now emits a spreading ring of debris at the
+  seam that fades over about half a second, so a separation is something you see happen
+  rather than something you notice afterwards.
+
+- **Delete a part by dragging it off the bottom of the screen**, and **FLIP** a selected
+  part with a button in the builder — for the fins and anything else that wants to go on
+  the other side of the stack.
+
+- **Seventeen more parts, and a new ELECTRICAL tab to put five of them in.** The library
+  goes from 31 to **48**. Fuel gains the 1 m ladder that was missing — **Slim Tank** at
+  1x1, 1x2 and 1x3 — so that width now has small, medium and large like the others.
+  Structural gains three solid bolted plates, **Block One / Two / Four** at 2x1, 2x2 and
+  2x4, filled plate with bolt heads rather than the girder's open lattice. Command gains a
+  1-crew **Lander Can**, a 3-crew **Heavy Capsule**, and two unmanned **Probe Cores** that
+  can fly a rocket with nobody aboard — they command, but they eat power to do it. Utility
+  gains a 40 m² **Drogue Chute** and a 2 m **Dock Ring** with 6 m of capture reach.
+  And the whole **ELECTRICAL** rail is new: two **Batteries** (150 kJ and 900 kJ), two
+  **Solar Panels** (60 W and 140 W) and a 40 W **RTG** that runs regardless of sunlight.
+
+- **The browser rail holds eight categories.** It held exactly seven — the entries filled
+  the top screen to its last pixel — so each entry is now a little shorter and the eighth
+  fits with room to spare.
+
+- **New part art for every new family**, so nothing ships looking like a fuel drum: solar
+  panels are blue cell grids in a dark frame, batteries are cell stacks with a charge
+  stripe, the RTG has cooling fins, probe cores are squat instrument decks with a sensor
+  eye, and structural blocks are bolted plate with a seam once they are tall enough.
+
+- **The VAB is a real building made of solid matter.** A stepped assembly hall stands on
+  the launch site on the opposite side of the pad from the service tower — a tall high bay
+  behind a lower assembly bay, 44 m and 26 m, with an orange roof beacon, a transfer aisle
+  and a yellow hazard band across the doors. It is not a backdrop: its outline goes into
+  the physics world as a static chain whenever a craft comes within 140 m, so a rocket
+  flown into it hits a wall. Every vertex is planted at its own longitude's terrain radius
+  rather than the launch site's, so the building sits ON the curve instead of cutting a
+  chord through it.
+
+- **Crashes now explode, and how hard you hit decides whether they do.** Below **4 m/s**
+  nothing happens at all — set down gently and the craft simply lands. Between 4 and
+  12 m/s the joins shed and the rocket falls apart the way it always has. At **12 m/s and
+  above the craft is DESTROYED**: the parts are gone the frame it happens, replaced by a
+  fireball that grows and fades over about a second, and the explosion gets visibly bigger
+  the faster you were going, up to 45 m/s. The launch site does not rebuild itself until
+  the fireball has finished burning, so you actually see the thing you did.
 
 - **LAUNCH button in the builder** (top-right of the bottom screen): tap it and the
   craft on the canvas is saved to the active slot and flown immediately — no detour
   through the title. The scene hands over only when the save has COMPLETED, because
   worldInit reads the file back from SD; a failed save refuses to fly rather than
   launching the previous build, and an empty canvas saves header-only, which reads
-  back as no craft — so LAUNCH from a blank canvas flies the demo stack on the pad.
-  The handover lands on the drawn launchpad: the pad geometry and the spawn plant
-  share one PAD_ANGLE constant, the slab's top face is exactly the surface the
-  physics plants on, and the camera opens a ~100 m window framing rocket, slab and
-  service tower.
+  back as no craft. The handover lands on the drawn launchpad: the pad geometry and
+  the spawn plant share one PAD_ANGLE constant, the slab's top face is exactly the
+  surface the physics plants on, and the camera opens a ~100 m window framing rocket,
+  slab and service tower.
+
+- **Seventeen new parts, and a command pod that rockets now need.** The library goes
+  from 14 to 31: a **Command Pod**; two more tanks (4x8 Large, 4x2 Wide Half); three
+  more engines — the 40 kN **Sparrow**, the 750 kN **Titan**, and the vacuum
+  **Frontier**, whose 120 s sea-level Isp is the price of its 355 s in vacuum; two more
+  nose cones and the first **fins**, which drag hard enough to actually stabilise a
+  rocket rather than decorate it; a wide and a radial **separator**; a 4 m→2 m
+  **adapter** and a **girder**; and large **parachute**, large **landing legs** and an
+  **RCS nozzle**. Every tank in the file also grew `left` and `right` attach nodes, so
+  fins and radial separators have a flank to mount on — until now every node in the game
+  sat on the centreline.
+
+- **The parts browser has the seven categories the design always named**: Fuel, Command,
+  Propulsion, Utility, Aerodynamics, Separation and Structural. It had four, one of them
+  empty and never drawn.
+
+- **The engines no longer all look the same.** Bell flare, rib count, turbopump layout
+  and bell brightness are now per-engine, read off the reference sprites: the Frontier's
+  bell is bright, wide and smooth, the Titan's is dark with symmetric plumbing, and the
+  Kestrel family keeps its ribs and its single offset pump.
+
+### Changed
+
+- **A rocket cannot launch without a command pod.** Tapping LAUNCH on a craft that has
+  no crewed part refuses and says so on the canvas — "NO COMMAND POD / ADD ONE TO
+  LAUNCH" — instead of flying. **This removes the old behaviour where LAUNCH on an empty
+  canvas flew the built-in demo stack**; an empty canvas is exactly the case the rule
+  refuses. The demo stack is still what you get by flying a world you have never saved a
+  craft into. Saving is untouched: a craft with no pod can still be saved with L, it just
+  cannot be flown.
 
 ### Fixed
+
+- **The astronaut was invisible unless you zoomed right in, and the launchpad and the VAB
+  vanished when you flew off to the left.** All three are the same mistake in three places.
+  The test that decides whether something is worth drawing measures from the middle of the
+  screen, but it was being handed a position measured from the corner, so instead of
+  accepting anything within half a screen either side it accepted only what was barely right
+  of dead centre. For the astronaut that meant every part of them was thrown away before it
+  was built — you got the EVA message on the HUD and an unchanged picture — and zooming in
+  widened the band until they popped into existence, which is why it looked like a zoom
+  problem. For the pad and the VAB it meant they disappeared once the camera had travelled
+  about twenty metres past them, with nothing on screen to explain it. All three now measure
+  from the same place everything else does.
+
+- **The update panel's bottom screen froze on the frame it opened with.** The title marks
+  the touch screen for redraw every frame, but it did so *after* handing off to the panel,
+  so nothing on the panel's bottom screen ever updated — the top screen could read UP TO
+  DATE over a bottom screen still reading PLEASE WAIT.
+
+- **The update panel's text was drawn over itself.** Three separate collisions in one
+  screen: the title's credit lines were painted on top of the panel body rather than under
+  it, the rule ran through the heading, and the version rows were stepped one pixel less
+  than the font is tall. The credit is no longer drawn while a panel is open, and the rule
+  and the row step are now derived from the header's height and the font's line height
+  instead of guessed.
+
+- **A loaded craft opened off the bottom of the build screen.** The canvas always opened
+  looking at the same fixed spot, and a saved rocket hangs downward from its command pod —
+  so loading one showed the pod's nose at the very bottom edge with the tank, legs and
+  engine below the screen. Loading now frames the whole craft in the free canvas space and
+  picks the zoom to suit it. Only on load: the view never moves under an edit.
+
+- **The save/load result bar was drawn on top of the LAUNCH button.** The bar sat flush in
+  the top-right corner, which stopped being empty when LAUNCH moved there — most visibly on
+  a refused launch, where the amber bar landed across the plate being held down. It now
+  tucks under LAUNCH's bottom edge, and its position is derived from the button's so the two
+  cannot drift back into each other.
+
+- **Landing gear commanded on the pad never came out.** A craft resting on the ground is
+  not handed to the solver at all — which is right for contacts and wrong for mechanisms,
+  because the gear animation and the parachute state machine live inside the same step. The
+  command arrived, the legs stayed packed, and nothing said why. Both now tick on a parked
+  craft, so gear works where a lander most needs it: on the ground.
+
+- **The gear and RCS chords only worked with SELECT pressed first.** Both flight chords
+  tested "SELECT is held and the other key just went down", so two thumbs landing in the
+  other order did nothing at all. Either order fires now, and the pause menu stays
+  suppressed for both.
+
+- **The bottom screen could show a stale line while the top screen showed the truth.** The
+  panel is only redrawn when its contents change, and the landing gear was not part of that
+  test — so a rocket on the pad with its struts visibly out still read GEAR UP underneath.
+  Gear and docking state are both in the test now.
+
+- **The parachute canopy drew beside the rocket like a flag instead of above it.** The
+  canopy hung from planet-frame "up", which is the local vertical at exactly one longitude
+  on the planet and nowhere else — at the launch site's longitude that direction points
+  along the ground, so the canopy sat out to one side at pod height. It now hangs from the
+  radial direction at the craft's own position, so it is overhead wherever you come down,
+  and it still swings while the rocket underneath it tumbles.
 
 - **Saves failed with the amber toast on any card without `sdmc:/apsis/worlds/`.**
   The write-retry paths in craftstore.c and worldstore.c only ever re-created
@@ -39,6 +230,164 @@ All notable changes to APSIS. Format loosely follows
   target deleted, single-buffered, console format restored and consoleInit re-run so
   the cached pointer is current. main.c calls it on both world entries (TITLE_FLY
   and LAUNCH), which also repairs FLY-from-title, broken the same way since 1.1.0.
+
+- **The first quit out of the builder poisoned it for the rest of the run.**
+  `editor.c`'s QUIT TO TITLE sets `s_wantTitle` and nothing ever cleared it, so on
+  the next visit `main.c` read a leftover request on the very first frame and
+  bounced straight back to the title without drawing a single frame of the
+  builder — found by building the check for three other findings and watching the
+  builder never appear at all. `editorInit` now resets `s_wantTitle` along with
+  every other static a second visit inherited: the drag in progress, the SELECT
+  menu and its selection, the pen-down flag, the part and stage-row selection, the
+  overwrite-confirm arm state, and the toast. Proven both ways on the emulator:
+  RED (`scratchpad/p24quit`) lands back on the title menu on the second visit;
+  GREEN (`scratchpad/p24quit2`) shows the builder canvas, LAUNCH button and zoom
+  controls live on the second visit instead.
+- **The overwrite confirmation was invisible.** Arming it (a second L press over
+  an existing save) changed a flag and nothing else on that frame, so the C20
+  canvas digest saw no difference, the bottom screen was never marked dirty, and
+  `OVERWRITE SAVED CRAFT?` sat unseen until something unrelated moved the canvas —
+  at which point the *next* L press read as the confirming one over a prompt the
+  player had never seen. `CanvasState` now carries the arm flag itself, so arming
+  it is a canvas change like any other and draws immediately.
+- **Pressing R (load) while a save confirmation was armed left it armed.** Arming
+  the overwrite prompt with L and then loading instead of confirming carried the
+  flag across the load, so it reappeared over a freshly loaded craft nobody had
+  asked to overwrite — and the next L press would have confirmed a save the player
+  never armed. R now clears the arm on its way in.
+- **QUIT TO TITLE left its own pause menu open on the way out.** The last frames
+  of the builder before the scene changed still drew the SELECT menu over a
+  canvas that was already leaving. QUIT TO TITLE now closes the menu itself.
+- **A part's saved group id had no ceiling.** `craftfile.c` refused a negative
+  group but not one past `CRAFT_GROUP_MAX`, and flight finds every island by
+  scanning `0..CRAFT_GROUP_MAX-1` (`craft.h`) — so a part filed under group 8
+  parsed, loaded, and drew in the editor, then never got a body at launch: visible
+  on the canvas and unflyable, with nothing printed anywhere to say why. Every
+  in-game path that assigns a group already refused past the ceiling; the file
+  loader was the one path taking the number from outside the game. Test written
+  first and watched fail (`3350 passed, 6 failed`, three of them "a group at the
+  island ceiling is refused"), green after the fix at `3356 passed, 0 failed`.
+- **The flight HUD's digits could go one bucket stale.** Three of the twenty
+  fields the HUD's dirty-check hashes truncated a value that the display prints
+  rounded — TWR ticking 1.234 to 1.236 under a held throttle prints 1.23 to 1.24
+  on screen while `(int)(twr*100)` stayed 123 in the digest both times, so the
+  footer kept showing the old digit until something else moved. A new `hudRound`
+  helper (round half away from zero, matching the `%.1f` the screen prints) now
+  covers the kilometre branch of altitude, TWR, and the tonnes branch of mass.
+- **The HUD's dirty-check could carry a digest across a scene change.** The cache
+  it compares against was a function-local static, and the bottom render target is
+  shared with the title screen. Fly from the pad, quit, and fly the same craft
+  again, and the first digest of the new flight could be bit-identical to the
+  last digest of the old one — same body, full tanks, zero throttle, zero
+  altitude — so the screen was never marked dirty and the new flight ran under a
+  frozen picture of the title menu underneath it. The cache is now a file static,
+  `s_hudDigestHave`, explicitly cleared by `worldInit`.
+- **Docking could lose a craft's battery charge across the merge.** The docking
+  merge copied `fuel.remaining[]` for the absorbed half's parts but not
+  `power.charge[]`, out of a table shaped exactly the same way. A half that had
+  been drifting dark on its own probe core, or fully charged, came back aboard
+  reading whatever the surviving half's stale copy of those slots happened to
+  hold at the moment of the original split — a flat battery reporting full, or a
+  charged one reporting dead.
+- **The docking weld rebuilt the physics world sixty times a second while two
+  craft were being pulled together.** The magnetic pull wrote velocity through
+  `craftBodySetState`, which also replants the body's physics frame and rebuilds
+  its terrain — and, over the pad, the VAB — collider every call. New
+  `craftBodySetMotion()` writes only velocity and spin, in whatever frame the
+  body already has, and the docking step now uses it instead; frame maintenance
+  during ordinary flight stays `craftBodyStep`'s job on its own schedule.
+- **Relaunching a second time in the same session bounced straight back to the
+  title.** `s_wantExit`, raised by QUIT TO TITLE, is a request `main.c` reads and
+  acts on next frame — but nothing ever cleared it, and `worldInit` re-enters with
+  every static as the first flight left it, so the second launch read the first
+  flight's leftover exit request on its first frame and bounced back to the title
+  for the rest of the process. `s_paused` was the other half of the same bug,
+  hidden behind the first: QUIT leaves the pause menu open, so fixing only the
+  exit flag would have started the next flight under an overlay nobody opened.
+  `worldInit` now clears `s_wantExit`, `s_paused`, `s_pauseSel`, `s_savedFlash`
+  and `s_savedOk` as one block. Proven both ways on the emulator with the same
+  step list: RED (`scratchpad/p24relaunch_red`) lands on the title screen on the
+  second launch; GREEN (`scratchpad/p24relaunch_green`) shows the rocket back on
+  the pad with a live flight HUD and no pause overlay.
+- **A decoupler firing on a craft whose surviving half failed to rebuild could
+  crash on the very next frame.** `compileGroup` destroyed the old Box2D body
+  before the new one was confirmed built, so a failed rebuild — a polygon Box2D
+  refused — left `cb->body` NULL on a body still in the flight list, still drawn,
+  still read for the HUD, and every accessor that touches it calls straight into
+  Box2D with no NULL check. Fixed by building the new body into a local first and
+  only destroying the old one once the new one is known good, so a failure now
+  changes nothing at all instead of leaving a dangling body.
+- **A split whose rebuild failed after the split itself succeeded could orphan a
+  Box2D world.** Two sites in `world.c` tested `!craftBodySplit(...) ||
+  !craftBodyRebuild(...)` as one condition and rolled back by reassigning part
+  groups either way. `craftBodySplit` cleans up after its own failure but does
+  not undo one that succeeded, so when the split worked and the rebuild after it
+  did not, the new body's world and body stayed live with `s_bodyCount` never
+  incremented — and `worldExit` only walks bodies up to `s_bodyCount`, so that
+  world was never freed. Both sites are now two separate arms, and the
+  rebuild-failed arm calls `craftBodyExit` on the new body before rolling back.
+- **`craftBodyInit` could return failure while leaving its Box2D world and body
+  still allocated**, contradicting its own header's promise that a false return
+  means nothing was built — a promise its three callers all relied on to skip
+  cleanup. Not reachable today (the one path that could trigger it can't fail
+  with the terrain data currently shipped), closed anyway so the function stays
+  honest before a terrain gains a failure mode that would make it reachable.
+- **A stage separated in flight could mint a craft group id past the ceiling,
+  quietly.** `sim/craftfile.c` guards the group-id ceiling on load and
+  `sim/placement.c` guards it twice in the editor, but `stagingSplitAt` — the only
+  path that mints a new id during flight — did not. The eighth separation of a
+  flight computed group 8 against a `CRAFT_GROUP_MAX` of 8, and `world.c` only
+  ever builds bodies for groups `1` through `CRAFT_GROUP_MAX-1`: the stage that
+  fired was drawn by nothing, simulated by nothing, and reported nowhere — a
+  decoupler the player watched fire and then never saw again. Now refused outright
+  rather than clamped, matching how both callers already treat a refusal: the
+  parts stay welded to a rocket that is still whole, rather than getting welded
+  to whatever else was flying under a reused id. Test written first and watched
+  fail on a dry-fired eight-decoupler stack (`got 8, want -1` on the ceiling cut,
+  plus three more failures on what it left behind), green after the fix at
+  `3393 passed, 0 failed`.
+- **The apoapsis and periapsis trajectory labels could run out of digits.**
+  `"AP %.0f KM"` into a 16-byte buffer leaves nine digits for the number, which
+  runs out just past Neptune's orbit at this scale; `snprintf` truncates rather
+  than overflows, so the label silently lost its `" KM"` and then its own last
+  digits — read by a player as a smaller apoapsis rather than a broken string.
+  Both label buffers widened to 24 bytes.
+
+- **A NaN or infinite velocity could freeze a craft's drag and heating forever.**
+  `aeroDrag`'s guard caught a NaN speed but not an infinite one — `inf / inf` is
+  itself NaN — so a craft whose velocity blew up through an integrator error lost
+  its aerodynamic force and centre-of-pressure to a silent NaN that never
+  recovered. The same defect was found and fixed in `thrustGimbalAngle`: a NaN or
+  infinite gimbal command or range produced a NaN thrust direction, which Box2D
+  stores verbatim, ending with a craft whose position and velocity are NaN from
+  that step on and never come back — reachable any time an engine gimbals with a
+  corrupted input. A wider sweep of `sim/`, `gfx/` and `phys/` for the same
+  "comparison against NaN is always false" shape closed several more sites
+  (steer/translate clamps, the RCS force skip, two UI/particle draw guards, and
+  the one atmosphere field that left `aero.c` unguarded) that are not reachable
+  through any path in the game today and were closed as defence-in-depth on the
+  same reasoning as the file's existing guards. Pinned by 57 new checks in the
+  new `tests/test_aero_behaviour.c` — which also measures, rather than merely
+  asserts, that drag opposes velocity, scales with v², follows air density, and
+  that reentry heating really is drag × speed — plus 9 new checks in
+  `tests/test_thrust.c`. Host suite: 3730 passed, 0 failed.
+
+- **Two undercounts in the flight HUD's shared vertex budget.**
+  `MARKER_LABEL_MAX_VERTS` was never repriced after the apoapsis/periapsis label
+  buffers widened to 24 bytes above, and the three trajectory marker rings (Ap,
+  Pe, SOI) were being drawn into the same shared buffer without being counted in
+  any budget at all — only their text labels were. Neither could corrupt memory,
+  since every emitter is bounds-checked against an explicit `max`, but an
+  undercount silently starves whatever draws later in the same span, which is
+  the rest of the flight HUD. Both are now priced correctly and pinned by
+  `_Static_assert`.
+
+- **The builder's AERODYNAMIC tab sat flush against both walls of its rail
+  button.** Category tiles are 68 px wide and the label is 66 px of ink, leaving
+  one pixel of margin per side against the three-plus pixels every other
+  category gets — reading as clipped even though nothing was actually cut off.
+  Widened to 72 px with the four-column layout unchanged (checked, not assumed:
+  `floor(300/74)` is still 4).
 
 ## [1.4.0] - 2026-08-22
 

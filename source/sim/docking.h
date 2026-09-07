@@ -152,6 +152,15 @@ bool dockingWeld(Craft *c, int keep_group, int gone_group,
 // dockings than that, and the cap is what keeps the save line format bounded.
 #define DOCK_LINK_MAX 8
 
+// P24, wave 7: dockingLinksToSave/dockingLinksFromSave (docking.c) bound their loops by
+// DOCK_LINK_MAX while writing into WorldSave.link[WORLDSAVE_LINK_MAX] (worldsave.h) — two
+// independently-defined caps with nothing tying them together, unlike WORLD_BODY_MAX and
+// WORLDSAVE_BODY_MAX, which get exactly this assert at world.c. Both happen to be 8 today;
+// if DOCK_LINK_MAX is ever raised without raising WORLDSAVE_LINK_MAX to match, the save
+// format silently truncates the docked-link table instead of failing to compile.
+_Static_assert(DOCK_LINK_MAX <= WORLDSAVE_LINK_MAX,
+               "the docked-link cap outgrew the save format - raise WORLDSAVE_LINK_MAX");
+
 typedef struct {
 	int a_slot;
 	int b_slot;

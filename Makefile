@@ -5,7 +5,7 @@
 # with SOURCES extended to cover the per-subsystem source folders.
 #
 # BUILD ONLY FROM devkitPro's OWN MSYS2 BASH — Git Bash cannot run this toolchain.
-#   C:/devkitPro/msys2/usr/bin/bash.exe -lc "cd /c/Users/steve/Documents/3ds-project-folder/sfs && make"
+#   C:/devkitPro/msys2/usr/bin/bash.exe -lc "cd /path/to/apsis && make"
 #---------------------------------------------------------------------------------
 .SUFFIXES:
 #---------------------------------------------------------------------------------

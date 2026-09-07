@@ -51,6 +51,59 @@ void test_thrust(void)
 		             thrustGimbalAngle(1.0f, -0.3f), 0.0f, 1e-6f);
 	}
 
+	// -- thrustGimbalAngle: the clamp above must actually BOUND a NaN ---------------------
+	//
+	// The clamp cases above look like they cover this and do not. `command < -1.0f` and
+	// `command > 1.0f` are BOTH false when command is NaN, so the two lines that exist to
+	// bound this value used to let a NaN through untouched; `range_rad <= 0.0f` is false for
+	// NaN too, so a NaN range skipped the early return. Either one returned NaN, which
+	// becomes the gimbal angle, which rotates the thrust vector, which goes to Box2D as a
+	// force — and from that step on the craft's position and velocity are NaN with no error
+	// raised anywhere.
+	//
+	// Asserting isfinite() rather than a value: the point is that nothing non-finite leaves
+	// this function, and 0.0f (centred / no gimbal) is the specific safe answer it gives.
+	{
+		const float range = 0.1f;
+		const float nan_f = (float)NAN;
+		const float inf_f = (float)INFINITY;
+
+		CHECK_TRUE("a NaN command comes back finite",
+		           isfinite(thrustGimbalAngle(nan_f, range)));
+		CHECK_NEAR_F("...and centred, not deflected",
+		             thrustGimbalAngle(nan_f, range), 0.0f, 1e-6f);
+
+		CHECK_TRUE("a NaN gimbal range comes back finite",
+		           isfinite(thrustGimbalAngle(1.0f, nan_f)));
+		CHECK_NEAR_F("...and is treated as no gimbal at all",
+		             thrustGimbalAngle(1.0f, nan_f), 0.0f, 1e-6f);
+
+		CHECK_TRUE("both arguments NaN still comes back finite",
+		           isfinite(thrustGimbalAngle(nan_f, nan_f)));
+
+		// Infinity is the other half of non-finite, and it USED to fail differently from
+		// NaN: +inf trips `command > 1.0f`, so the old clamp saturated it to full
+		// deflection, while an infinite RANGE cleared `range_rad <= 0.0f` and multiplied
+		// out to an infinite angle.
+		//
+		// The finiteness guards deliberately changed the first of those. An infinite
+		// command now returns 0.0f (centred) rather than full deflection, because "this
+		// input is garbage, so steer neutral" is the same answer NaN gets, and one rule for
+		// all non-finite input is easier to keep true than two. Full deflection is a
+		// COMMITTED control action to have taken on the strength of a corrupt number.
+		// Neither case is reachable today — both call sites pass provably finite values —
+		// so this changes no in-game behaviour, only what happens if that ever stops
+		// being true.
+		CHECK_NEAR_F("an infinite command centres rather than saturating",
+		             thrustGimbalAngle(inf_f, range), 0.0f, 1e-6f);
+		CHECK_NEAR_F("...and so does a negative infinity",
+		             thrustGimbalAngle(-inf_f, range), 0.0f, 1e-6f);
+		CHECK_TRUE("an infinite gimbal range comes back finite",
+		           isfinite(thrustGimbalAngle(1.0f, inf_f)));
+		CHECK_NEAR_F("...treated as no gimbal, not an infinite one",
+		             thrustGimbalAngle(1.0f, inf_f), 0.0f, 1e-6f);
+	}
+
 	// -- thrustDirection: which way the reaction acts ----------------------------------
 	{
 		// An upright engine with no deflection pushes the rocket along its own +Y. If this

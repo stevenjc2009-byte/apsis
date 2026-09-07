@@ -179,6 +179,35 @@ static void quadRot(float cx, float cy, float halfW, float halfH, float sinA,
 
 bool spikeInit(void)
 {
+	// P24, wave 7 — EVERY MUTABLE STATIC IN THIS FILE IS RESET HERE, not just the ones the
+	// original code happened to think of. main.c's scene loop is `while (scene >= 0)`, so a
+	// scene is torn down and re-entered inside the SAME process and every file-scope static
+	// below survives across the boundary. The dangerous one is s_burst: it holds b2cBody
+	// pointers into the world that spikeExit just destroyed, and with s_burstAlive still
+	// true from the previous run, the first step of the NEW scene would hand those dead
+	// pointers to b2cBodyDestroy against a different world. That is a use-after-free, and
+	// on hardware it takes the console rather than raising anything a log would catch.
+	//
+	// The rest are readouts — s_time, s_bodyCount, s_peakBodies and the two split timings
+	// are the numbers the benchmark exists to produce, and a latched peak carried over from
+	// a previous run reports the old figure as if it were this one. A benchmark that
+	// silently quotes the last run's number is worse than one that reports nothing.
+	//
+	// Not reachable today: there is no TITLE_SPIKE in the menu enum, and SCENE_SPIKE is
+	// assigned exactly once at main.c:198 and never by the scene loop's exit logic. This is
+	// a benchmark harness that is only reached by a boot-time override, so it never
+	// re-enters in practice. Fixed anyway — the moment someone wires it to a menu the fault
+	// is a hard crash, and nothing at that point would connect it to this function.
+	s_burstRequested = false;
+	s_burstAlive     = false;
+	s_bodyCount      = 0;
+	s_peakBodies     = 0;
+	s_burstSpawnMs   = 0.0f;
+	s_burstStepMs    = 0.0f;
+	s_time           = 0.0f;
+	for (int i = 0; i < BURST_BODIES; i++)
+		s_burst[i] = NULL;
+
 	// 1.0.1. The shader belongs to screen.c and outlives every scene — see screenShader
 	// in gfx/screen.h for the Old 3DS crash that came of each scene owning its own.
 	s_locProjection =
@@ -190,9 +219,28 @@ bool spikeInit(void)
 		return false;
 
 	// The GPU reads vertices by physical address, so this must be linear memory.
+	//
+	// P24, wave 7 — FROM HERE DOWN, A FAILURE UNWINDS. Every `return false` below this
+	// point used to walk out holding whatever had already been acquired: the atlas, then
+	// the linear VBO, then a b2c world carrying TERRAIN_EDGES static colliders. title.c
+	// (see its own init, which unwinds all four of its acquisitions) is the house pattern
+	// and this file was the outlier.
+	//
+	// spikeExit is the unwind rather than a hand-written ladder because it is already
+	// NULL-safe on every member and already tears them down in the reverse of this order,
+	// so a second implementation could only drift from it. Calling it after a successful
+	// atlasInit is correct: atlasExit is matched, and the two members it frees are still
+	// NULL at that point.
+	//
+	// Masked today by main.c:268-293, which treats any scene-Init failure as fatal and ends
+	// the process — so the leak has never outlived its own program. That is a property of
+	// today's caller, not of this function, and it is exactly the assumption the rest of
+	// this wave has been removing.
 	s_vbo = linearAlloc(MAX_VERTS * sizeof(Vertex));
-	if (!s_vbo)
+	if (!s_vbo) {
+		spikeExit();
 		return false;
+	}
 
 	// Fixed seed. A benchmark whose star positions change between runs cannot be
 	// compared against itself.
@@ -207,8 +255,10 @@ bool spikeInit(void)
 	}
 
 	s_world = b2cWorldCreate(0.0f, -9.81f);
-	if (!s_world)
+	if (!s_world) {
+		spikeExit();            // P24, wave 7 — the atlas and the VBO are both live here
 		return false;
+	}
 
 	// Static colliders sampled from the SAME terrainH used by the render strip.
 	for (int i = 0; i < TERRAIN_EDGES; i++) {
@@ -226,8 +276,13 @@ bool spikeInit(void)
 	// dh/dx = 0.525*cos(0.35x) + 0.63*cos(0.9x + 1.3) crosses zero near x = 1.25.
 	s_rocket = b2cAddDynamicBox(s_world, ROCKET_REST_X,
 	                            terrainH(ROCKET_REST_X) + 1.2f, 0.4f, 0.6f, 1.0f);
-	if (!s_rocket)
+	if (!s_rocket) {
+		// P24, wave 7 — the heaviest of the three: atlas, VBO, and a world holding
+		// TERRAIN_EDGES static edge colliders. s_rocket is left NULL by the failure and
+		// spikeExit clears it alongside the world it belongs to.
+		spikeExit();
 		return false;
+	}
 
 	return true;
 }
@@ -482,8 +537,9 @@ void spikeDraw(void)
 			const float ly = -halfH - (float)(i / 4) * 26.0f;
 			const float cx = baseX + lx * cosA - ly * sinA;
 			const float cy = baseY + lx * sinA + ly * cosA;
+			// P24, wave 7: was drifted; restated to match BRANDING.md's Burn #FF9A3C.
 			quadRot(cx, cy, halfW * flick, halfH, sinA, cosA, ATLAS_PLUME,
-			        1.0f, 0.72f, 0.28f, 0.85f * flick);
+			        1.0f, 0.604f, 0.235f, 0.85f * flick);
 		}
 	}
 	const unsigned plumeCount = s_used - plumeFirst;

@@ -22,6 +22,16 @@ _Static_assert(ATLAS_PARTS_X + ATLAS_PARTS_W <= ATLAS_STAR_X,
 _Static_assert(ATLAS_PARTS_Y + ATLAS_PARTS_BLOB_H <= ATLAS_H,
                "the parts blob runs off the bottom of the atlas");
 
+// P24, wave 6 — paintStarTile HAS NO BOUNDS CHECK OF ITS OWN. It writes a STAR_TILE_DIM x
+// STAR_TILE_DIM square starting at (ATLAS_STAR_X, ATLAS_STAR_Y) straight into `img`, which
+// only has room for it because the four constants happen to agree today. Move any one of
+// them without the others and this silently starts writing past the row (X) or past the end
+// of the linearAlloc'd image (Y) instead of failing to compile.
+_Static_assert(ATLAS_STAR_X + STAR_TILE_DIM <= ATLAS_W,
+               "the star tile runs off the right edge of the atlas");
+_Static_assert(ATLAS_STAR_Y + STAR_TILE_DIM <= ATLAS_H,
+               "the star tile runs off the bottom of the atlas");
+
 static C3D_Tex s_tex;
 static bool    s_ready;
 
@@ -340,9 +350,11 @@ void atlasExit(void)
 
 void atlasCellUV(int cell, float *u0, float *v0, float *u1, float *v1)
 {
-	// U and V now scale differently: the atlas is 512 x 256, so a 32 px cell is 1/16 of
-	// the width and 1/8 of the height. Sharing one `step` between the axes was correct
-	// while it was square and would silently stretch every cell now.
+	// U and V scale differently: the atlas is 1024 x 256, so a 32 px cell is 1/32 of the
+	// width and 1/8 of the height. Sharing one `step` between the axes was correct while
+	// it was square and would silently stretch every cell now. Both are derived from
+	// ATLAS_W / ATLAS_H rather than written out, which is why the texture has been able to
+	// grow twice (128 -> 512 -> 1024) without this function being touched.
 	const float insetU = 0.5f / (float)ATLAS_W;
 	const float insetV = 0.5f / (float)ATLAS_H;
 	const float stepU  = (float)ATLAS_CELL / (float)ATLAS_W;
@@ -402,8 +414,10 @@ void atlasSpriteSize(int sprite, float *w_m, float *h_m)
 
 void atlasStarTileUV(float *u0, float *v0, float *u1, float *v1)
 {
-	// Exact edges, no inset — see the header. The star tile is the right-hand square,
-	// x 256..511 of 512 and the full height, so u runs 0.5..1.0 and v the whole way.
+	// Exact edges, no inset — see the header. The star tile is the RIGHTMOST square of the
+	// atlas: since P18 that is x 768..1023 of 1024 and the full height, so u runs 0.75..1.0
+	// and v the whole way. Read out of ATLAS_STAR_X, never written out, which is the whole
+	// reason moving the tile 256 texels right was a one-constant change.
 	*u0 = (float)ATLAS_STAR_X / (float)ATLAS_W;
 	*u1 = (float)(ATLAS_STAR_X + STAR_TILE_DIM) / (float)ATLAS_W;
 

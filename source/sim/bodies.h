@@ -5,6 +5,15 @@
 // the scope: *"1:20 scale, inner system + moons. No Jupiter at launch. No 1:1 scale at
 // launch."*
 //
+// P5 REVERSES THE FIRST HALF OF THAT. steve asked for Jupiter AND Saturn, so the launch
+// scope of "inner system + moons" no longer holds and the table below runs to ten rows.
+// Nothing else in the decision moves: the scale is still 1:20, there is still no 1:1
+// option, and the outer moons — Io, Europa, Titan — are still absent, because a giant is
+// a destination and a moon system is a phase of its own. The two new rows are the first
+// gas-classed bodies in the game; sim/celestial_rules.h has owned the rules they turn on
+// since P8 and does not change. Saturn has no rings, deliberately: rings are art, not
+// data, and a ring-less Saturn is a correct Saturn as far as this file is concerned.
+//
 // A TABLE IN C, NOT A FILE ON THE SD CARD
 // ---------------------------------------
 // `data/parts.txt` is parsed at runtime because parts are content the editor manipulates and
@@ -16,7 +25,7 @@
 // **Rejected alternative: `data/bodies.txt` plus a parser**, mirroring parts.txt for
 // consistency. Rejected because the consistency is superficial — the two have opposite
 // lifetimes. Parts are edited; bodies are the game. The parser would also have to be
-// host-tested, device-tested, and given a failure mode, all to load eight rows that never
+// host-tested, device-tested, and given a failure mode, all to load ten rows that never
 // change. If modding ever becomes a goal, `bodiesBuild` is the seam to replace, and the
 // `BodyDef` struct is already the shape a parser would fill.
 //
@@ -49,7 +58,7 @@
 // since 3.1, and 318,550 is 6,371,000 / 20 exactly. The scale rule was read OFF the existing
 // world rather than invented for Phase 8, and Earth's row below reproduces its radius, its
 // gravity, its terrain seed and its atmosphere bit for bit. Nothing about the home planet
-// changes when the other seven arrive.
+// changes when the other nine arrive.
 //
 // TERRAIN NEEDS NO NEW API
 // -----------------------
@@ -63,7 +72,8 @@
 // ---------------
 // Axial tilt, rotation, inclination, and the third dimension. The sim is 2D and on rails;
 // every orbit below is coplanar, which is the same approximation Spaceflight Simulator makes.
-// The inclinations being thrown away are all under 7 degrees in the inner system, so the
+// The inclinations being thrown away are all under 7 degrees in the inner system, and the
+// two giants P5 adds are flatter still — Jupiter 1.30 degrees, Saturn 2.49 — so the
 // projection is close as well as convenient.
 
 #pragma once
@@ -92,6 +102,14 @@ enum {
 	BODY_MARS,
 	BODY_PHOBOS,
 	BODY_DEIMOS,
+	// P5. The two giants, appended rather than slotted in after Mars, which is what the
+	// append-only rule above is for: BODY_JUPITER is 8 and BODY_SATURN is 9 forever, so a
+	// save file written before they existed still names the same eight worlds it named
+	// then. The table is no longer in order out from the Sun and that is the correct
+	// trade — an index is a name, and renaming Phobos to Jupiter to keep the table tidy
+	// would move every player's mission log one body sideways.
+	BODY_JUPITER,
+	BODY_SATURN,
 	BODIES_COUNT
 };
 

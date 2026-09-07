@@ -28,7 +28,48 @@
 // 96 stars and three panel rectangles. That is roughly 1,730, so 1,536 is no longer
 // enough and 2,048 is, with room left over. At 20 bytes a vertex the whole buffer is
 // 40 KB of linear memory, against the 2.46 MB the 9.4 audit measured for the game.
-#define MAX_VERTS   2048
+//
+// ---------------------------------------------------------------------------------
+// P24, wave 7 — 2,048 IS NOT ENOUGH, AND THE PARAGRAPH ABOVE IS WHY. Read to here.
+//
+// Every sentence above is about the TOP SCREEN. It was written when the menu was still
+// drawn there. Since 13.x the menu moved to the bottom touch panel — titleDraw itself
+// says so, in as many words: "The MENU TEXT IS NOT ON THIS SCREEN ANY MORE — see the
+// bottom pass below". What nobody re-derived afterwards is that BOTH PASSES SPEND THIS
+// SAME BUFFER. `s_used = 0` appears exactly ONCE in this file, at the top of titleDraw,
+// before the top-screen pass; the bottom pass carries straight on from wherever the top
+// pass finished. So the requirement is not max(top, bottom) — it is top PLUS bottom, and
+// the budget above prices only one of them.
+//
+// The top screen's own worst case, counted by hand rather than estimated: backdrop 6,
+// 96 stars 576, and up to six panel rectangles 36, so 618 vertices of quads. Its text is
+// bounded, because every row is hard-capped at PANEL_MSG_COLS: header 16 glyphs
+// ("UPDATE AVAILABLE", the longest panelStateLabel), INSTALLED 46, NEWEST 46, three
+// message rows 3 x 46 = 138, hint 18 — 264 glyphs, 1,584 vertices. **2,202 for the top
+// screen alone, before the bottom screen has drawn a single quad.**
+//
+// The bottom pass then adds one of four mutually exclusive views on top of that. The
+// keyboard is the heaviest: 27 key cells as a rect and a letter each, plus the name box,
+// the CREATE button and a hint — several hundred more.
+//
+// WHAT THAT COSTS THE PLAYER, and why it is not merely theoretical: textDraw is handed
+// `MAX_VERTS - s_used` and CLIPS to it rather than overrunning, so there is no memory
+// corruption — the text simply STOPS. The bottom pass draws LAST, so the budget runs out
+// on the menu, on the touch panel, which is the only thing on that screen the player can
+// press. Rows vanish with no error and nothing to suggest a cause. steve reported text
+// clipping on the update screen; this is a mechanism that produces exactly that.
+//
+// Note the worst case is not exotic. A real FAILED panel — a curl_easy_strerror string
+// wrapped over two or three rows, a GitHub tag in NEWEST — lands in the 1,500-2,300 range
+// on its own, which is either side of the old ceiling depending on how long the error
+// text happens to be. That is the worst kind of budget: one that holds for the messages
+// you tested with and fails for the ones you did not.
+//
+// 4,096 = 80 KB of linear memory, still nothing against 2.46 MB, and it covers the summed
+// worst case with roughly 1,000 vertices of headroom. Doubled rather than trimmed to a
+// tight fit deliberately: the number above was tight-fitted once already, to a layout
+// that then changed underneath it, and the failure was silent both times.
+#define MAX_VERTS   4096
 
 #define STAR_COUNT  96
 
@@ -109,17 +150,32 @@
 // A mode of this scene rather than a scene of its own — see title.h. It covers the menu
 // but not the star field, so the screen still reads as the title screen with something
 // open on it rather than as a different place.
+// P22 — THE PANEL'S VERTICAL LAYOUT WAS OVERLAPPING ITSELF, and he reported it as text
+// clipping. Three separate collisions, all of them visible in one screenshot:
+//
+//   * the header is drawn at scale 2, so it is 24 px tall, and the rule under it sat 26 px
+//     below the panel's top — two pixels clear of a 24 px glyph that starts 8 px down. The
+//     rule went through the letters.
+//   * PANEL_ROW_STEP was 11, one pixel LESS than FONT_LINE_PX, so consecutive rows
+//     overlapped by a pixel wherever a glyph used its full cell.
+//   * the panel opens over the title's CREDIT lines, which are drawn in the same font pass
+//     and therefore ON TOP of the panel body rather than under it.
+//
+// The numbers below fix the first two by measurement rather than by eye: the rule clears
+// the header's cell height, and the step is FONT_LINE_PX + 1. The third is fixed where the
+// credit is drawn, not here.
 #define PANEL_X        26.0f
-#define PANEL_Y        86.0f
+#define PANEL_Y        80.0f
 #define PANEL_W        348.0f
-#define PANEL_H        124.0f
+#define PANEL_H        132.0f
 #define PANEL_ALPHA    0.94f
 
-#define PANEL_HEAD_Y   94.0f
+#define PANEL_HEAD_Y   88.0f
 #define PANEL_HEAD_SC  2.0f
-#define PANEL_ROW_Y    120.0f   // "INSTALLED" row
-#define PANEL_ROW_STEP 11.0f
-#define PANEL_MSG_Y    148.0f
+#define PANEL_RULE_DY  36.0f    // header top is +8, header cell is 24, so 36 clears it
+#define PANEL_ROW_Y    124.0f   // "INSTALLED" row
+#define PANEL_ROW_STEP 13.0f    // FONT_LINE_PX is 12; 11 was an overlap, not a gap
+#define PANEL_MSG_Y    158.0f
 #define PANEL_ROW_SC   1.0f
 
 // The message is one line from the updater and can be a curl error of any length, so it
@@ -129,9 +185,21 @@
 #define PANEL_MSG_COLS 46
 #define PANEL_MSG_ROWS 3
 
-#define PANEL_BAR_Y    186.0f
+#define PANEL_BAR_Y    200.0f
 #define PANEL_BAR_H    6.0f
 #define PANEL_BAR_INSET 14.0f
+
+// P22 — the panel's two buttons, on the BOTTOM screen. One does whatever the current state
+// makes A do; the other backs out. Sized and placed so a thumb resting on the console
+// cannot reach either by accident, and so BACK is visibly the smaller, secondary one.
+#define PBTN_X          40.0f
+#define PBTN_W         240.0f
+#define PBTN_ACT_Y      76.0f
+#define PBTN_H          44.0f
+#define PBTN_BACK_X    100.0f
+#define PBTN_BACK_W    120.0f
+#define PBTN_BACK_Y    148.0f
+#define PBTN_BACK_H     36.0f
 
 static const char *const s_menu[MENU_COUNT] = { "PLAY", "OPTIONS", "QUIT" };
 
@@ -169,8 +237,63 @@ static bool s_panel;
 // The keyboard is uppercase-only because the font is (gfx/text.h), 26 letters plus
 // backspace on a 7-column grid. Touch only; B backs out.
 // ---------------------------------------------------------------------------
-enum { VIEW_MENU = 0, VIEW_WORLDS, VIEW_KEYBOARD };
+enum { VIEW_MENU = 0, VIEW_WORLDS, VIEW_KEYBOARD, VIEW_SETTINGS };
 static int s_view = VIEW_MENU;
+
+// ---------------------------------------------------------------------------
+// P22 — THE SETTINGS SCREEN
+//
+// OPTIONS used to open the updater panel directly, with a volume slider bolted onto its
+// bottom screen because there was nowhere else to put one. That is two unrelated things
+// sharing a door. OPTIONS now opens a settings list, and the updater is one row on it —
+// which is also what makes room for the settings he actually asked for.
+//
+// A VIEW of the title scene and not a scene of its own. A scene would have to be threaded
+// through seven dispatch sites in main.c to gain nothing: this screen has no simulation,
+// no camera and no lifetime beyond the menu it was opened from.
+//
+// EVERY ROW DOES SOMETHING. config.h's opening note is the rule — a switch wired to
+// nothing is worse than no switch — so the list is short on purpose and each entry names a
+// real call in scene/config.h that a running frame reads.
+// ---------------------------------------------------------------------------
+enum {
+	SET_VOLUME = 0,
+	SET_PARTICLES,
+	SET_TRAJECTORY,
+	SET_METRICS,
+	SET_UPDATES,
+	SET_COUNT,
+};
+
+static int s_setSel;
+
+#define SET_ROW_X     16.0f
+#define SET_ROW_W    288.0f
+#define SET_ROW_H     34.0f
+#define SET_ROW_TOP   20.0f
+#define SET_ROW_STEP  40.0f
+#define SET_LABEL_SC   2.0f
+
+// The volume row's minus and plus, square plates at the right-hand end of it. Sized to the
+// same 26 px the editor's zoom buttons settled on — the smallest square that is still an
+// easy stylus target on a 240 px screen.
+#define SET_STEP_BTN  26.0f
+#define SET_STEP_GAP   6.0f
+
+static const char *const s_setLabel[SET_COUNT] = {
+	"VOLUME", "PARTICLES", "TRAJECTORY", "METRICS", "UPDATES",
+};
+
+// One line on the TOP screen saying what the highlighted row changes. A settings list
+// whose entries are single words is a list of guesses; this is the part that makes it a
+// settings screen.
+static const char *const s_setHelp[SET_COUNT] = {
+	"MASTER LEVEL FOR EVERY SOUND THE GAME MAKES",
+	"ENGINE PLUMES, STAGING PUFFS AND REENTRY SPARKS",
+	"THE PREDICTED ORBIT LINE AND ITS AP AND PE MARKS",
+	"FRAME TIME AND DRAW COUNTS OVER THE FLIGHT VIEW",
+	"ASK GITHUB FOR A NEWER BUILD AND INSTALL IT",
+};
 
 static int  s_slotEdit;       // the slot being named in VIEW_KEYBOARD
 static char s_name[16];       // the name being typed; font has no lowercase
@@ -225,9 +348,23 @@ static void push(float x, float y, float u, float v,
 
 // An axis-aligned rectangle in screen space, flat colour, sampled from the atlas's
 // white cell so it goes out in the same texture bind as everything else on this layer.
+//
+// P24 — WHOLE-QUAD GUARD, not push()'s per-vertex one. push() only stops s_used from
+// running past MAX_VERTS; it says nothing about WHERE inside a quad that happens. Six
+// individual push() calls with no guard here meant a buffer that filled with three
+// vertices of headroom left drew half a rectangle — a torn triangle where a button or a
+// panel should be — instead of the rect simply not appearing. scene/world.c's emitters
+// all check `s_used + 6 > MAX_VERTS` before writing a single vertex of a quad (see e.g.
+// the PAD_MAX_VERTS budget block); this file's own MAX_VERTS margin is tighter than it
+// looks once the update panel shows a long GitHub tag next to a wrapped three-line
+// failure message (see the MAX_VERTS comment at the top of this file), so the case this
+// guards against is not hypothetical.
 static void pushRect(float x, float y, float w, float h,
                      float r, float g, float b, float a)
 {
+	if (s_used + 6 > MAX_VERTS)
+		return;   // the whole rect is skipped rather than half of it drawn
+
 	float u0, v0, u1, v1;
 	atlasCellUV(ATLAS_WHITE, &u0, &v0, &u1, &v1);
 
@@ -243,12 +380,44 @@ static void pushRect(float x, float y, float w, float h,
 	push(x0, y1, u0, v1, r, g, b, a);
 }
 
+// P22 — a plate with a bevel, the same raised look gfx/uidraw.c's uiDrawButton gives the
+// build screen, so a button is a button in both places. Written here against pushRect
+// rather than imported, because uiDrawButton takes a UiRect and a vertex span and this
+// file emits through its own cursor; the twenty lines are cheaper than the plumbing, and
+// the ONE thing that has to agree between the two — which way the light comes from — is
+// stated in both.
+//
+// Light along the top and left, dark along the bottom and right. `dim` darkens the fill
+// for a row that is switched off or an action that is not available, which is the only
+// state this screen needs beyond raised.
+static void pushPlate(float x, float y, float w, float h,
+                      float r, float g, float b, float a, float dim)
+{
+	const float f = 1.0f - dim;
+	pushRect(x, y, w, h, r * f, g * f, b * f, a);
+
+	const float lo = 0.10f;
+	pushRect(x,           y,           w,     1.0f,      r * f + lo, g * f + lo, b * f + lo, a);
+	pushRect(x,           y + 1.0f,    1.0f,  h - 2.0f,  r * f + lo, g * f + lo, b * f + lo, a);
+	pushRect(x,           y + h - 1.0f, w,    1.0f,      r * f * 0.5f, g * f * 0.5f, b * f * 0.5f, a);
+	pushRect(x + w - 1.0f, y + 1.0f,   1.0f,  h - 2.0f,  r * f * 0.5f, g * f * 0.5f, b * f * 0.5f, a);
+}
+
 // A vertical two-colour gradient over the whole screen, top to bottom. One quad, so
 // it is 96,000 blended fragments — the 9.3 audit's single most expensive layer in
 // every scene that has one. Drawn opaque (a = 1) rather than blended over the clear,
 // because there is nothing under it worth compositing with.
 static void pushBackdrop(void)
 {
+	// P24 — same whole-quad guard as pushRect, and for the same reason: this is six raw
+	// push() calls, not a pushRect call, so it does not inherit pushRect's guard above and
+	// needs its own. Reachable only if MAX_VERTS were ever exhausted before this runs —
+	// today it is the FIRST thing drawn each frame, so s_used is always 0 here — but a
+	// future reordering that drew anything before the backdrop would otherwise tear the
+	// one quad every scene on this screen is drawn on top of.
+	if (s_used + 6 > MAX_VERTS)
+		return;
+
 	float u0, v0, u1, v1;
 	atlasCellUV(ATLAS_WHITE, &u0, &v0, &u1, &v1);
 
@@ -283,21 +452,43 @@ bool titleInit(void)
 
 	// The font is a SECOND texture and a second bind — gfx/text.h says why, and says
 	// the cost. On this screen it is one extra draw call for the entire menu.
-	if (!textInit())
+	if (!textInit()) {
+		// P24, wave 7 — DEFECT: this scene is documented (title.h) as "must leave
+		// nothing behind" because main.c re-enters it every title/editor/world loop,
+		// but this return left the atlas it had just acquired up. main.c currently
+		// treats any scene-init failure as fatal and exits, so today this leak is
+		// reclaimed by the process ending, with no observable symptom — fixed anyway
+		// for the contract, unwinding only what THIS failure actually acquired.
+		atlasExit();
 		return false;
+	}
 
 	// The GPU reads vertices by physical address, so this must be linear memory.
 	s_vbo = linearAlloc(MAX_VERTS * sizeof(Vertex));
-	if (!s_vbo)
+	if (!s_vbo) {
+		// P24, wave 7 — same contract, one step further in: unwind in the reverse of
+		// the acquire order above (text, then atlas), same as titleExit already does.
+		textExit();
+		atlasExit();
 		return false;
+	}
 
 	// 13.x. THE MENU LIVES ON THE BOTTOM SCREEN, so the title now takes the bottom
 	// render target it deliberately refused in 10.3. Idempotent — after any visit to the
 	// editor it is already up. The cost is the console: main.c's debug printout has no
 	// framebuffer to sit on from here on, which the editor already accepted as the price
 	// of its own UI.
-	if (!screenInitBottomTarget())
+	if (!screenInitBottomTarget()) {
+		// P24, wave 7 — same contract again. screenInitBottomTarget owns no teardown
+		// of its own here (it is gfx/screen.c's shared target, not this scene's — see
+		// titleExit, which never tears it down either); what IS this scene's is the
+		// vbo, the font and the atlas acquired just above, so those are what unwind.
+		linearFree(s_vbo);
+		s_vbo = NULL;
+		textExit();
+		atlasExit();
 		return false;
+	}
 
 	unsigned seed = 0xA9515u;
 	for (int i = 0; i < STAR_COUNT; i++) {
@@ -313,6 +504,33 @@ bool titleInit(void)
 	s_choice = TITLE_NONE;
 	s_panel  = false;
 	s_used   = 0;
+	// P22. The view too, for the same reason s_panel is cleared: coming back to the title
+	// after a flight must land on the menu, not on whichever screen was open when PLAY was
+	// pressed. s_setSel goes with it so the help line matches the highlight.
+	s_view   = VIEW_MENU;
+	s_setSel = 0;
+
+	// P24, wave 8. The worlds view's own state, completing what the two lines above start.
+	//
+	// STATED HONESTLY, BECAUSE THE OBVIOUS STORY IS WRONG. The tempting write-up is that
+	// s_deleteArmed surviving here is a data-loss bug: the tap handler is
+	// `if (s_deleteArmed && slotsExists(i)) { ...delete... }` with no second prompt, so an
+	// arm that outlived a trip to the editor would delete a world on first touch. It is NOT
+	// reachable. Every entry to the worlds view goes through PLAY on the menu, which clears
+	// the flag on the way in, and titleInit's `s_view = VIEW_MENU` above guarantees a
+	// re-entered title starts on the menu. Same for the other two: VIEW_KEYBOARD is only
+	// entered from the empty-slot branch, which sets s_slotEdit and blanks s_name itself.
+	//
+	// So this is defence in depth, not a fix — three variables brought under the contract
+	// title.h states for this scene ("must leave nothing behind", because main.c re-enters
+	// it every title/editor/world loop) instead of relying on each entry path to remember.
+	// The entry-side clears stay; they are the ones that are load-bearing today. What this
+	// buys is that a NEW way into either view cannot silently inherit a previous visit's
+	// confirmation latch, and that is worth three assignments in a function that already
+	// does exactly this for s_view and s_setSel two lines up.
+	s_deleteArmed = false;
+	s_slotEdit    = 0;
+	s_name[0]     = '\0';
 
 	// 13.x. The settings and the worlds. Migration first, so a pre-slots rocket shows up
 	// in slot 1 rather than vanishing behind the new layout; config second, so the
@@ -346,31 +564,145 @@ static bool panelActionAvailable(void)
 	return true;
 }
 
+// P22 — the value shown on the right of a settings row. Returned into `out` rather than
+// as a pointer, because the volume's is formatted and the rest are literals, and one
+// caller reading one buffer beats a caller that has to know which kind each row is.
+static void settingsValue(int row, char *out, size_t size)
+{
+	switch (row) {
+	case SET_VOLUME:
+		snprintf(out, size, "%d%%", (int)(configVolume() * 100.0f + 0.5f));
+		break;
+	case SET_PARTICLES:  snprintf(out, size, "%s", configParticles()  ? "ON" : "OFF"); break;
+	case SET_TRAJECTORY: snprintf(out, size, "%s", configTrajectory() ? "ON" : "OFF"); break;
+	case SET_METRICS:    snprintf(out, size, "%s", configMetrics()    ? "ON" : "OFF"); break;
+	case SET_UPDATES:    snprintf(out, size, "%s", "OPEN");                            break;
+	default:             out[0] = '\0';                                                break;
+	}
+}
+
+// Act on the highlighted row. `dir` is -1, +1 or 0: the first two come from left/right and
+// only the volume distinguishes them, the third from A. A toggle treats all three the same
+// on purpose — pressing right on a switch that is already ON should not feel broken.
+static void settingsActivate(int row, int dir)
+{
+	switch (row) {
+	case SET_VOLUME:
+		if (dir == 0)
+			return;   // A on a slider has no obvious meaning; left and right do
+		configSetVolume(configVolume() + 0.1f * (float)dir);
+		audioPlay(AUDIO_SND_UI_TICK);
+		return;
+
+	case SET_PARTICLES:  configSetParticles(!configParticles());   break;
+	case SET_TRAJECTORY: configSetTrajectory(!configTrajectory()); break;
+	case SET_METRICS:    configSetMetrics(!configMetrics());       break;
+
+	case SET_UPDATES:
+		// Opening the panel starts the check, exactly as choosing OPTIONS used to:
+		// the player asked the question by opening it.
+		s_panel = true;
+		updaterStartCheck();
+		break;
+
+	default:
+		return;
+	}
+	audioPlay(AUDIO_SND_UI_OK);
+}
+
+// One frame of the settings list. Touch first, then the pad, so a stylus tap on a row that
+// is not the highlighted one acts on the row it landed on rather than on the highlight.
+static void settingsUpdate(u32 down, const touchPosition *tp, bool tvalid)
+{
+	if (down & KEY_B) {
+		s_view = VIEW_MENU;
+		audioPlay(AUDIO_SND_UI_OK);
+		return;
+	}
+
+	if (tvalid && (down & KEY_TOUCH)) {
+		const float fx = (float)tp->px;
+		const float fy = (float)tp->py;
+		for (int i = 0; i < SET_COUNT; i++) {
+			const float y0 = SET_ROW_TOP + SET_ROW_STEP * (float)i;
+			if (fy < y0 || fy > y0 + SET_ROW_H)
+				continue;
+			if (fx < SET_ROW_X || fx > SET_ROW_X + SET_ROW_W)
+				continue;
+
+			s_setSel = i;
+
+			// The volume row carries its own minus and plus, so a tap inside either
+			// plate is that plate's press and NOT a press on the row. Tested before
+			// the row action for that reason; a tap anywhere else on the row does
+			// nothing, because there is no sane single meaning for "tap a slider".
+			if (i == SET_VOLUME) {
+				const float px = SET_ROW_X + SET_ROW_W - 8.0f - SET_STEP_BTN;
+				const float mx = px - SET_STEP_GAP - SET_STEP_BTN;
+				if (fx >= px && fx <= px + SET_STEP_BTN)
+					settingsActivate(SET_VOLUME, +1);
+				else if (fx >= mx && fx <= mx + SET_STEP_BTN)
+					settingsActivate(SET_VOLUME, -1);
+				return;
+			}
+
+			settingsActivate(i, 0);
+			return;
+		}
+		return;
+	}
+
+	const int step = ((down & (KEY_DOWN | KEY_CSTICK_DOWN | KEY_CPAD_DOWN)) ? 1 : 0) -
+	                 ((down & (KEY_UP   | KEY_CSTICK_UP   | KEY_CPAD_UP))   ? 1 : 0);
+	if (step) {
+		s_setSel = (s_setSel + step + SET_COUNT) % SET_COUNT;
+		audioPlay(AUDIO_SND_UI_TICK);
+		return;
+	}
+
+	const int dir = ((down & (KEY_RIGHT | KEY_CSTICK_RIGHT | KEY_CPAD_RIGHT)) ? 1 : 0) -
+	                ((down & (KEY_LEFT  | KEY_CSTICK_LEFT  | KEY_CPAD_LEFT))  ? 1 : 0);
+	if (dir) {
+		settingsActivate(s_setSel, dir);
+		return;
+	}
+
+	if (down & KEY_A)
+		settingsActivate(s_setSel, 0);
+}
+
 // One frame of the update panel. Split out so titleUpdate reads as "menu, or panel"
 // rather than as one function with two jobs interleaved.
 static void panelUpdate(u32 down)
 {
 	const UpdateState state = updaterState();
 
-	// THE SOUND CONTROLS, on the bottom screen while the panel is open. Real settings:
-	// configSetVolume applies to the mixer on this frame and writes the config file.
-	if (down & KEY_TOUCH) {
+	// THE TWO BUTTONS, on the bottom screen while the panel is open.
+	//
+	// This screen used to carry a volume slider, which was there because the updater had
+	// taken the OPTIONS door and the volume had nowhere else to go. The volume now lives on
+	// the settings list that opens this panel, and the space it leaves is what the panel
+	// actually needed: something to press.
+	//
+	// He asked for a button that can be clicked to check, and that comes back and says
+	// whether there is an update. The check was always on A; A is not discoverable on a
+	// touch screen, and "A CHECK AGAIN" printed in grey at the bottom of the other screen is
+	// not a button. This is the same action with a plate around it. Both routes feed the
+	// same switch below, so there is exactly one description of what each state does.
+	if ((down & KEY_TOUCH)) {
 		touchPosition tp;
 		hidTouchRead(&tp);
 		const float fx = (float)tp.px;
 		const float fy = (float)tp.py;
-		const float by = BTN_TOP_Y + BTN_STEP;
-		if (tp.px != 0 && tp.py != 0 && fx < (float)APSIS_BOT_W && fy < (float)APSIS_BOT_H &&
-		    fy >= by && fy <= by + BTN_H) {
-			if (fx >= BTN_X - 52.0f && fx <= BTN_X - 8.0f) {
-				configSetVolume(configVolume() - 0.1f);
-				audioPlay(AUDIO_SND_UI_TICK);
-				return;
-			}
-			if (fx >= BTN_X + BTN_W + 8.0f && fx <= BTN_X + BTN_W + 52.0f) {
-				configSetVolume(configVolume() + 0.1f);
-				audioPlay(AUDIO_SND_UI_TICK);
-				return;
+		if (tp.px != 0 && tp.py != 0 && fx < (float)APSIS_BOT_W && fy < (float)APSIS_BOT_H) {
+			if (fx >= PBTN_X && fx <= PBTN_X + PBTN_W &&
+			    fy >= PBTN_ACT_Y && fy <= PBTN_ACT_Y + PBTN_H) {
+				if (panelActionAvailable())
+					down |= KEY_A;   // fall through to the one A handler below
+			} else if (fx >= PBTN_BACK_X && fx <= PBTN_BACK_X + PBTN_BACK_W &&
+			           fy >= PBTN_BACK_Y && fy <= PBTN_BACK_Y + PBTN_BACK_H) {
+				down |= KEY_B;       // and the one B handler
 			}
 		}
 	}
@@ -451,6 +783,15 @@ static void worldsUpdate(u32 down, const touchPosition *tp)
 			s_view     = VIEW_KEYBOARD;
 			s_slotEdit = i;
 			s_name[0]  = '\0';
+			// P24, wave 7 — DEFECT: an arm from moments ago (PLAY -> DELETE) survived a
+			// trip to the keyboard and back, because neither leaving for the keyboard nor
+			// B-ing back out of it touched the flag — only PLAY-from-the-menu cleared it.
+			// A player who tapped an EMPTY slot has moved on to naming a world, not
+			// deleting one, so this is the transition that should end the arm: clearing
+			// it HERE means every way back to the worlds view — B from the keyboard, or
+			// CREATE going straight to the VAB — returns with delete disarmed, without
+			// having to also touch each of those return paths individually.
+			s_deleteArmed = false;
 			audioPlay(AUDIO_SND_UI_TICK);
 		}
 		return;
@@ -532,14 +873,21 @@ void titleUpdate(float dt)
 	// handler below, so a tap is select-and-commit — what a button is.
 	u32 down = hidKeysDown();
 
+	// The bottom screen has no skip of its own here (C20 is the editor's optimisation,
+	// keyed to state the editor owns), so every title frame owes the target a redraw.
+	//
+	// P22 — ABOVE the panel branch, not below it. It used to sit after the early return, so
+	// with the update panel open the bottom screen was never marked dirty and kept whatever
+	// frame it had when the panel opened. That was invisible while the panel's bottom screen
+	// held a volume slider that only moved on touch; it is very visible now that it holds a
+	// button whose label follows the updater's state — the first run showed the top screen
+	// reading UP TO DATE over a bottom screen still reading PLEASE WAIT.
+	screenMarkBottomDirty();
+
 	if (s_panel) {
 		panelUpdate(down);
 		return;
 	}
-
-	// The bottom screen has no skip of its own here (C20 is the editor's optimisation,
-	// keyed to state the editor owns), so every title frame owes the target a redraw.
-	screenMarkBottomDirty();
 
 	// START is QUIT wherever you are standing. main.c's loop already treats START as
 	// "leave this scene"; on the title there is nothing to leave to.
@@ -566,6 +914,10 @@ void titleUpdate(float dt)
 			keyboardUpdate(down, &tp);
 		else if (down & KEY_B)
 			keyboardUpdate(KEY_B, &tp);
+		return;
+	}
+	if (s_view == VIEW_SETTINGS) {
+		settingsUpdate(down, &tp, tvalid);
 		return;
 	}
 
@@ -607,11 +959,11 @@ void titleUpdate(float dt)
 
 	if (down & KEY_A) {
 		if (s_sel == MENU_ROW_OPTIONS) {
-			// Opening the panel starts the check. The player asked the question by
-			// choosing OPTIONS; making them press A a second time to actually ask it
-			// would be a step that exists only because the code is in two parts.
-			s_panel = true;
-			updaterStartCheck();
+			// P22. OPTIONS opens the SETTINGS LIST now, not the updater. The updater
+			// is one row on that list — it is a setting-shaped thing, but it is not
+			// the only one, and it had no business owning the door.
+			s_view   = VIEW_SETTINGS;
+			s_setSel = 0;
 		} else if (s_menuChoice[s_sel] == TITLE_BUILD) {
 			// PLAY opens the world list, not the VAB directly: pick a world or name
 			// a new one, and THAT is what the VAB opens.
@@ -689,6 +1041,24 @@ static const char *panelStateLabel(UpdateState state)
 	return "";
 }
 
+// P22 — what the panel's own button says. The SAME switch panelUpdate acts on, worded as
+// an instruction rather than as a key hint, because the plate it is printed on is the
+// thing being pressed. Kept next to panelHint so the two cannot describe different
+// actions for the same state without it being obvious in the diff.
+static const char *panelActionLabel(UpdateState state)
+{
+	if (!updaterAvailable())
+		return "UNAVAILABLE";
+	if (updaterBusy())
+		return "PLEASE WAIT";
+
+	switch (state) {
+	case UPDATE_AVAILABLE: return "INSTALL NOW";
+	case UPDATE_DONE:      return "RESTART NOW";
+	default:               return "CHECK FOR UPDATE";
+	}
+}
+
 // What the bottom line of the panel offers, which is the only thing telling the player
 // that A does something different in each state.
 static const char *panelHint(UpdateState state)
@@ -738,6 +1108,40 @@ void titleDraw(void)
 
 	s_used = 0;
 
+	// P24, wave 7 — DEFECT: net/updater.c:47-57's contract is that the worker fills
+	// s_msg/s_latest/s_assetUrl/s_progress BEFORE it moves s_state, and that the reader
+	// takes s_state FIRST and only then touches the rest. This function used to honour
+	// only half of that: it read updaterState() once for the header, then called
+	// updaterProgress()/updaterMessage()/updaterLatestVersion()/updaterProgress() again
+	// (four more independent reads) and updaterState() a THIRD time for the bottom-screen
+	// button label — six separate looks at cross-thread state spread across one frame,
+	// on the normal busy path that runs every frame a check or download is in flight. A
+	// worker state change landing between any two of those reads could paint a header for
+	// one state next to a message, a progress-bar width, a percentage, or a button label
+	// for a different one.
+	//
+	// The fix: ONE snapshot, taken here before anything this frame reads updater state,
+	// with the strings and the progress value copied out right after — so the progress
+	// bar rect below, the panel text block on the top screen, and the action button on
+	// the bottom screen all draw from the SAME instant instead of each rolling its own
+	// dice. `state` at line ~1175 and the panelActionLabel() call near the bottom of this
+	// function both now reuse `panelState` rather than calling updaterState() again.
+	//
+	// Said plainly, because this is easy to overclaim: this makes the panel
+	// SELF-CONSISTENT within a frame — it can no longer contradict itself between its own
+	// draw calls. It does NOT make the snapshot itself atomic. s_msg and s_latest are
+	// plain, non-volatile char arrays with no lock; a copy that races a same-frame
+	// setMessage()/setState() on the worker side can, in principle, still land on a
+	// hybrid of the old and new text for one frame. That possibility existed before this
+	// change and is unchanged by it — what changes is that every draw call THIS frame now
+	// agrees with every other one.
+	const UpdateState panelState    = updaterState();
+	const int         panelProgress = updaterProgress();
+	char panelMsg[192];
+	char panelLatest[32];
+	snprintf(panelMsg, sizeof(panelMsg), "%s", updaterMessage());
+	snprintf(panelLatest, sizeof(panelLatest), "%s", updaterLatestVersion());
+
 	// -- span 1: everything that samples the PART atlas -----------------------------
 	const int atlasFirst = s_used;
 
@@ -746,6 +1150,18 @@ void titleDraw(void)
 	for (int i = 0; i < STAR_COUNT; i++)
 		pushRect(s_starX[i], s_starY[i], 1.0f, 1.0f,
 		         STAR_R, STAR_G, STAR_B, s_starA[i]);
+
+	// P22 — the settings screen borrows the update panel's body so the two read as the same
+	// kind of thing: the list is on the touch panel, and this is the sheet of paper it is
+	// written on. Only drawn when the update panel is NOT open, because opening the updater
+	// from the list replaces what the top screen is explaining.
+	if (s_view == VIEW_SETTINGS && !s_panel) {
+		pushRect(PANEL_X, PANEL_Y, PANEL_W, PANEL_H,
+		         VOID_R, VOID_G, VOID_B, PANEL_ALPHA);
+		pushRect(PANEL_X + PANEL_BAR_INSET, PANEL_Y + PANEL_RULE_DY,
+		         PANEL_W - PANEL_BAR_INSET * 2.0f, 1.0f,
+		         ORBIT_R, ORBIT_G, ORBIT_B, 0.55f);
+	}
 
 	if (s_panel) {
 		// The panel body, near-opaque VOID so the stars behind it do not read through
@@ -756,14 +1172,20 @@ void titleDraw(void)
 		         VOID_R, VOID_G, VOID_B, PANEL_ALPHA);
 
 		// A one-pixel ORBIT rule under the header, which is all the separation two
-		// rows of 8 px text need at this size.
-		pushRect(PANEL_X + PANEL_BAR_INSET, PANEL_Y + 26.0f,
+		// rows of 8 px text need at this size. PANEL_RULE_DY, not a literal: at 26 it
+		// was drawn THROUGH the scale-2 header.
+		pushRect(PANEL_X + PANEL_BAR_INSET, PANEL_Y + PANEL_RULE_DY,
 		         PANEL_W - PANEL_BAR_INSET * 2.0f, 1.0f,
 		         ORBIT_R, ORBIT_G, ORBIT_B, 0.55f);
 
 		// The progress bar, drawn only when the updater has a real percentage. A bar
 		// invented from an unknown length would be a lie about how long this takes.
-		const int progress = updaterProgress();
+		//
+		// P24, wave 7 — reuses this frame's `panelProgress` snapshot (see the comment by
+		// its declaration above) instead of calling updaterProgress() again, so this
+		// rect's width cannot disagree with the "N%" text drawn from the same value
+		// later in the font span below.
+		const int progress = panelProgress;
 		if (progress >= 0) {
 			const float bx = PANEL_X + PANEL_BAR_INSET;
 			const float bw = PANEL_W - PANEL_BAR_INSET * 2.0f;
@@ -805,21 +1227,79 @@ void titleDraw(void)
 
 		// THE CREDIT. The machine that wrote the game, then the person it was written
 		// for — the order a title card reads.
-		const char *const credit1 = "CREATED BY CLAUDE";
-		const char *const credit2 = "AND STEVE";
-		s_used += textDraw(credit1,
-		                   ((float)APSIS_TOP_W - textWidth(credit1, CREDIT_SCALE)) * 0.5f,
-		                   CREDIT_1_Y, CREDIT_SCALE, APSIS_TOP_H,
-		                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
-		                   &s_vbo[s_used], MAX_VERTS - s_used);
-		s_used += textDraw(credit2,
-		                   ((float)APSIS_TOP_W - textWidth(credit2, CREDIT_SCALE)) * 0.5f,
-		                   CREDIT_2_Y, CREDIT_SCALE, APSIS_TOP_H,
-		                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
-		                   &s_vbo[s_used], MAX_VERTS - s_used);
+		//
+		// NOT DRAWN WHILE A PANEL IS OPEN, which is what he reported as the update text
+		// clipping. Both credit lines sit at y 92 and 106, inside the panel's 80..212
+		// body — and the panel body is a RECT, drawn in the atlas span, while these are
+		// FONT, drawn in the span after it. Near-opaque or not, the panel cannot cover
+		// something that is painted on top of it, so the credit read straight through the
+		// header and the rule. The fix is not more alpha; it is not drawing them.
+		if (!s_panel && s_view != VIEW_SETTINGS) {
+			const char *const credit1 = "CREATED BY CLAUDE";
+			const char *const credit2 = "AND STEVE";
+			s_used += textDraw(credit1,
+			                   ((float)APSIS_TOP_W -
+			                    textWidth(credit1, CREDIT_SCALE)) * 0.5f,
+			                   CREDIT_1_Y, CREDIT_SCALE, APSIS_TOP_H,
+			                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+			s_used += textDraw(credit2,
+			                   ((float)APSIS_TOP_W -
+			                    textWidth(credit2, CREDIT_SCALE)) * 0.5f,
+			                   CREDIT_2_Y, CREDIT_SCALE, APSIS_TOP_H,
+			                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+		}
+
+		// P22 — the settings screen's own top-screen text: the heading, and one line
+		// saying what the highlighted row does. Wrapped on the same PANEL_MSG_COLS as
+		// the updater's message, using the same wrapLine, because the help strings are
+		// written to fit one line and a longer one added later must not run off the
+		// panel silently.
+		if (s_view == VIEW_SETTINGS && !s_panel) {
+			const char *const head = "SETTINGS";
+			s_used += textDraw(head,
+			                   ((float)APSIS_TOP_W -
+			                    textWidth(head, PANEL_HEAD_SC)) * 0.5f,
+			                   PANEL_HEAD_Y, PANEL_HEAD_SC, APSIS_TOP_H,
+			                   ORBIT_R, ORBIT_G, ORBIT_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+
+			const char *const label = s_setLabel[s_setSel];
+			s_used += textDraw(label, PANEL_X + PANEL_BAR_INSET, PANEL_ROW_Y,
+			                   PANEL_ROW_SC, APSIS_TOP_H,
+			                   STAR_R, STAR_G, STAR_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+
+			const char *const help = s_setHelp[s_setSel];
+			size_t at = 0;
+			for (int line = 0; line < PANEL_MSG_ROWS; line++) {
+				char wrapped[PANEL_MSG_COLS + 1];
+				const size_t next = wrapLine(help, at, PANEL_MSG_COLS,
+				                             wrapped, sizeof(wrapped));
+				if (next == at)
+					break;
+				at = next;
+				s_used += textDraw(wrapped, PANEL_X + PANEL_BAR_INSET,
+				                   PANEL_MSG_Y + (float)line * PANEL_ROW_STEP,
+				                   PANEL_ROW_SC, APSIS_TOP_H,
+				                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
+				                   &s_vbo[s_used], MAX_VERTS - s_used);
+			}
+
+			const char *const shint = "A CHANGE   B BACK";
+			s_used += textDraw(shint,
+			                   ((float)APSIS_TOP_W -
+			                    textWidth(shint, HINT_SCALE)) * 0.5f,
+			                   HINT_Y, HINT_SCALE, APSIS_TOP_H,
+			                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+		}
 
 		if (s_panel) {
-			const UpdateState state = updaterState();
+			// P24, wave 7 — reuses this frame's `panelState` snapshot rather than a
+			// fresh updaterState() call; see the comment where it is taken, above.
+			const UpdateState state = panelState;
 			const bool failed = (state == UPDATE_FAILED);
 
 			// Header. The state, not the word "UPDATE" — the player already knows
@@ -839,13 +1319,36 @@ void titleDraw(void)
 			// would look like a bug rather than like a question not yet asked.
 			char row[64];
 			snprintf(row, sizeof(row), "INSTALLED  %s", APSIS_VERSION);
+			// P24, wave 7 — DEFECT: textDraw has no clip rectangle, so a version string
+			// long enough runs straight past the panel's right edge (roughly 44 chars
+			// from this x) and off the 400 px screen entirely (roughly 49). APSIS_VERSION
+			// is fixed and short, but updaterLatestVersion() below is a GitHub release
+			// tag this program does not control.
+			//
+			// The message three rows down already solved exactly this by wrapping to
+			// PANEL_MSG_COLS. Wrapping is wrong HERE, though: wrapLine breaks on the
+			// first space that lets it hit the budget, and this row's first space sits
+			// right after the label ("INSTALLED  1.2.3-a-long-tag") — a wrap would drop
+			// the entire version rather than shorten it, and a second line would land at
+			// PANEL_ROW_Y + 2*PANEL_ROW_STEP = 150, eight pixels above the message block
+			// at PANEL_MSG_Y (158). So this is a hard truncation instead, budgeted at the
+			// SAME PANEL_MSG_COLS the message already proved safe for this x — one column
+			// count for the panel, not two.
+			if (strlen(row) > PANEL_MSG_COLS)
+				row[PANEL_MSG_COLS] = '\0';
 			s_used += textDraw(row, PANEL_X + PANEL_BAR_INSET, PANEL_ROW_Y,
 			                   PANEL_ROW_SC, APSIS_TOP_H,
 			                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
 			                   &s_vbo[s_used], MAX_VERTS - s_used);
 
-			if (updaterLatestVersion()[0] != '\0') {
-				snprintf(row, sizeof(row), "NEWEST     %s", updaterLatestVersion());
+			// P24, wave 7 — reuses this frame's `panelLatest` snapshot copy instead of
+			// two more independent updaterLatestVersion() calls, so this row cannot
+			// print a version the header/message above already moved past.
+			if (panelLatest[0] != '\0') {
+				snprintf(row, sizeof(row), "NEWEST     %s", panelLatest);
+				// P24, wave 7 — same guard, same reason: see INSTALLED above.
+				if (strlen(row) > PANEL_MSG_COLS)
+					row[PANEL_MSG_COLS] = '\0';
 				s_used += textDraw(row, PANEL_X + PANEL_BAR_INSET,
 				                   PANEL_ROW_Y + PANEL_ROW_STEP,
 				                   PANEL_ROW_SC, APSIS_TOP_H,
@@ -857,13 +1360,27 @@ void titleDraw(void)
 			// one, so that case gets its own line rather than an empty panel — this is
 			// what a .3dsx build shows, every time, and "nothing happened" would be
 			// the worst possible way to report it.
+			// P24, wave 7 — `panelMsg` is this frame's snapshot copy, not a fresh
+			// updaterMessage() call; see the comment above where it was taken.
 			const char *const msg =
 				updaterAvailable()
-					? updaterMessage()
+					? panelMsg
 					: "UPDATES NEED THE CIA BUILD ON A CONSOLE RUNNING CFW";
 
+			// ONE line while a progress bar is on screen, three otherwise. The
+			// percentage is right-aligned just above the bar, and at three lines the
+			// third would land on it. Capping the rows makes the two impossible to
+			// collide by construction rather than by hoping every DOWNLOADING message
+			// stays short — which is the same class of mistake as the header and the
+			// rule above.
+			//
+			// P24, wave 7 — reuses `panelProgress`, this frame's snapshot, so the row
+			// count picked here cannot disagree with the "N%" text or the bar rect,
+			// both of which now read the same value.
+			const int msgRows = (panelProgress >= 0) ? 1 : PANEL_MSG_ROWS;
+
 			size_t at = 0;
-			for (int line = 0; line < PANEL_MSG_ROWS; line++) {
+			for (int line = 0; line < msgRows; line++) {
 				char wrapped[PANEL_MSG_COLS + 1];
 				const size_t next = wrapLine(msg, at, PANEL_MSG_COLS,
 				                             wrapped, sizeof(wrapped));
@@ -882,13 +1399,16 @@ void titleDraw(void)
 
 			// The percentage, right-aligned over its own bar so the number and the
 			// fill can never disagree about where they came from.
-			const int progress = updaterProgress();
+			//
+			// P24, wave 7 — and now cannot disagree with the BAR RECT drawn in the atlas
+			// span earlier in this same frame either: both reuse `panelProgress`.
+			const int progress = panelProgress;
 			if (progress >= 0) {
 				snprintf(row, sizeof(row), "%d%%", progress);
 				s_used += textDraw(row,
 				                   PANEL_X + PANEL_W - PANEL_BAR_INSET -
 				                       textWidth(row, PANEL_ROW_SC),
-				                   PANEL_BAR_Y - 11.0f, PANEL_ROW_SC, APSIS_TOP_H,
+				                   PANEL_BAR_Y - 13.0f, PANEL_ROW_SC, APSIS_TOP_H,
 				                   STAR_R, STAR_G, STAR_B, 1.0f,
 				                   &s_vbo[s_used], MAX_VERTS - s_used);
 			}
@@ -945,20 +1465,35 @@ void titleDraw(void)
 		const int bAtlasFirst = s_used;
 
 		if (s_panel) {
-			// THE SOUND CONTROLS. A bar for the level, minus and plus either side.
-			// These are real: configSetVolume applies to the mixer immediately and
-			// writes the config file, so a change here survives the power cycle.
-			const float by = BTN_TOP_Y + BTN_STEP;
-			pushRect(BTN_X, by, BTN_W, BTN_H, VOID_R, VOID_G, VOID_B, 0.55f);
-			pushRect(BTN_X - 52.0f, by, 44.0f, BTN_H, VOID_R, VOID_G, VOID_B, 0.55f);
-			pushRect(BTN_X + BTN_W + 8.0f, by, 44.0f, BTN_H, VOID_R, VOID_G, VOID_B, 0.55f);
+			// P22 — THE TWO BUTTONS. The action plate carries the primary colour when
+			// it can be pressed and is dimmed flat when it cannot, so "PLEASE WAIT" is
+			// not a button that ignores you; BACK is neutral and smaller because it is
+			// the way out, not the thing to do.
+			const bool act = panelActionAvailable();
+			pushPlate(PBTN_X, PBTN_ACT_Y, PBTN_W, PBTN_H,
+			          ORBIT_R, ORBIT_G, ORBIT_B, 1.0f, act ? 0.0f : 0.62f);
+			pushPlate(PBTN_BACK_X, PBTN_BACK_Y, PBTN_BACK_W, PBTN_BACK_H,
+			          0.227f, 0.251f, 0.286f, 0.92f, 0.0f);
+		} else if (s_view == VIEW_SETTINGS) {
+			// P22 — THE SETTINGS ROWS. One plate each, the highlighted one brighter,
+			// plus the volume row's own minus and plus plates on top of it.
+			for (int i = 0; i < SET_COUNT; i++) {
+				const float y = SET_ROW_TOP + SET_ROW_STEP * (float)i;
+				pushPlate(SET_ROW_X, y, SET_ROW_W, SET_ROW_H,
+				          0.090f, 0.110f, 0.150f, 0.94f,
+				          i == s_setSel ? 0.0f : 0.30f);
+				if (i == s_setSel)
+					pushRect(SET_ROW_X, y, 3.0f, SET_ROW_H,
+					         ORBIT_R, ORBIT_G, ORBIT_B, 0.95f);
+			}
 
-			const float v = configVolume();
-			pushRect(BTN_X + 6.0f, by + BTN_H * 0.5f - 4.0f,
-			         (BTN_W - 12.0f), 8.0f, SHADE_R, SHADE_G, SHADE_B, 0.30f);
-			if (v > 0.0f)
-				pushRect(BTN_X + 6.0f, by + BTN_H * 0.5f - 4.0f,
-				         (BTN_W - 12.0f) * v, 8.0f, ORBIT_R, ORBIT_G, ORBIT_B, 0.90f);
+			const float vy = SET_ROW_TOP + SET_ROW_STEP * (float)SET_VOLUME;
+			const float px = SET_ROW_X + SET_ROW_W - 8.0f - SET_STEP_BTN;
+			const float mx = px - SET_STEP_GAP - SET_STEP_BTN;
+			const float bh = SET_STEP_BTN;
+			const float by = vy + (SET_ROW_H - bh) * 0.5f;
+			pushPlate(mx, by, SET_STEP_BTN, bh, 0.227f, 0.251f, 0.286f, 0.95f, 0.0f);
+			pushPlate(px, by, SET_STEP_BTN, bh, 0.227f, 0.251f, 0.286f, 0.95f, 0.0f);
 		} else if (s_view == VIEW_MENU) {
 			for (int i = 0; i < MENU_COUNT; i++) {
 				const float y = BTN_TOP_Y + BTN_STEP * (float)i;
@@ -1011,29 +1546,79 @@ void titleDraw(void)
 
 		const int bFontFirst = s_used;
 		if (s_panel) {
-			const float by = BTN_TOP_Y + BTN_STEP;
-			s_used += textDraw("SOUND",
-			                   BTN_X + 6.0f, by + 4.0f, HINT_SCALE, APSIS_BOT_H,
-			                   SHADE_R, SHADE_G, SHADE_B, 1.0f,
-			                   &s_vbo[s_used], MAX_VERTS - s_used);
-			char pct[8];
-			snprintf(pct, sizeof pct, "%d%%", (int)(configVolume() * 100.0f + 0.5f));
-			s_used += textDraw(pct,
-			                   BTN_X + BTN_W - 6.0f - textWidth(pct, HINT_SCALE),
-			                   by + 4.0f, HINT_SCALE, APSIS_BOT_H,
-			                   STAR_R, STAR_G, STAR_B, 1.0f,
-			                   &s_vbo[s_used], MAX_VERTS - s_used);
-			s_used += textDraw("-", BTN_X - 52.0f + 16.0f,
-			                   by + (BTN_H - textHeight(MENU_SCALE)) * 0.5f,
+			// The action label is VOID on the teal plate for the same reason the build
+			// screen's LAUNCH label is: a dark word on a bright plate is the one
+			// combination that cannot be mistaken for a caption.
+			//
+			// P24, wave 7 — DEFECT: this used to be a THIRD independent updaterState()
+			// call in the same frame, on the bottom screen, well after the top screen's
+			// header/message/version rows had already drawn from their own separate
+			// reads. Reuses `panelState`, this frame's one snapshot (see where it is
+			// taken, near the top of this function), so the button cannot ask the
+			// player to act on a state the top screen already stopped describing.
+			const char *const alabel = panelActionLabel(panelState);
+			s_used += textDraw(alabel,
+			                   PBTN_X + (PBTN_W - textWidth(alabel, MENU_SCALE)) * 0.5f,
+			                   PBTN_ACT_Y + (PBTN_H - textHeight(MENU_SCALE)) * 0.5f,
 			                   MENU_SCALE, APSIS_BOT_H,
-			                   STAR_R, STAR_G, STAR_B, 1.0f,
+			                   VOID_R, VOID_G, VOID_B, 1.0f,
 			                   &s_vbo[s_used], MAX_VERTS - s_used);
-			s_used += textDraw("+", BTN_X + BTN_W + 8.0f + 14.0f,
-			                   by + (BTN_H - textHeight(MENU_SCALE)) * 0.5f,
+
+			const char *const blabel = "BACK";
+			s_used += textDraw(blabel,
+			                   PBTN_BACK_X +
+			                       (PBTN_BACK_W - textWidth(blabel, MENU_SCALE)) * 0.5f,
+			                   PBTN_BACK_Y +
+			                       (PBTN_BACK_H - textHeight(MENU_SCALE)) * 0.5f,
 			                   MENU_SCALE, APSIS_BOT_H,
+			                   updaterBusy() ? SHADE_R : STAR_R,
+			                   updaterBusy() ? SHADE_G : STAR_G,
+			                   updaterBusy() ? SHADE_B : STAR_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+		} else if (s_view == VIEW_SETTINGS) {
+			for (int i = 0; i < SET_COUNT; i++) {
+				const float y = SET_ROW_TOP + SET_ROW_STEP * (float)i;
+				const float ty = y + (SET_ROW_H - textHeight(SET_LABEL_SC)) * 0.5f;
+				const bool  on = (i == s_setSel);
+
+				s_used += textDraw(s_setLabel[i], SET_ROW_X + 12.0f, ty,
+				                   SET_LABEL_SC, APSIS_BOT_H,
+				                   on ? STAR_R : SHADE_R,
+				                   on ? STAR_G : SHADE_G,
+				                   on ? STAR_B : SHADE_B, 1.0f,
+				                   &s_vbo[s_used], MAX_VERTS - s_used);
+
+				char val[16];
+				settingsValue(i, val, sizeof val);
+
+				// The volume's number sits LEFT of its two plates; every other row's
+				// value is flush with the row's right edge. Same rule either way —
+				// the value ends where the row's controls begin.
+				const float vright = (i == SET_VOLUME)
+				    ? SET_ROW_X + SET_ROW_W - 8.0f - SET_STEP_BTN * 2.0f
+				          - SET_STEP_GAP - 8.0f
+				    : SET_ROW_X + SET_ROW_W - 12.0f;
+
+				s_used += textDraw(val, vright - textWidth(val, SET_LABEL_SC), ty,
+				                   SET_LABEL_SC, APSIS_BOT_H,
+				                   ORBIT_R, ORBIT_G, ORBIT_B, 1.0f,
+				                   &s_vbo[s_used], MAX_VERTS - s_used);
+			}
+
+			const float vy = SET_ROW_TOP + SET_ROW_STEP * (float)SET_VOLUME;
+			const float px = SET_ROW_X + SET_ROW_W - 8.0f - SET_STEP_BTN;
+			const float mx = px - SET_STEP_GAP - SET_STEP_BTN;
+			const float gy = vy + (SET_ROW_H - textHeight(MENU_SCALE)) * 0.5f;
+			s_used += textDraw("-", mx + (SET_STEP_BTN - textWidth("-", MENU_SCALE)) * 0.5f,
+			                   gy, MENU_SCALE, APSIS_BOT_H,
 			                   STAR_R, STAR_G, STAR_B, 1.0f,
 			                   &s_vbo[s_used], MAX_VERTS - s_used);
-			const char *const shint = "TAP - OR +   B BACK";
+			s_used += textDraw("+", px + (SET_STEP_BTN - textWidth("+", MENU_SCALE)) * 0.5f,
+			                   gy, MENU_SCALE, APSIS_BOT_H,
+			                   STAR_R, STAR_G, STAR_B, 1.0f,
+			                   &s_vbo[s_used], MAX_VERTS - s_used);
+
+			const char *const shint = "TAP A ROW   B BACK";
 			s_used += textDraw(shint,
 			                   ((float)APSIS_BOT_W - textWidth(shint, HINT_SCALE)) * 0.5f,
 			                   BTN_HINT_Y, HINT_SCALE, APSIS_BOT_H,

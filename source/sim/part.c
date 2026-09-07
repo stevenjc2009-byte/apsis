@@ -168,11 +168,33 @@ static bool partValidate(const Part *p, PartParseError *err, int line)
 	// it is refused here rather than trusted to be meaningless downstream.
 	if (p->dock_range < 0.0f)
 		return fail(err, line, "part '%s' has negative docking range", p->id);
+	// P18. A negative store, a negative generator or a negative load all read as their
+	// own opposite — a battery that drains, a panel that consumes, a consumer that
+	// generates — while every `> 0` flag test says the part is not one of those at all.
+	// Refused here for the same reason the docking range above is.
+	if (p->charge_max < 0.0f)
+		return fail(err, line, "part '%s' has negative battery capacity", p->id);
+	if (p->solar_output < 0.0f)
+		return fail(err, line, "part '%s' has negative solar output", p->id);
+	if (p->rtg_output < 0.0f)
+		return fail(err, line, "part '%s' has negative rtg output", p->id);
+	if (p->power_draw < 0.0f)
+		return fail(err, line, "part '%s' has negative power draw", p->id);
 
 	if (p->hull_count < 3)
 		return fail(err, line, "part '%s' has no hull", p->id);
 	if (!hullIsConvexCCW(p->hull, p->hull_count))
 		return fail(err, line, "part '%s' hull is not convex counter-clockwise", p->id);
+
+	// A negative thrust would drag the rocket backward under its own engine, and it
+	// would do so QUIETLY: partIsEngine (see part.h) is `thrust_vac > 0.0f`, so a
+	// negative value fails that test the same way zero does. That means a negative
+	// thrust also slips past both checks immediately below — "thrust but no engine
+	// node" and "thrust but no isp" only fire when thrust_vac is POSITIVE — and reaches
+	// the struct as a force nothing downstream was ever asked to handle. Refused here
+	// for the same reason as every other negative capability field above.
+	if (p->thrust_vac < 0.0f)
+		return fail(err, line, "part '%s' has negative thrust", p->id);
 
 	// Thrust and an engine node are one fact stated twice; either without the other is
 	// a part that will silently never fire, or a plume anchored to nothing.
@@ -396,6 +418,61 @@ bool partTableParse(PartTable *table, const char *text, size_t len, PartParseErr
 		if (strcmp(key, "dock") == 0) {
 			if (n != 2 || !tokFloat(tok[1], &cur.dock_range))
 				return fail(err, line, "dock needs one range in metres");
+			continue;
+		}
+
+		// P16. How many people this part can fly the rocket with — the flag that says the
+		// part is a command pod at all. Parsed through the same tokFloat every other number
+		// here uses and then narrowed to an int, rather than adding a second numeric reader:
+		// a whole-number check is one comparison, and refusing "1.5 crew" at parse time is
+		// better than rounding it somewhere nobody looks.
+		if (strcmp(key, "crew") == 0) {
+			float c;
+			if (n != 2 || !tokFloat(tok[1], &c))
+				return fail(err, line, "crew needs one count");
+			if (c < 0.0f || c > 16.0f || c != (float)(int)c)
+				return fail(err, line, "crew must be a whole count from 0 to 16");
+			cur.crew = (int)c;
+			continue;
+		}
+
+		// P18. How many autopilot cores this part carries — the other half of the command
+		// flag, and the thing that lets a satellite fly with nobody aboard. Same whole-count
+		// treatment as `crew`, and a much lower ceiling: four cores is already more
+		// redundancy than a 2D game will ever read.
+		if (strcmp(key, "probe") == 0) {
+			float c;
+			if (n != 2 || !tokFloat(tok[1], &c))
+				return fail(err, line, "probe needs one count");
+			if (c < 0.0f || c > 4.0f || c != (float)(int)c)
+				return fail(err, line, "probe must be a whole count from 0 to 4");
+			cur.probe = (int)c;
+			continue;
+		}
+
+		// P18. THE ELECTRICAL FAMILY. Joules for a store, watts for everything that makes
+		// or spends it — SI with no conversion, like every other number in this file.
+		if (strcmp(key, "battery") == 0) {
+			if (n != 2 || !tokFloat(tok[1], &cur.charge_max))
+				return fail(err, line, "battery needs one capacity in joules");
+			continue;
+		}
+
+		if (strcmp(key, "solar") == 0) {
+			if (n != 2 || !tokFloat(tok[1], &cur.solar_output))
+				return fail(err, line, "solar needs one output in watts");
+			continue;
+		}
+
+		if (strcmp(key, "rtg") == 0) {
+			if (n != 2 || !tokFloat(tok[1], &cur.rtg_output))
+				return fail(err, line, "rtg needs one output in watts");
+			continue;
+		}
+
+		if (strcmp(key, "draw") == 0) {
+			if (n != 2 || !tokFloat(tok[1], &cur.power_draw))
+				return fail(err, line, "draw needs one load in watts");
 			continue;
 		}
 

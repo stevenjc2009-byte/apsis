@@ -274,6 +274,26 @@ void test_trajectory(void)
 	CHECK_TRUE("a degenerate segment off screen is dropped",
 	           !trajSegmentVisible(v2(-900, 120), v2(-900, 120), HW, W, H));
 
+	// P24, wave 7 — THE FAIL-OPEN CASE. Liang-Barsky walks four slabs shrinking
+	// [t0, t1], and every comparison against a NaN operand is false. A false
+	// comparison at `if (pp == 0.0f)` sends the slab into the `else` branch (since
+	// `pp < 0.0f` is ALSO false for NaN), where `r < t0` and `r < t1` are false too —
+	// so a NaN slab does nothing at all instead of rejecting, and control falls
+	// through to `return t0 <= t1`, still 0 <= 1, still true. A trajectory point that
+	// is NaN — which trajMarkerBuild's own isfinite(m->ap_r) guard proves this
+	// pipeline already produces — was therefore reported VISIBLE and would have gone
+	// into the shared vertex buffer as a NaN vertex. Every one of a NaN in a.x, a.y,
+	// b.x, and b.y is exercised separately, because NaN in only one coordinate is
+	// enough to poison the two slabs that touch it and none of the other two.
+	CHECK_TRUE("a segment with NaN in a.x is not visible",
+	           !trajSegmentVisible(v2(NAN, 50), v2(300, 200), HW, W, H));
+	CHECK_TRUE("a segment with NaN in a.y is not visible",
+	           !trajSegmentVisible(v2(50, NAN), v2(300, 200), HW, W, H));
+	CHECK_TRUE("a segment with NaN in b.x is not visible",
+	           !trajSegmentVisible(v2(50, 50), v2(NAN, 200), HW, W, H));
+	CHECK_TRUE("a segment with NaN in b.y is not visible",
+	           !trajSegmentVisible(v2(50, 50), v2(300, NAN), HW, W, H));
+
 	// ------------------------------------------------------------------
 	// Rejection over a real sampled orbit — the claim a screenshot cannot settle
 	// ------------------------------------------------------------------

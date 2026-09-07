@@ -164,6 +164,46 @@ void test_docking(void)
 
 		CHECK_TRUE("capture is symmetric in its arguments",
 		           dockingCanCapture(&b, &a) == dockingCanCapture(&a, &b));
+
+		// P24 — THE COINCIDENT PAIR, which docking.c claims to accept ("the magnet has won
+		// already") and did not. `sep` is the zero vector when the two ports share a
+		// position, so BOTH facing dots are exactly 0.0f, and the facing checks are strict
+		// `> 0.0f` and sit ABOVE the coincident test — so the early return the comment
+		// describes was unreachable and the pair was refused as though the ports were back
+		// to back. The soft-weld damping walks the gap toward zero on purpose, so this is
+		// the end of a normal approach and not a contrived input.
+		DockPortPose same_b = b;
+		same_b.pos = a.pos;         // exactly coincident
+		same_b.vel = v2(0.0f, 0.0f);
+		CHECK_TRUE("two coincident ports capture", dockingCanCapture(&a, &same_b));
+		CHECK_TRUE("...and coincident capture is symmetric too",
+		           dockingCanCapture(&same_b, &a));
+
+		// The facing rule is UNCHANGED for every pair that is actually apart: a port that
+		// has been turned around is still refused at any separation. Here so that moving
+		// the coincident test above the facing checks cannot quietly become "capture
+		// anything at zero range, whatever way it is pointing" for a pair that is not
+		// coincident at all.
+		DockPortPose near_away = b;
+		near_away.pos  = v2(0.0f, 0.001f);
+		near_away.axis = v2(0.0f, 1.0f);   // facing away, 1 mm apart
+		CHECK_TRUE("a port facing away is still refused a millimetre out",
+		           !dockingCanCapture(&a, &near_away));
+
+		// ---- non-finite pose components are refused, not accidentally waved through ------
+		//
+		// P24-style follow-up. dockingCanCapture spells its range test `!(dist <= reach)`
+		// rather than `dist > reach` — the house-rule form, and it is what keeps a NaN
+		// distance from reading as "in range". Nothing above ever hands it an actually
+		// non-finite pose; this is that case, on both the distance path (dist itself is
+		// NaN) and the closing-speed path (dist is fine, but the relative velocity is not).
+		DockPortPose nan_pos = { v2(NAN, 2.0f), v2(0.0f, -0.5f), v2(0.0f, -1.0f), 3.0f };
+		CHECK_TRUE("a NaN position component refuses capture rather than comparing true",
+		           !dockingCanCapture(&a, &nan_pos));
+
+		DockPortPose nan_vel = { v2(0.0f, 2.0f), v2((float)NAN, -0.5f), v2(0.0f, -1.0f), 3.0f };
+		CHECK_TRUE("a NaN closing velocity refuses capture too, not a NaN-poisoned 'yes'",
+		           !dockingCanCapture(&a, &nan_vel));
 	}
 
 	// ---- survivor -----------------------------------------------------------------------
@@ -411,5 +451,62 @@ void test_docking(void)
 		dockingLinksClear();
 		dockingLinksFromSave(&ws);
 		CHECK_TRUE("load restores the pair", dockingLinksPaired(2, 5));
+	}
+
+	// ---- dockingLinkGet -------------------------------------------------------------------
+	//
+	// P24, wave 7. Every check above reads the table through dockingLinkCount plus the
+	// paired/occupied predicates; nothing anywhere calls dockingLinkGet itself, even though
+	// it is the ONLY way world.c (its sole production caller, scene/world.c:4139) actually
+	// walks the table to draw or save each link by content rather than just asking yes/no
+	// questions about it. An out-of-range index matters here for exactly that caller: it
+	// loops `for (i = 0; i < dockingLinkCount(); i++)`, so a fencepost either way would read
+	// past the array or skip the last link.
+	{
+		dockingLinksClear();
+		CHECK_TRUE("an empty table's slot 0 is NULL", dockingLinkGet(0) == NULL);
+		CHECK_TRUE("a negative index is NULL even on an empty table", dockingLinkGet(-1) == NULL);
+
+		CHECK_TRUE("first pair records", dockingLinkAdd(7, 4));
+		const DockLink *l0 = dockingLinkGet(0);
+		CHECK_TRUE("index 0 is no longer NULL now something is there", l0 != NULL);
+		if (l0) {
+			// Canonical order (lower first) is docking.c's own rule; dockingLinkGet must
+			// hand back the SAME stored pair, not a re-derived one.
+			CHECK_EQ_INT("slot 0's link has the lower slot as a_slot", l0->a_slot, 4);
+			CHECK_EQ_INT("...and the higher as b_slot", l0->b_slot, 7);
+		}
+		CHECK_TRUE("index 1 is NULL with only one link stored", dockingLinkGet(1) == NULL);
+
+		CHECK_TRUE("second pair records", dockingLinkAdd(9, 1));
+		const DockLink *l1 = dockingLinkGet(1);
+		CHECK_TRUE("index 1 is populated now the table holds two", l1 != NULL);
+		if (l1) {
+			CHECK_EQ_INT("slot 1 is the SECOND pair added, not the first again",
+			             l1->a_slot, 1);
+			CHECK_EQ_INT("...b_slot too", l1->b_slot, 9);
+		}
+		CHECK_TRUE("the index one past the last entry is still NULL",
+		           dockingLinkGet(dockingLinkCount()) == NULL);
+
+		// dockingLinkDrop swaps the LAST entry into the dropped slot (docking.c:224-230,
+		// "the order of the rest is unspecified") rather than shifting everything down.
+		// dockingLinkGet is the only way to observe that swap actually happening, and the
+		// trickiest claim in this file: a naive shift-down implementation would leave the
+		// SAME pair at index 0, not the one that used to be at the end.
+		dockingLinkDrop(0);
+		CHECK_EQ_INT("dropping index 0 leaves one entry", dockingLinkCount(), 1);
+		const DockLink *after_drop = dockingLinkGet(0);
+		CHECK_TRUE("index 0 is still populated after the drop", after_drop != NULL);
+		if (after_drop) {
+			// The (9,1) pair — canonically (1,9) — was the last entry, so the swap must
+			// have moved it into slot 0. A shift-down would instead have kept (4,7) here.
+			CHECK_EQ_INT("the LAST entry was swapped into the dropped slot (a_slot)",
+			             after_drop->a_slot, 1);
+			CHECK_EQ_INT("...(b_slot)", after_drop->b_slot, 9);
+		}
+		CHECK_TRUE("index 1 is NULL again after the drop", dockingLinkGet(1) == NULL);
+
+		dockingLinksClear();
 	}
 }

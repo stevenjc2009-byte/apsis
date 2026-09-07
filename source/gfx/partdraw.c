@@ -32,6 +32,23 @@ int partDrawBuild(const PartSprite *parts, int count,
 		float u0, v0, u1, v1;
 		atlasSpriteUV(p->sprite, &u0, &v0, &u1, &v1);
 
+		// P18. THE FLIP, done in TEXTURE space rather than in geometry.
+		//
+		// Mirroring the quad instead — negating ax — would reverse the triangles' winding,
+		// and the pipeline culls back faces (gfx/screen.c), so a flipped part would simply
+		// stop being drawn. Swapping the two u's mirrors the picture about the quad's own
+		// local Y axis and leaves the six vertices in exactly the order and the winding they
+		// had, which is why this is one swap and not a special case further down.
+		//
+		// The axis is the sprite's centre line, which is the axis sim/part.c's
+		// partHullPoint mirrors the collision hull about. That agreement is the point: a
+		// flipped fin has to CATCH the air on the side it is drawn on.
+		if (p->flip) {
+			const float t = u0;
+			u0            = u1;
+			u1            = t;
+		}
+
 		// The part's centre, on screen. cameraProject takes planet-frame metres from the
 		// camera, which is exactly `local` plus the part's offset rotated into the
 		// craft's orientation.

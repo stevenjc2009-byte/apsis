@@ -34,3 +34,13 @@ bool configParticles(void);
 
 // Set the plume switch and persist it.
 void configSetParticles(bool on);
+
+// P22 — the predicted-trajectory line and its Ap/Pe markers, drawn over the planet in
+// flight. Default ON, because a 2D orbital game without a conic to aim at is a guessing
+// game. It is a setting rather than a fixture because it is also the single most
+// expensive line layer in the flight scene, and because a player who wants the view
+// unobstructed for a screenshot has nowhere else to turn it off.
+bool configTrajectory(void);
+
+// Set the trajectory switch and persist it.
+void configSetTrajectory(bool on);

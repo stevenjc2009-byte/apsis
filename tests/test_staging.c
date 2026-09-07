@@ -53,6 +53,7 @@ static char *readWholeFile(const char *path, size_t *out_len)
 static PartTable s_table;
 static Craft     s_ship;
 static Craft     s_multi;   // the three-stage stack the 5.2c section builds
+static Craft     s_ceil;    // P24: the eight-decoupler stack that runs the group ids out
 
 // The group the lower stage is moved into. Any id but CRAFT_GROUP_ROOT would do; 1 is what
 // sim/staging.c hands out first.
@@ -438,5 +439,77 @@ void test_staging(void)
 		             craftGroupThrust(&s_multi, &fuel, 1, 1.0f, 0.0f), 0.0f, 0.0f);
 		CHECK_NEAR_F("a full stage with no engine makes none either",
 		             craftGroupThrust(&s_multi, &fuel, 2, 1.0f, 0.0f), 0.0f, 0.0f);
+	}
+
+	// ---- P24: THE GROUP-ID CEILING, on the one path that never had one -------------------
+	//
+	// `stagingSplitAt` mints "one past the highest id in use" and, until P24, handed it back
+	// without ever comparing it to CRAFT_GROUP_MAX. Every other site that mints an id does
+	// compare — sim/placement.c does it twice, sim/craftfile.c does it on load, and
+	// craftfile.c's own comment lists the sites that guard the ceiling and does not mention
+	// this one. That omission is the bug.
+	//
+	// Ids are never RECYCLED (staging.h says so on purpose), so the eighth separation of a
+	// flight computes 8 whether or not the earlier boosters have long since been evicted.
+	// Nothing crashed: scene/world.c builds bodies with `for (g = 1; g < CRAFT_GROUP_MAX)`,
+	// so the parts simply moved into an id no body is ever built for. A stage the player
+	// watched fire, and then never saw again, drawn by nothing and simulated by nothing,
+	// with no message anywhere.
+	//
+	// EIGHT decouplers, because seven cuts is exactly the number of ids CRAFT_GROUP_MAX
+	// allows beside the root's — so the eighth is the first one that must be refused, and a
+	// stack of seven would pass whether the guard exists or not.
+	{
+		craftInit(&s_ceil, &s_table);
+		CHECK_EQ_INT("the ceiling stack's root is slot 0",
+		             craftSetRoot(&s_ceil, "tank_small"), 0);
+
+		int parent = 0, built = 0;
+		for (int i = 0; i < CRAFT_GROUP_MAX; i++) {
+			const int d = craftAttach(&s_ceil, "decoupler_small", parent, "bottom", "top");
+			if (d < 0)
+				break;
+			parent = craftAttach(&s_ceil, "tank_small", d, "bottom", "top");
+			if (parent < 0)
+				break;
+			built++;
+		}
+		CHECK_EQ_INT("eight decouplers, one more than there are ids for", built,
+		             CRAFT_GROUP_MAX);
+
+		// Seven cuts, seven ids: 1 through CRAFT_GROUP_MAX-1. Each one asserted by VALUE, so
+		// a guard that refuses too early fails here rather than quietly passing the case
+		// below for the wrong reason.
+		for (int want = 1; want < CRAFT_GROUP_MAX; want++) {
+			const int slot = stagingNext(&s_ceil, CRAFT_GROUP_ROOT);
+			CHECK_TRUE("there is still a decoupler left to fire", slot > 0);
+			CHECK_EQ_INT("each cut mints the next id up", stagingFire(&s_ceil, slot), want);
+		}
+
+		const int slot = stagingNext(&s_ceil, CRAFT_GROUP_ROOT);
+		CHECK_TRUE("the eighth decoupler is still there to be fired", slot > 0);
+
+		const int before = craftGroupCount(&s_ceil, CRAFT_GROUP_ROOT);
+		CHECK_EQ_INT("the cut that would mint CRAFT_GROUP_MAX is REFUSED",
+		             stagingFire(&s_ceil, slot), -1);
+		CHECK_EQ_INT("...and nothing moved while it was refused",
+		             craftGroupCount(&s_ceil, CRAFT_GROUP_ROOT), before);
+
+		// The payoff, counted rather than asserted part by part: not one part may be filed
+		// under an id scene/world.c's body loop will never look at. This is the check that
+		// goes red on the bug itself rather than on the return value that reported it.
+		int over = 0;
+		for (int i = 0; i < s_ceil.count; i++)
+			if (s_ceil.part[i].group >= CRAFT_GROUP_MAX)
+				over++;
+		CHECK_EQ_INT("no part is filed under an id no body is ever built for", over, 0);
+
+		// And the refusal is not a latch: the stack is still flyable, still connected, and
+		// still says it has something to stage. A player who runs out of ids gets a
+		// decoupler that does nothing, not a rocket that has come apart.
+		CHECK_TRUE("what is left is still one connected craft",
+		           craftGroupConnected(&s_ceil, CRAFT_GROUP_ROOT));
+		CHECK_TRUE("...and still believes it can stage",
+		           stagingCanFire(&s_ceil, CRAFT_GROUP_ROOT));
 	}
 }

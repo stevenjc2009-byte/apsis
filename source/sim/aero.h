@@ -45,12 +45,31 @@
 // at most 96 intervals, once, at build time, and it is the difference between a two-part
 // rocket having 2 m of frontal area and 4 m of it.
 //
+// THE CENTRE OF PRESSURE IS CACHED THE SAME WAY, AND FOR THE SAME REASON (P3)
+// ----------------------------------------------------------------------------
+// This file used to say there was no centre of pressure, that drag therefore acted through
+// the centre of mass, and that a per-part sum every frame was the exact thing C18 forbids.
+// The first two are now false and the third never required them to be: a CENTROID is a
+// weighted mean, and a weighted mean of a fixed set of points is as cacheable as the weight
+// total already sitting next to it. So the projection loop that produces `axial` and
+// `lateral` also produces the point each of those forces acts through, and the frame path
+// gains three lerps and one divide.
+//
+// What it buys is the whole of aerodynamic stability. Drag applied at the centre of mass
+// produces no torque, so a rocket flying slightly sideways stays slightly sideways for ever,
+// and a fin — which is nothing but area a long way from the centre of mass — does nothing at
+// all. Applied at a centre of pressure BEHIND the centre of mass it produces a restoring
+// torque and the craft weathervanes into the airstream; applied at one AHEAD of it, it
+// produces a diverging torque and the craft tumbles. Both are behaviours the player can see,
+// and which of the two a rocket gets is now decided by where its builder put the area.
+//
 // WHAT THIS IS NOT
 // -----------------
-// No lift, no centre of pressure, and therefore no aero torque — drag is applied at the
-// centre of mass, so a rocket will not weathervane and will not tumble from drag alone.
-// Spaceflight Simulator behaves the same way and it is the right trade here: a centre of
-// pressure needs a per-part sum every frame, which is the exact thing C18 exists to forbid.
+// No lift. A body at an angle to the airflow really does develop a force PERPENDICULAR to
+// it, and this model has only the parallel one; the sideways force here is the sideways
+// component of drag, not lift. That understates how hard a real fin bites, and it is left
+// out because lift needs a per-part angle of attack and a lift curve, which is a different
+// phase and a different cache.
 
 #pragma once
 
@@ -75,6 +94,25 @@
 typedef struct {
 	float axial,   cd_axial;
 	float lateral, cd_lateral;
+
+	// P3. The point each of those two forces acts through, in CRAFT space, and the total
+	// weight its centroid was divided by.
+	//
+	// The weight of one part is its OWN presented span on that axis times its own cd —
+	// its private drag area, in the same units the force is made of. That is deliberately
+	// the part's own span and not its contribution to the union, for exactly the reason
+	// `unionSpans` gives for weighting the mean cd the same way: a part hidden behind
+	// another still has its shape, and deciding who shadows whom is a wake model. It also
+	// makes `wsum_axial` numerically equal to `axial * cd_axial` whenever nothing overlaps,
+	// which is the sanity check to reach for first if these ever look wrong.
+	//
+	// The weight is kept rather than folded away because the two centroids have to be
+	// blended by attitude and a mean of two means is not a mean. Carrying the divisors
+	// lets aeroCentreOfPressure re-form the numerators, blend those, and divide once — so
+	// the answer at 45 degrees is the true centroid of the parts weighted by the area each
+	// of them presents AT 45 degrees, not a halfway point between two other answers.
+	vec2  cop_axial,  cop_lateral;
+	float wsum_axial, wsum_lateral;
 } CrossSection;
 
 // Fills the cache by projecting every part onto each axis and unioning the spans. Cheap, but
@@ -101,3 +139,21 @@ float aeroDensity(const Atmosphere *a, float altitude);
 // newtons. Zero when either the density or the speed is zero, which keeps the normalise from
 // dividing by nothing.
 vec2 aeroDrag(const CrossSection *cs, vec2 vel_local, float rho);
+
+// P3. Where to APPLY that force: the centre of pressure in CRAFT-LOCAL coordinates, for the
+// same velocity aeroDrag was given.
+//
+// Density is not an argument because it scales every part's contribution by the same factor
+// and cancels out of a weighted mean — the centroid of the air's push does not move when the
+// air gets thinner, only the push does.
+//
+// The caller subtracts its own centre of mass to get the moment arm; this function does not
+// know where that is, and must not, because the centre of mass moves as tanks drain and the
+// centre of pressure does not. Two numbers with different lifetimes belong in different
+// places, and the whole of aerodynamic stability is the gap between them.
+//
+// A craft with no geometry, and a craft whose parts all have cd 0, get the craft ORIGIN —
+// which is harmless, because aeroDrag returns a zero force for the same craft. With no
+// airflow at all the blend has no attitude to read and this returns the BROADSIDE centre,
+// that being the one geometric answer that is defined for a rocket standing still.
+vec2 aeroCentreOfPressure(const CrossSection *cs, vec2 vel_local);

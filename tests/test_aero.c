@@ -52,6 +52,12 @@ static char *readWholeFile(const char *path, size_t *out_len)
 static PartTable s_table;
 static Craft     s_ship;
 
+// P3. The same two parts arranged the two ways that decide whether a rocket flies or
+// tumbles: light drag area BEHIND the mass, and the identical craft built upside down.
+// File-scope because a Craft is 4.5 KB and this runs on the 32 KB main thread on the device
+// side of the same source tree.
+static Craft s_stable, s_unstable;
+
 void test_aero(void);
 
 void test_aero(void)
@@ -88,6 +94,11 @@ void test_aero(void)
 	CHECK_NEAR_D("gravity at the centre is guarded, not infinite",
 	             gravityAccel(mu, 0.0), 0.0, 0.0);
 	CHECK_NEAR_D("a negative radius is guarded too", gravityAccel(mu, -1.0), 0.0, 0.0);
+	// gravity.c:8-18's own comment says its `!(r > 0.0)` spelling was chosen specifically
+	// so a NaN radius fails the test — but the NaN case itself was never asserted here, so
+	// the comment was the only thing holding the guard in place. `r <= 0.0` would pass the
+	// two checks above and let a NaN straight through to mu/(r*r).
+	CHECK_NEAR_D("a NaN radius is guarded too", gravityAccel(mu, (double)NAN), 0.0, 0.0);
 
 	// ---- the parts --------------------------------------------------------------------
 	{
@@ -142,6 +153,10 @@ void test_aero(void)
 		CHECK_NEAR_F("...and no lateral one", z.lateral, 0.0f, 0.0f);
 		CHECK_NEAR_F("...and drag on it is zero, not a NaN",
 		             v2Len(aeroDrag(&z, v2(0.0f, -300.0f), 1.225f)), 0.0f, 0.0f);
+		// P3. Nothing to weight the centroid by, so it must be the origin rather than 0/0.
+		const vec2 zc = aeroCentreOfPressure(&z, v2(0.0f, -300.0f));
+		CHECK_NEAR_F("...and its centre of pressure is the origin, not a NaN", zc.x, 0.0f, 0.0f);
+		CHECK_NEAR_F("...on both axes", zc.y, 0.0f, 0.0f);
 	}
 
 	// ---- density ----------------------------------------------------------------------
@@ -200,6 +215,33 @@ void test_aero(void)
 	CHECK_NEAR_F("no motion, no drag", v2Len(aeroDrag(&cs, v2(0.0f, 0.0f), 1.225f)),
 	             0.0f, 0.0f);
 
+	// ---- NaN input defence (P24, wave 7) -------------------------------------------------
+	// `rho <= 0.0f || vsq <= 0.0f` is false for a NaN on either side — every comparison
+	// against NaN is false — so a NaN density or a NaN velocity component used to fall
+	// through into the force calculation and come out as a NaN force. The caller's own
+	// safety clamp (phys/craftbody.c) cannot catch it either, because it compares the total
+	// force against a maximum the same loose way, and Box2D never recovers from a NaN force.
+	CHECK_NEAR_F("a NaN air density gives zero drag, not NaN",
+	             v2Len(aeroDrag(&cs, v2(0.0f, 300.0f), NAN)), 0.0f, 0.0f);
+	CHECK_NEAR_F("a NaN x-velocity component gives zero drag, not NaN",
+	             v2Len(aeroDrag(&cs, v2(NAN, 300.0f), 1.225f)), 0.0f, 0.0f);
+	CHECK_NEAR_F("a NaN y-velocity component gives zero drag, not NaN",
+	             v2Len(aeroDrag(&cs, v2(0.0f, NAN), 1.225f)), 0.0f, 0.0f);
+
+	// Positive control: ordinary drag right next to it is unaffected — the guard above is
+	// catching NaN specifically, not refusing every input it is handed.
+	CHECK_NEAR_F("...while an ordinary nose-first drag is still the real 38.59 kN",
+	             v2Len(aeroDrag(&cs, v2(0.0f, 300.0f), 1.225f)), 38587.5f, 0.5f);
+
+	// The asymmetry the fix has to preserve: a genuine INFINITY is not a NaN, and ordering
+	// comparisons against infinity work fine in IEEE-754, so `!(rho > 0.0f)` must NOT catch
+	// it the way it catches NaN — the guard has to let it fall through exactly as the old
+	// `rho <= 0.0f` did. Velocity is diagonal (both components nonzero) so the multiply
+	// downstream is component * inf rather than 0 * inf, which is its own NaN artifact with
+	// nothing to do with this guard.
+	CHECK_TRUE("an infinite density is not swallowed by the NaN guard",
+	           v2Len(aeroDrag(&cs, v2(300.0f, 300.0f), INFINITY)) > 0.0f);
+
 	// At 45 degrees the blend must land halfway between the two, since `along` is
 	// |cos 45| = 0.7071 and both the area and the Cd are lerped on it.
 	{
@@ -224,5 +266,147 @@ void test_aero(void)
 		           f > 1000.0f);
 		CHECK_TRUE("...and is well under the 108 kN the engine was making there",
 		           f < 108414.0f);
+	}
+
+	// ---- the centre of pressure (P3) ---------------------------------------------------
+	// Every figure below is a weighted mean worked out on paper from data/parts.txt, not a
+	// second run of the code's own arithmetic. The craft is still tank_small at the origin
+	// with engine_small centred at y = -2.75.
+	//
+	// A part's weight is its own presented span on that axis times its own cd:
+	//
+	//   AXIAL   (what a headwind sees)   tank 2.0 x 0.30 = 0.60 at y = 0
+	//                                    engine 2.0 x 0.40 = 0.80 at y = -2.75
+	//                                    sum 1.40, moment -2.20, centroid -2.20/1.40
+	//   LATERAL (what a broadside sees)  tank 4.0 x 0.30 = 1.20 at y = 0
+	//                                    engine 1.5 x 0.40 = 0.60 at y = -2.75
+	//                                    sum 1.80, moment -1.65, centroid -1.65/1.80
+	CHECK_NEAR_F("the axial drag-area sum is 1.4", cs.wsum_axial, 1.4f, 1e-5f);
+	CHECK_NEAR_F("the lateral drag-area sum is 1.8", cs.wsum_lateral, 1.8f, 1e-5f);
+
+	// The lateral sum happens to equal `lateral * cd_lateral` because nothing overlaps on y.
+	// The axial one does NOT — the two parts' x spans are the same span, so the union is 2.0
+	// while the sum of their own spans is 4.0. That difference is the whole reason the weight
+	// is stored separately instead of being reconstructed from the two cached widths.
+	CHECK_NEAR_F("...and lateral matches width x Cd, because nothing overlaps on y",
+	             cs.wsum_lateral, cs.lateral * cs.cd_lateral, 1e-5f);
+	CHECK_TRUE("...while the axial one does NOT, because the x spans are the same span",
+	           cs.wsum_axial > 1.5f * cs.axial * cs.cd_axial);
+
+	CHECK_NEAR_F("the axial centre of pressure is 1.5714 m below the tank centre",
+	             cs.cop_axial.y, -1.5714286f, 1e-4f);
+	CHECK_NEAR_F("...and sits on the craft's axis", cs.cop_axial.x, 0.0f, 1e-6f);
+	CHECK_NEAR_F("the lateral centre of pressure is 0.9167 m below it",
+	             cs.cop_lateral.y, -0.9166667f, 1e-4f);
+	CHECK_NEAR_F("...and on the axis too", cs.cop_lateral.x, 0.0f, 1e-6f);
+
+	// The blend picks the right end at each extreme.
+	CHECK_NEAR_F("nose-on, the applied point is the axial centre",
+	             aeroCentreOfPressure(&cs, v2(0.0f, 300.0f)).y, -1.5714286f, 1e-4f);
+	CHECK_NEAR_F("broadside, it is the lateral one",
+	             aeroCentreOfPressure(&cs, v2(300.0f, 0.0f)).y, -0.9166667f, 1e-4f);
+	CHECK_NEAR_F("a craft that is not moving reports the broadside centre",
+	             aeroCentreOfPressure(&cs, v2(0.0f, 0.0f)).y, -0.9166667f, 1e-4f);
+
+	// At 45 degrees the answer must be the centroid of the parts weighted by the area each
+	// presents AT 45 degrees, which is NOT the halfway point between the two centroids. The
+	// numerators lerp to -1.65 + (-2.2 + 1.65)/sqrt(2) = -2.0389088 and the weights to
+	// 1.8 + (1.4 - 1.8)/sqrt(2) = 1.5171573, so the point is -1.3439008.
+	//
+	// Lerping the two already-divided centroids would give -1.3796531 instead. The second
+	// assertion is what makes this pair able to go red: they are 3.6 cm apart, so a build
+	// that took the cheap route passes the first check on a loose epsilon and fails this one.
+	{
+		const float s   = 300.0f / sqrtf(2.0f);
+		const vec2  p45 = aeroCentreOfPressure(&cs, v2(s, s));
+		CHECK_NEAR_F("at 45 degrees it is the true blended centroid", p45.y,
+		             -1.3439008f, 1e-4f);
+		CHECK_TRUE("...and NOT the midpoint of the two centroids",
+		           fabsf(p45.y - (-1.3796531f)) > 0.01f);
+	}
+
+	// The shipping craft's centre of mass sits at 300 kg x -2.75 / 4300 kg = -0.1918605 m,
+	// because the tank is 4000 kg wet and the engine 300. The centre of pressure is below
+	// that at every attitude, which is the statement "this rocket is aerodynamically stable".
+	{
+		const vec2 com = craftCentreOfMass(&s_ship);
+		CHECK_NEAR_F("the pad craft's centre of mass", com.y, -0.1918605f, 1e-4f);
+		CHECK_TRUE("its centre of pressure is behind its centre of mass nose-on",
+		           aeroCentreOfPressure(&cs, v2(0.0f, 300.0f)).y < com.y);
+		CHECK_TRUE("...and broadside as well",
+		           aeroCentreOfPressure(&cs, v2(300.0f, 0.0f)).y < com.y);
+
+		// Straight up the axis on a symmetric craft there is no torque at all — the arm and
+		// the force are the same line. A phantom torque here would spin a rocket that was
+		// flying perfectly, which is the failure mode a centre of pressure most easily
+		// introduces.
+		const vec2 f = aeroDrag(&cs, v2(0.0f, 300.0f), 1.225f);
+		const vec2 r = v2Sub(aeroCentreOfPressure(&cs, v2(0.0f, 300.0f)), com);
+		CHECK_NEAR_F("a symmetric craft flying dead ahead feels no aero torque",
+		             v2Cross(r, f), 0.0f, 1e-2f);
+	}
+
+	// ---- the behaviour the whole phase exists for --------------------------------------
+	// Two crafts from the same two parts. tank_small is 4000 kg wet, 2.0 x 4.0, cd 0.30;
+	// nose_cone is 100 kg, 2.0 x 2.0, cd 0.30 — light, and all area.
+	//
+	//   STABLE:   cone on the tank's BOTTOM, centred at y = -3.
+	//             com = 100 x -3 / 4100          = -0.0731707
+	//             cop_axial   = (0.6x0 + 0.6x-3) / 1.2 = -1.5
+	//             cop_lateral = (1.2x0 + 0.6x-3) / 1.8 = -1.0
+	//   UNSTABLE: the same craft built the other way up — cone on the TOP, y = +3, and every
+	//             one of those three numbers mirrored.
+	//
+	// Flown nose-first at 300 m/s with a 30 m/s crosswind, the drag force has a small -x
+	// component. The torque is cross(cop - com, F) = -r.y * F.x, so an arm BELOW the centre
+	// of mass turns the craft the way that closes the angle (negative, clockwise) and an arm
+	// above it turns the craft the way that opens it. Sign, not magnitude: the magnitude is
+	// whatever the two hulls happen to weigh, the sign is the physics.
+	{
+		craftInit(&s_stable, &s_table);
+		CHECK_EQ_INT("stable craft: the tank is the root",
+		             craftSetRoot(&s_stable, "tank_small"), 0);
+		CHECK_TRUE("stable craft: the cone hangs off its bottom",
+		           craftAttach(&s_stable, "nose_cone", 0, "bottom", "top") >= 0);
+
+		craftInit(&s_unstable, &s_table);
+		CHECK_EQ_INT("unstable craft: the same tank is the root",
+		             craftSetRoot(&s_unstable, "tank_small"), 0);
+		CHECK_TRUE("unstable craft: the same cone sits on its top",
+		           craftAttach(&s_unstable, "nose_cone", 0, "top", "bottom") >= 0);
+
+		CrossSection sc, uc;
+		aeroCrossSection(&s_stable, &sc);
+		aeroCrossSection(&s_unstable, &uc);
+
+		CHECK_NEAR_F("stable craft: axial centre of pressure is 1.5 m aft",
+		             sc.cop_axial.y, -1.5f, 1e-4f);
+		CHECK_NEAR_F("stable craft: lateral centre of pressure is 1.0 m aft",
+		             sc.cop_lateral.y, -1.0f, 1e-4f);
+		CHECK_NEAR_F("unstable craft: it is 1.5 m FORWARD instead",
+		             uc.cop_axial.y, 1.5f, 1e-4f);
+		CHECK_NEAR_F("...and 1.0 m forward broadside", uc.cop_lateral.y, 1.0f, 1e-4f);
+
+		const vec2 vel = v2(30.0f, 300.0f);
+
+		const vec2 scom = craftCentreOfMass(&s_stable);
+		CHECK_NEAR_F("stable craft: centre of mass", scom.y, -0.0731707f, 1e-5f);
+		const vec2 sf = aeroDrag(&sc, vel, 1.225f);
+		const vec2 sr = v2Sub(aeroCentreOfPressure(&sc, vel), scom);
+		const float storque = v2Cross(sr, sf);
+		CHECK_TRUE("area aft of mass gives a RESTORING torque", storque < 0.0f);
+		CHECK_TRUE("...and it is a real torque, not a rounding error",
+		           fabsf(storque) > 1000.0f);
+
+		const vec2 ucom = craftCentreOfMass(&s_unstable);
+		CHECK_NEAR_F("unstable craft: centre of mass", ucom.y, 0.0731707f, 1e-5f);
+		const vec2 uf = aeroDrag(&uc, vel, 1.225f);
+		const vec2 ur = v2Sub(aeroCentreOfPressure(&uc, vel), ucom);
+		const float utorque = v2Cross(ur, uf);
+		CHECK_TRUE("area forward of mass gives a DIVERGING torque", utorque > 0.0f);
+
+		// The two crafts are exact mirrors, so the two torques must be too. This is the
+		// check that catches a sign convention applied in one place and not the other.
+		CHECK_NEAR_F("the mirrored craft feels the mirrored torque", utorque, -storque, 1.0f);
 	}
 }

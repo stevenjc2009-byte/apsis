@@ -53,7 +53,12 @@ int terrainViewLevel(const TerrainCache *c, const TerrainView *v)
 	const double metres0  = step0 * c->terrain->radius;
 	const double pixels0  = metres0 / v->mpp;
 
-	if (pixels0 <= 0.0)
+	// P24 added isfinite to a guard that already meant to catch this. `mpp` of exactly +0.0
+	// makes this division +Infinity, which is not <= 0.0, so it passed — and then
+	// log2(TARGET_PX / +Inf) is log2(0) = -Infinity, floor of that is -Infinity, and casting
+	// it to int below is undefined behaviour. A NEGATIVE zero was already caught, because
+	// metres0 / -0.0 is -Inf; positive zero was the one hole.
+	if (!(pixels0 > 0.0) || !isfinite(pixels0))
 		return 0;
 
 	// Round rather than floor: floor always lands on the finer side, which doubles the

@@ -68,6 +68,9 @@
 // first one that did not (source/gfx/partdraw.c) failed to compile with "unknown type
 // name 'C3D_AttrInfo'". A header has to stand on its own.
 #include <citro3d.h>
+// isfinite() for the NaN guard in vertexPackRGBA below. Not pulled in reliably by
+// either header above — same "a header has to stand on its own" reasoning.
+#include <math.h>
 
 typedef struct {
 	float x, y;
@@ -83,6 +86,30 @@ typedef struct {
 // easier to trace back to its source.
 static inline u32 vertexPackRGBA(float r, float g, float b, float a)
 {
+	// P24, wave 7: `x < 0.0f` / `x > 1.0f` are BOTH false for a NaN `x` (every IEEE 754
+	// comparison against NaN is false), so a NaN channel used to fall through this
+	// clamp untouched and reach `(u32)(x * 255.0f + 0.5f)` below. Casting a non-finite
+	// float to an integer is undefined behaviour on ARM — it does not trap, it produces
+	// a garbage integer — so a NaN vertex colour used to come out as a silently wrong,
+	// possibly hardware-dependent byte value with nothing to trace it back by.
+	//
+	// A 2026-09 audit traced every call site of this function and found none that can
+	// deliver a NaN today: they are either compile-time BRANDING-macro literals, or
+	// already sit behind an `isfinite`/`!(x > 0.0f)` guard upstream (see gfx/plumedraw.c
+	// and gfx/heatdraw.c for that pattern). This is hardening against the defect class,
+	// not a fix for an observed bug.
+	//
+	// Substitute: opaque magenta for the WHOLE colour, not a per-channel clamp to 0 or
+	// 1. A per-channel clamp would let a NaN alpha on an otherwise-legit colour blend
+	// straight into a plausible result (e.g. solid red with alpha clamped to 1.0) —
+	// invisible, exactly the "silently garbage" failure mode this guards against.
+	// Rejected: clamping to 0 (black) or dropping the vertex — both read as a normal
+	// dark/absent sprite, not as bad data, and would send the next person chasing a
+	// content bug instead of a data bug. Magenta with full alpha draws instead of
+	// vanishing, so it cannot be missed on screen or mistaken for anything else.
+	if (!isfinite(r) || !isfinite(g) || !isfinite(b) || !isfinite(a))
+		return 0xFFFF00FFu; // 0xAABBGGRR: a=FF, b=FF, g=00, r=FF — opaque magenta
+
 	if (r < 0.0f) r = 0.0f; else if (r > 1.0f) r = 1.0f;
 	if (g < 0.0f) g = 0.0f; else if (g > 1.0f) g = 1.0f;
 	if (b < 0.0f) b = 0.0f; else if (b > 1.0f) b = 1.0f;

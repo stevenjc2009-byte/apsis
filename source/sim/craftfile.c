@@ -1,5 +1,6 @@
 #include "sim/craftfile.h"
 
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,14 +52,20 @@ int craftFileWrite(const Craft *c, char *out, size_t cap)
 		// %.6f on metres is a micrometre, which is four orders of magnitude finer than
 		// SNAP_RADIUS_M and well inside a float's 7 significant digits — so a round trip
 		// cannot move a part far enough to change which node it snapped to.
-		if (!put(&at, &left, "part %s %d %.6f %.6f %.6f %d %d\n",
+		//
+		// P18 appends the flip bit as a SEVENTH field, which is why the header version went
+		// to 2. It is written last so that the six fields a version 1 file has are the first
+		// six here, in the same order — the reader below is then one optional token rather
+		// than two parsers.
+		if (!put(&at, &left, "part %s %d %.6f %.6f %.6f %d %d %d\n",
 		         id,
 		         c->part[i].parent,
 		         (double)c->part[i].offset.x,
 		         (double)c->part[i].offset.y,
 		         (double)c->part[i].rot,
 		         c->part[i].group,
-		         c->part[i].stage_link ? 1 : 0))
+		         c->part[i].stage_link ? 1 : 0,
+		         c->part[i].flip ? 1 : 0))
 			return -1;
 	}
 
@@ -134,7 +141,18 @@ static bool asFloat(const char *t, float *out)
 	const double v = strtod(t, &endp);
 	if (endp == t || (endp && *endp != '\0'))
 		return false;
-	*out = (float)v;
+
+	// P24 — "nan", "inf" and "infinity" are all things strtod parses, and all three consume
+	// their whole token, so the test above passed them straight through. The cast is checked
+	// rather than the double, which catches 1e300 as well: finite as a double, +inf as a
+	// float. A part placed at NaN metres has no position the editor can draw, no hull Box2D
+	// can weld and no error anybody sees — see sim/worldsave.c's asDouble, which carries the
+	// full argument.
+	const float f = (float)v;
+	if (!isfinite(f))
+		return false;
+
+	*out = f;
 	return true;
 }
 
@@ -169,6 +187,7 @@ bool craftFileParse(Craft *c, const PartTable *table,
 	const char *end  = text + len;
 	int         line = 0;
 	bool        seen_header = false;
+	int         file_version = 0;   // P18. Which row format the part lines below are in.
 
 	while (at < end) {
 		const char *ls = at;
@@ -193,16 +212,19 @@ bool craftFileParse(Craft *c, const PartTable *table,
 				craftInit(c, table);
 				return false;
 			}
-			if (ver != CRAFTFILE_VERSION) {
-				// Named, not silently accepted: a file from a future version may well have
-				// fields this build would drop, and dropping them is how a save quietly
-				// loses a rocket's staging.
+			// A NEWER version is still refused, and for the original reason: a file from a
+			// future build may carry fields this one would drop, and dropping them is how a
+			// save quietly loses a rocket's staging. An OLDER version is read, because every
+			// field version 2 added has a meaning for a file that predates it — an unflipped
+			// part is what every part in every version 1 craft was.
+			if (ver < 1 || ver > CRAFTFILE_VERSION) {
 				snprintf(tok, sizeof tok, "unsupported version %d", ver);
 				fail(err, line, tok);
 				craftInit(c, table);
 				return false;
 			}
-			seen_header = true;
+			file_version = ver;
+			seen_header  = true;
 			continue;
 		}
 
@@ -234,7 +256,7 @@ bool craftFileParse(Craft *c, const PartTable *table,
 			return false;
 		}
 
-		int   parent = 0, group = 0, link = 0;
+		int   parent = 0, group = 0, link = 0, flip = 0;
 		float x = 0.0f, y = 0.0f, rot = 0.0f;
 
 		if (!token(&p, ln, tok, sizeof tok) || !asInt(tok, &parent) ||
@@ -246,6 +268,23 @@ bool craftFileParse(Craft *c, const PartTable *table,
 			fail(err, line, "part needs id parent x y rot group link");
 			craftInit(c, table);
 			return false;
+		}
+
+		// P18. The seventh field, required from version 2 and absent by definition in
+		// version 1. Keyed off the HEADER rather than off whether a token happens to be
+		// there, so a version 2 file with a truncated row is an error instead of being
+		// quietly read as an unflipped part.
+		if (file_version >= 2) {
+			if (!token(&p, ln, tok, sizeof tok) || !asInt(tok, &flip)) {
+				fail(err, line, "part needs id parent x y rot group link flip");
+				craftInit(c, table);
+				return false;
+			}
+			if (flip != 0 && flip != 1) {
+				fail(err, line, "flip must be 0 or 1");
+				craftInit(c, table);
+				return false;
+			}
 		}
 
 		if (!lineEnded(p, ln)) {
@@ -284,8 +323,16 @@ bool craftFileParse(Craft *c, const PartTable *table,
 			return false;
 		}
 
-		if (group < 0) {
-			fail(err, line, "group must not be negative");
+		// P24 — BOTH ends of the range. The ceiling was missing, and missing it failed in the
+		// worst way available: craft.h:243 has flight finding every island by scanning
+		// 0..CRAFT_GROUP_MAX-1, so a part filed under group 8 parses, loads and draws in the
+		// editor, and then never gets a body at launch. A part the player can see and cannot
+		// fly, with nothing printed anywhere. Every path that assigns a group in-game already
+		// refuses past the ceiling (placement.c's two sites, docking.c); this loader is the
+		// only path that takes the number from outside, so it is the only one that could let
+		// it through.
+		if (group < 0 || group >= CRAFT_GROUP_MAX) {
+			fail(err, line, "group must be from 0 to CRAFT_GROUP_MAX-1");
 			craftInit(c, table);
 			return false;
 		}
@@ -302,6 +349,7 @@ bool craftFileParse(Craft *c, const PartTable *table,
 		c->part[slot].parent     = parent;
 		c->part[slot].group      = group;
 		c->part[slot].stage_link = link;
+		c->part[slot].flip       = flip;   // 0 for every part of a version 1 file
 		c->count = slot + 1;
 	}
 

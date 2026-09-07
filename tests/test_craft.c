@@ -105,6 +105,49 @@ void test_craft(void)
 	CHECK_EQ_INT("attaching to an empty craft fails",
 	             craftAttach(&s_craft, "tank_small", 0, "bottom", "top"), -1);
 
+	// ---- P16: the launch gate's question ---------------------------------------------
+	// steve's rule of 2026-08-23: "rockets cannot launch unless they have a command pod."
+	// scene/editor.c refuses the LAUNCH tap on this answer, and an editor refusal is only
+	// checkable on a handheld — the predicate itself is checkable here, which is the whole
+	// reason it lives in sim/ and not in the scene.
+	//
+	// Empty first, because an empty canvas is the case the old LAUNCH path treated as
+	// "not an error" and flew the demo stack for. It is a refusal now.
+	CHECK_TRUE("an empty craft has nobody to fly it", !craftHasCommand(&s_craft));
+	{
+		// A rocket that is entirely engine and tank — the shape a player builds first,
+		// and the one the rule exists to stop. This is the control: without it, a
+		// craftHasCommand that returned true unconditionally would still pass the
+		// positive case below.
+		Craft dumb;
+		craftInit(&dumb, &s_table);
+		const int r = craftSetRoot(&dumb, "engine_small");
+		CHECK_TRUE("the control rocket has a root", r >= 0);
+		CHECK_TRUE("...and a tank on top of it",
+		           craftAttach(&dumb, "tank_small", r, "top", "bottom") >= 0);
+		CHECK_TRUE("an engine and a tank cannot fly themselves",
+		           !craftHasCommand(&dumb));
+
+		// The same rocket with a pod on the nose. One part is the whole difference.
+		CHECK_TRUE("...and the pod goes on the tank's top",
+		           craftAttach(&dumb, "command_pod", 1, "top", "bottom") >= 0);
+		CHECK_TRUE("a pod on top of it makes it flyable", craftHasCommand(&dumb));
+	}
+	{
+		// The pod does not have to be the root, and it does not have to be attached to
+		// the main tree either: an island the editor left detached still carries a pilot.
+		// craftHasCommand walks slots, not the graph, and this is the assertion that says
+		// so — if it ever starts walking parents from the root instead, this goes red.
+		Craft island;
+		craftInit(&island, &s_table);
+		CHECK_TRUE("a lone pod is a root", craftSetRoot(&island, "command_pod") >= 0);
+		CHECK_TRUE("a lone pod can command", craftHasCommand(&island));
+	}
+	CHECK_TRUE("a null craft answers false rather than crashing",
+	           !craftHasCommand(NULL));
+
+	craftInit(&s_craft, &s_table);
+
 	// ---- the root defines craft space -----------------------------------------------
 	const int engine = craftSetRoot(&s_craft, "engine_small");
 	CHECK_EQ_INT("the engine becomes slot 0", engine, 0);
@@ -224,4 +267,100 @@ void test_craft(void)
 	// ---- the table is borrowed, and the craft must not have copied it ---------------
 	CHECK_TRUE("the craft points at the table it was built from",
 	           s_craft.table == &s_table);
+
+	// ---- craftGroupAssignSubtreeFrom's FILTER, not just its ALL-group wrapper -------------
+	//
+	// P24, wave 7. tests/test_staging.c and tests/test_weld.c both exercise
+	// craftGroupAssignSubtree, but that is only ever CRAFT_GROUP_ALL handed to this
+	// function (craft.c:165-168) — neither suite ever passes a real `from_group`, so the
+	// one thing craft.h:270-278 says this function is FOR, filtering by membership rather
+	// than moving unconditionally, has never run with a non-ALL filter. The header's own
+	// example is a decoupler firing above a booster that separated minutes ago: the walk
+	// follows the PARENT tree, which never forgets who used to be attached, so the filter
+	// on `from_group` is the only thing standing between "move a subtree" and "drag along
+	// a stage that already left". This builds exactly that shape and checks the one part
+	// of it that matters: a slot already in a DIFFERENT group is left alone even though it
+	// sits between two slots that both get moved.
+	{
+		Craft chain;
+		craftInit(&chain, &s_table);
+		const int root = craftSetRoot(&chain, "tank_small");
+		const int s1   = craftAttach(&chain, "tank_small", root, "top", "bottom");
+		const int s2   = craftAttach(&chain, "tank_small", s1,   "top", "bottom");
+		const int s3   = craftAttach(&chain, "tank_small", s2,   "top", "bottom");
+		CHECK_TRUE("the four-tank chain built", root == 0 && s1 == 1 && s2 == 2 && s3 == 3);
+
+		// Slot 1 is group A, slot 2 (its own child) is a THIRD group, and slot 3 (a
+		// grandchild of slot 1, through slot 2) is back in group A — the exact "stage
+		// separated earlier, still below in the parent tree" shape from the header.
+		const int GROUP_A = 1, GROUP_THIRD = 2, GROUP_DEST = 3;
+		chain.part[s1].group = GROUP_A;
+		chain.part[s2].group = GROUP_THIRD;
+		chain.part[s3].group = GROUP_A;
+
+		const int moved =
+		    craftGroupAssignSubtreeFrom(&chain, s1, GROUP_A, GROUP_DEST);
+
+		// THE FILTER: slot 2 belongs to GROUP_THIRD, not the `from_group` being moved, so
+		// it must be left exactly where it was — even though it sits directly between the
+		// slot the walk started at and the slot it also has to move.
+		CHECK_EQ_INT("a slot in a THIRD group is left alone by the filter",
+		             chain.part[s2].group, GROUP_THIRD);
+
+		// THE POSITIVE CONTROL: slot 3 is a member of `from_group`, and it is only
+		// reachable by walking THROUGH slot 2's different group — proving the walk goes
+		// by the PARENT graph and not by group membership, exactly as craft.c:183-186
+		// says it must. If the filter refused everything, this would fail alongside the
+		// slot-2 check instead of the two disagreeing.
+		CHECK_EQ_INT("a slot BELOW the third-group slot still moves, because the walk "
+		             "follows parents, not groups",
+		             chain.part[s3].group, GROUP_DEST);
+		CHECK_EQ_INT("the slot the call started on also moved",
+		             chain.part[s1].group, GROUP_DEST);
+		CHECK_EQ_INT("exactly two slots moved: the starting slot and its GROUP_A "
+		             "descendant, not the third-group one in between",
+		             moved, 2);
+
+		// The root, outside the walk's starting slot entirely, is untouched — same
+		// "only slots after the start are even considered" rule craft.c documents.
+		CHECK_EQ_INT("the root above the walk is never touched",
+		             chain.part[root].group, CRAFT_GROUP_ROOT);
+
+		// A `from_group` that matches nothing in the craft moves nothing and returns 0,
+		// so a filter typo cannot silently fall back to "move everything".
+		CHECK_EQ_INT("a from_group nobody carries moves nothing",
+		             craftGroupAssignSubtreeFrom(&chain, root, 99, 5), 0);
+	}
+
+	// ---- CRAFT_PART_MAX: a full craft refuses one more part, and stays exactly full -------
+	//
+	// P24, wave 7. Nothing above ever fills a craft to capacity — the deepest chain built
+	// anywhere in this file is the four-tank group-filter fixture. craftAttach's own count
+	// guard (craft.c:44, `c->count >= CRAFT_PART_MAX`) has therefore never actually been
+	// reached by a real attach sequence: every attach failure tested above fails for a
+	// DIFFERENT reason (unknown part, unknown node, a bad slot index) before the count is
+	// ever the thing that says no.
+	{
+		Craft full;
+		craftInit(&full, &s_table);
+		int prev = craftSetRoot(&full, "tank_small");
+		CHECK_TRUE("boundary: the chain roots", prev >= 0);
+		for (int i = 1; i < CRAFT_PART_MAX; i++) {
+			const int slot = craftAttach(&full, "tank_small", prev, "top", "bottom");
+			if (slot < 0) {
+				prev = -1;
+				break;
+			}
+			prev = slot;
+		}
+		CHECK_TRUE("the chain reached the cap without an unexpected refusal along the way",
+		           prev >= 0);
+		CHECK_EQ_INT("stacking tanks fills the craft to exactly CRAFT_PART_MAX",
+		             full.count, CRAFT_PART_MAX);
+
+		CHECK_EQ_INT("one more part past the cap is refused",
+		             craftAttach(&full, "tank_small", prev, "top", "bottom"), -1);
+		CHECK_EQ_INT("the refused attach left the craft exactly as full as before",
+		             full.count, CRAFT_PART_MAX);
+	}
 }

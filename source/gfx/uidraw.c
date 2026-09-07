@@ -53,7 +53,10 @@ int uiDrawOutline(const UiRect *r, float thick, int screen_h,
                   float cr, float cg, float cb, float ca,
                   Vertex *out, int max)
 {
-	if (thick <= 0.0f || r->w <= 0.0f || r->h <= 0.0f)
+	// P24, wave 7 — `!(v > 0.0f)` rather than `v <= 0.0f`: NaN fails every comparison, so
+	// the `<=` spelling let a NaN thick/w/h straight past this guard and into quad()'s
+	// GPU-space corners below.
+	if (!(thick > 0.0f) || !(r->w > 0.0f) || !(r->h > 0.0f))
 		return 0;
 
 	// Clamped so a thick outline on a small cell degenerates to a filled cell rather
@@ -84,13 +87,95 @@ int uiDrawOutline(const UiRect *r, float thick, int screen_h,
 	return n;
 }
 
+// One channel of the bevel, clamped. Kept as a helper rather than written six times so the
+// clamp cannot be forgotten on one of them: a fill already near white would otherwise
+// produce a highlight above 1.0, which vertexPackRGBA wraps rather than saturates — the
+// light edge would come out DARK on exactly the buttons that are meant to look brightest.
+static float shade(float c, float d)
+{
+	const float v = c + d;
+	return (v < 0.0f) ? 0.0f : ((v > 1.0f) ? 1.0f : v);
+}
+
+int uiDrawButton(const UiRect *r, float thick, float bevel, bool pressed, int screen_h,
+                 float cr, float cg, float cb, float ca,
+                 Vertex *out, int max)
+{
+	// P24, wave 7 — same NaN trap as uiDrawOutline above: `!(v > 0.0f)` catches a NaN
+	// r->w/r->h, `v <= 0.0f` lets it through to toGpu()/quad() as a NaN screen coordinate.
+	if (!(r->w > 0.0f) || !(r->h > 0.0f))
+		return 0;
+
+	// A pressed plate is drawn slightly DARKER as well as inverted. The bevel swap alone is
+	// two one-pixel bars, which on a 240 px screen under a stylus — with the player's own
+	// hand over the button — is not reliably visible. The fill change is what actually
+	// carries "you are touching this"; the bevel is what makes it look like a button in the
+	// first place.
+	const float dim = pressed ? -0.06f : 0.0f;
+	int n = uiDrawRect(r, screen_h,
+	                   shade(cr, dim), shade(cg, dim), shade(cb, dim), ca,
+	                   out, max);
+	if (!n)
+		return 0;
+
+	float t = thick;
+	// AUDIT (2026-09-07) — `t <= 0.0f` was the inverse-polarity NaN trap: every IEEE 754
+	// comparison against NaN is false, so a NaN `thick` would fail this test, skip the
+	// "no bevel" return, and fall through with `t` still NaN into the bar rects below —
+	// which uiDrawRect/quad() write straight into the shared VBO with no guard of their
+	// own, corrupting every vertex after it in the batch. `!(t > 0.0f)` catches it.
+	// Zero must ALSO be rejected here (an exact-zero bevel means "draw no bevel", the
+	// path this branch exists for), so this is the "!(x > 0)" form, not plain "< 0".
+	// REACHABILITY: every call site in source/scene/editor.c passes a literal constant
+	// (1.0f or 2.0f) for `thick` today, so this is hardening against the defect class —
+	// the same status as this file's other three P24 wave-7 guards — not a fix for an
+	// observed bug.
+	if (!(t > 0.0f))
+		return n;
+	if (t * 2.0f > r->w) t = r->w * 0.5f;
+	if (t * 2.0f > r->h) t = r->h * 0.5f;
+
+	// Top and left take one colour, bottom and right the other; `pressed` decides which is
+	// which. The side bars are inset by `t` so no pixel is covered twice — the corner where
+	// a light bar met a dark one would otherwise blend to something that is neither, in a
+	// two-pixel square, on every button.
+	const UiRect lit[2] = {
+		{ r->x,        r->y,            r->w, t            },   // top
+		{ r->x,        r->y + t,        t,    r->h - 2*t   },   // left
+	};
+	const UiRect dark[2] = {
+		{ r->x,             r->y + r->h - t, r->w, t          },   // bottom
+		{ r->x + r->w - t,  r->y + t,        t,    r->h - 2*t },   // right
+	};
+
+	const float up   = pressed ? -bevel : bevel;
+	const float down = pressed ?  bevel : -bevel;
+
+	for (int i = 0; i < 4; i++) {
+		const UiRect *bar = (i < 2) ? &lit[i] : &dark[i - 2];
+		const float   d   = (i < 2) ? up : down;
+		if (bar->w <= 0.0f || bar->h <= 0.0f)
+			continue;
+		const int wrote = uiDrawRect(bar, screen_h,
+		                             shade(cr, d), shade(cg, d), shade(cb, d), ca,
+		                             out + n, max - n);
+		if (!wrote)
+			return n;   // out of room: a button with a partial bevel, not a partial quad
+		n += wrote;
+	}
+	return n;
+}
+
 int uiDrawSprite(const UiRect *r, float pad, int sprite, int screen_h,
                  float cr, float cg, float cb, float ca,
                  Vertex *out, int max)
 {
 	const float availW = r->w - 2.0f * pad;
 	const float availH = r->h - 2.0f * pad;
-	if (availW <= 0.0f || availH <= 0.0f)
+	// P24, wave 7 — `!(v > 0.0f)` over `v <= 0.0f`, same NaN trap as the other three
+	// guards in this file: `<=` is false for NaN, so a NaN availW/availH would fall
+	// through into the ratio arithmetic below.
+	if (!(availW > 0.0f) || !(availH > 0.0f))
 		return 0;
 
 	// The part's true proportions, in metres. Only the RATIO is used — a palette icon is
@@ -98,7 +183,11 @@ int uiDrawSprite(const UiRect *r, float pad, int sprite, int screen_h,
 	// palette with one visible entry.
 	float wm, hm;
 	atlasSpriteSize(sprite, &wm, &hm);
-	if (wm <= 0.0f || hm <= 0.0f)
+	// P24, wave 7 — same spelling fix. wm/hm come from atlasSpriteSize dividing
+	// compile-time integer constants, so this pair is effectively unreachable today;
+	// fixed for consistency with the other three guards in this file, not because a
+	// live NaN has been observed here.
+	if (!(wm > 0.0f) || !(hm > 0.0f))
 		return 0;
 
 	float w = availW;

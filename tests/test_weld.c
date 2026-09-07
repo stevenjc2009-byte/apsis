@@ -110,6 +110,16 @@ void test_weld(void)
 		CHECK_NEAR_F("a two-point hull has no area", weldArea(line, 2), 0.0f, 1e-9f);
 		CHECK_NEAR_F("...and no second moment", weldSecondMoment(line, 2), 0.0f, 1e-9f);
 		CHECK_NEAR_F("...and its centroid is the origin", weldCentroid(line, 2).y, 0.0f, 1e-9f);
+
+		// P24, wave 7: a NaN vertex must not produce a NaN centroid either. `area2 == 0.0f`
+		// is false for a NaN area2 (cross() of a NaN coordinate is NaN), so the old guard let
+		// it through to `sum / (3.0f * area2)`. This can NOT use `!(area2 > 0.0f)` like the
+		// wave's other guards — a clockwise polygon has a legitimately negative area2 — so it
+		// stays a plain `== 0.0f`, with `|| !isfinite(area2)` added beside it.
+		const vec2 nan_hull[4] = { {(float)NAN,-0.5f}, {0.5f,-0.5f}, {0.5f,0.5f}, {-0.5f,0.5f} };
+		const vec2 c = weldCentroid(nan_hull, 4);
+		CHECK_TRUE("a NaN hull vertex gives a finite centroid, not a NaN one",
+		           isfinite(c.x) && isfinite(c.y));
 	}
 
 	// ---- the pad craft, welded ---------------------------------------------------------
@@ -175,6 +185,74 @@ void test_weld(void)
 		// 400 kg tank at 2.75 and 300 kg engine at -0.0441:
 		// (400*2.75 + 300*-0.0441176) / 700 = (1100 - 13.235) / 700 = 1.55252.
 		CHECK_NEAR_F("the dry com is 1.5525 m", dry.com.y, 1.55252f, 1e-3f);
+	}
+
+	// ---- P24, wave 7: a poisoned part must not poison the WHOLE group's mass properties ----
+	//
+	// The pad craft (engine_small + tank_small) is still set up from the section above.
+	// Three independent NaN sources are exercised here, one per function, because each of
+	// weldCacheBuild/weldCached/weldGroup accumulates mass properties with its own guard and
+	// a fix to one does not imply the others were fixed too.
+	{
+		// weldCacheBuild: a NaN part OFFSET makes that part's hull NaN, which makes its area
+		// NaN. `area <= 0.0f` is false for NaN, so the old code did not skip it — it stored
+		// `1.0f / NaN` in wc->inv_area, poisoning the CACHE rather than one frame's answer.
+		const float saved_x = s_craft.part[1].offset.x;
+		s_craft.part[1].offset.x = (float)NAN;
+
+		WeldCache wc;
+		weldCacheBuild(&wc, &s_craft, CRAFT_GROUP_ROOT);
+		CHECK_EQ_INT("a NaN part offset is left OUT of the weld cache, not cached as NaN",
+		             wc.n, 1);
+		for (int i = 0; i < wc.n; i++)
+			CHECK_TRUE("every cached entry that DOES survive is finite",
+			           isfinite(wc.inv_area[i]) && isfinite(wc.area[i]) &&
+			           isfinite(wc.cent[i].x) && isfinite(wc.cent[i].y) &&
+			           isfinite(wc.second[i]));
+
+		s_craft.part[1].offset.x = saved_x;   // restore before the sections below reuse s_craft
+	}
+	{
+		// weldCached: a NaN FUEL LEVEL, which changes every physics step rather than being
+		// fixed part data like the offset above. `m <= 0.0f` was false for NaN, so a NaN
+		// tank leaked into w.mass, w.com AND w.inertia — not just the field the guard names.
+		WeldCache wc;
+		weldCacheBuild(&wc, &s_craft, CRAFT_GROUP_ROOT);
+
+		CraftFuel f;
+		craftFuelInit(&f, &s_craft);
+		f.remaining[1] = (float)NAN;   // the tank's propellant
+
+		const Weld w = weldCached(&wc, &s_craft, &f);
+		CHECK_TRUE("a NaN fuel level leaves weldCached's mass finite",
+		           isfinite(w.mass));
+		CHECK_TRUE("...and its centre of mass finite",
+		           isfinite(w.com.x) && isfinite(w.com.y));
+		CHECK_TRUE("...and its moment of inertia finite",
+		           isfinite(w.inertia));
+		// The engine alone (300 kg, dry — engine_small carries no propellant) is what should
+		// be left once the poisoned tank is filtered out, not zero and not the full 4300 kg.
+		CHECK_NEAR_F("...and it is specifically the UNPOISONED part's own mass",
+		             w.mass, 300.0f, 0.01f);
+	}
+	{
+		// weldGroup: the same NaN fuel level, but reaching w.mass through craftFuelDensity —
+		// mass over area — rather than through weldCached's cached per-slot mass. `rho <= 0.0f`
+		// was false for a NaN rho, so weldGroup's OWN accumulation (not fuel.c's, which is not
+		// this wave's file to fix) let it through into w.mass, w.com and w.inertia.
+		CraftFuel f;
+		craftFuelInit(&f, &s_craft);
+		f.remaining[1] = (float)NAN;
+
+		const Weld w = weldGroup(&s_craft, &f, CRAFT_GROUP_ROOT);
+		CHECK_TRUE("a NaN fuel level leaves weldGroup's mass finite",
+		           isfinite(w.mass));
+		CHECK_TRUE("...and its centre of mass finite",
+		           isfinite(w.com.x) && isfinite(w.com.y));
+		CHECK_TRUE("...and its moment of inertia finite",
+		           isfinite(w.inertia));
+		CHECK_NEAR_F("...and it is specifically the UNPOISONED part's own mass",
+		             w.mass, 300.0f, 0.01f);
 	}
 
 	// ---- an 80-part stack: the craft 5.1's performance target is stated against ---------

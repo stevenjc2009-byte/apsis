@@ -65,11 +65,13 @@
 #include "sim/aero.h"
 #include "sim/atmosphere.h"
 #include "sim/craft.h"
+#include "sim/electric.h"
 #include "sim/frame.h"
 #include "sim/fuel.h"
 #include "sim/groundwin.h"
 #include "sim/mechanics.h"
 #include "sim/terrain.h"
+#include "sim/vab.h"
 #include "sim/weld.h"
 #include "sim/wvec2.h"
 
@@ -188,6 +190,17 @@ typedef struct {
 	float flow_max;      // kg/s at full throttle
 
 	CraftFuel fuel;      // how full the tanks are; the state Craft deliberately does not hold
+
+	// P20. The electrical bank, and it lives here for exactly the reason the fuel array does:
+	// a body is authoritative for its own group's slots, so a separated stage carries its own
+	// batteries away without a remapping table and without being handed a fresh full set.
+	// `power_net` is what the last craftBodyPowerStep returned — positive watts charging,
+	// negative draining — kept because the gauge wants it and re-deriving it would mean
+	// running generation and draw a second time in the same frame.
+	CraftPower power;
+	float power_net;     // watts into (+) or out of (-) the batteries last step, for the HUD
+	float exposure;      // 0..1 sunlight on the panels last step, for the HUD
+
 	float throttle;      // 0..1, set by the player
 	float thrust;        // newtons actually applied last step, for the HUD
 	float density;       // normalised ambient density last step, for the HUD
@@ -237,7 +250,10 @@ typedef struct {
 	double       mu;
 	CrossSection cross;
 	float        gee;    // m/s^2 at the craft's radius last substep, for the HUD
-	float        drag;   // newtons of drag last substep, for the HUD
+	float        drag;   // newtons of drag APPLIED last substep, for the HUD
+	// P18. Newtons of drag the AIR made last substep, before the explicit-integration
+	// clamp took anything off it. The heat model reads this one; see craftBodyDragAero.
+	float        drag_aero;
 	float        rho;    // real ambient density, kg/m^3, last substep — not the normalised one
 
 	// 5.3. Structural failure.
@@ -257,6 +273,31 @@ typedef struct {
 	int  broke[CRAFTBODY_BREAK_MAX];
 	int  breaks;
 	int  break_total;
+
+	// P17. IMPACT, the other half of what a contact means.
+	//
+	// `impact_dv` is the speed, in metres per second, that CONTACT took out of this body on
+	// the worst substep of the last frame — the measured velocity delta with gravity and
+	// thrust subtracted back off, which is the identical residual `checkBreaks` already hands
+	// sim/damage.h as a force. It is computed there, from that same expression, so the number
+	// that decides "was this a crash" and the number that decides "which join gave way"
+	// cannot describe two different collisions.
+	//
+	// WHY THE WORST SUBSTEP AND NOT THE LAST: three substeps run per frame, and a craft that
+	// hits a building stops on ONE of them. Keeping the last would report whatever happened
+	// after the impact, which is a body at rest against a wall — an impact of nearly zero.
+	//
+	// Cleared at the START of craftBodyStep beside `breaks`, and for the same reason: a
+	// caller polling once a frame must not act on the same crash twice.
+	float impact_dv;
+
+	// P17. The launch site, borrowed and nullable, and the static chain built from it. NULL
+	// site means no building anywhere in this body's world, which is every body that is not
+	// near the pad and every body orbiting anything else. `vab_body` is rebuilt exactly like
+	// `ground` — destroyed and remade rather than moved — because a chain built in the old
+	// frame is a wall in the wrong place after a re-anchor.
+	const VabSite *vab;
+	b2cBody       *vab_body;
 
 	float radius;        // the craft's bounding radius, metres — the C17 rebuild margin
 	float accum;         // fixed-step leftover, seconds
@@ -300,8 +341,19 @@ void craftBodyExit(CraftBody *cb);
 // derived from the old one and the body's spin. See comShift in the .c.
 //
 // Returns false if the group is now empty or disconnected, or if the recompiled hull is one
-// Box2D refuses. On false the body has been DESTROYED and cb->body is NULL: the craft cannot
-// be flown, which is the honest outcome and is visible rather than silent.
+// Box2D refuses.
+//
+// ON FALSE, NOTHING CHANGED. The old body, its velocity and its hull are exactly as they were
+// before the call — compileGroup builds the replacement to completion and only then swaps it
+// in, so every one of its failure paths returns before cb->body is reassigned. This paragraph
+// used to say the opposite ("the body has been DESTROYED and cb->body is NULL"), which was
+// true of an earlier implementation and stopped being true when compileGroup was rewritten.
+// P24 corrected the TEXT rather than the code, because the code is the half that is right: a
+// refused rebuild is a separation that did not happen, not a craft that lost its hull.
+//
+// A caller written to the old promise would treat a refused rebuild as a dead craft and stop
+// touching a body that is still flying. scene/world.c's three call sites all already do the
+// right thing and say so in their own comments, but the header is what the next caller reads.
 bool craftBodyRebuild(CraftBody *cb);
 
 // 5.2. Build `dst` for `group`, continuing `src`'s motion — the separated half.
@@ -345,6 +397,20 @@ void craftBodySeparate(CraftBody *above, CraftBody *below, float impulse, float 
 //   4. Rewrite the fixture densities once, at the end, if any fuel was used. Once per frame
 //      rather than once per substep because b2Body::ResetMassData re-integrates every
 //      polygon, and a tank that is 0.03% emptier is not worth that three times.
+// AND THEN THE MECHANISM CHANGED (P24, wave 7, 2026-09-06)
+//
+// Step 4 above is pre-5.1 history. There is no per-fixture density any more — 5.1 welded the
+// whole group to ONE fixture, and that fixture is always built at density zero (see
+// compileGroup) — and craftBodyStep calls weldSetMass, not b2cBodyResetMassData. weldSetMass
+// re-integrates the group's hulls in sim/weld.c and hands Box2D the mass, centre of mass and
+// inertia DIRECTLY through b2cBodySetMassData. b2cBodySetDensities and b2cBodyResetMassData
+// were kept in b2c.h at the time this note was written, on the grounds that nothing in this
+// file called either of them any more; both were DELETED on 2026-09-07 once a tree-wide sweep
+// confirmed nothing anywhere else called them either, and b2cBodyFixtureCount went with them
+// because b2cBodySetDensities had been its only caller. The "once per
+// frame rather than once per substep" property step 4 describes is still exactly true, and for
+// the same reason: what is being saved is weldCached's re-integration of the group's cached
+// hull, not a re-integration inside Box2D that no longer runs.
 //
 // 5.3 ADDED, inside 3: the body's linear acceleration is MEASURED across each substep — the
 // velocity Box2D ended with minus the one it started with, over the fixed step — and handed
@@ -375,12 +441,58 @@ int craftBodyBrokenJoint(const CraftBody *cb, int i);
 // 5.3. How many joins this body has shed since it was built. Monotonic, on the HUD.
 int craftBodyBreakTotal(const CraftBody *cb);
 
+// P17. The speed CONTACT took out of this body on the worst substep of the last frame, in
+// metres per second. Zero on every frame of a flight that touches nothing.
+//
+// Hand it to sim/impact.h to find out whether that counts as a crash. It is deliberately a
+// raw number here rather than a verdict: this module measures, sim/impact.h judges, and
+// scene/world.c acts — the same three-way split 5.3 already runs (measure here, judge in
+// sim/damage.h, cut in scene/world.c), for the same reason. A verdict computed here would
+// bake a gameplay threshold into the physics layer, where the host suite cannot reach it.
+//
+// Cleared at the start of every craftBodyStep, so a caller polling once a frame cannot act
+// on the same crash twice.
+float craftBodyImpact(const CraftBody *cb);
+
+// P17. Give this body a launch site to collide with, or NULL to take it away. BORROWED — the
+// VabSite must outlive the CraftBody, exactly like the terrain and the atmosphere.
+//
+// The building is not built here: craftBodyStep puts it in the world when the craft comes
+// within range of it and takes it out again when the craft leaves, which is precisely the
+// C17 rule the terrain window already follows. A collider for a building 400 km away is a
+// broadphase entry bought for nothing.
+//
+// A body created by craftBodySplit inherits the site from the body it came off, because a
+// booster shed over the pad has to hit the same building the rocket would have.
+void craftBodySetVab(CraftBody *cb, const VabSite *site);
+
 // 0..1, clamped. The player's throttle.
 void  craftBodySetThrottle(CraftBody *cb, float t);
 float craftBodyThrottle(const CraftBody *cb);
 
 // Propellant left, 1.0 full to 0.0 dry.
 float craftBodyFuelFraction(const CraftBody *cb);
+
+// P20. ELECTRICITY. The four names below are the whole of what the rest of the program needs
+// to know about sim/electric.h — the scene layer never touches a CraftPower directly, for the
+// same reason it never touches a CraftFuel directly.
+//
+// craftBodyPowerStep is called ONCE PER FRAME, not once per substep. Generation and draw are
+// both constant across a frame's worth of substeps (nothing inside a substep changes how much
+// sun a panel is in), so stepping it eight times would be eight times the work for the same
+// answer plus eight chances to round a joule away. `exposure` is what electricSolarExposure
+// returned; the caller owns it because the day/night light and the distance to the sun are
+// scene knowledge, not body knowledge. Returns the net watts, and also stores it.
+float craftBodyPowerStep(CraftBody *cb, float exposure, float dt);
+
+// Charge left, 1.0 full to 0.0 flat — and 0.0 for a craft with no batteries at all, which is
+// the honest reading rather than a divide by zero. `PowerNet` is the last step's net watts,
+// positive charging. `IsPowered` is whether this body can still fly itself: always true with
+// a crewed pod aboard, conditional on charge for a probe, false for a dropped booster.
+float craftBodyChargeFraction(const CraftBody *cb);
+float craftBodyPowerNet(const CraftBody *cb);
+float craftBodySolarExposure(const CraftBody *cb);
+bool  craftBodyIsPowered(const CraftBody *cb);
 
 // 5.5. Attitude. `steer` is clamped to -1..+1 and is POSITIVE COUNTER-CLOCKWISE; the
 // translation demand is in the craft's own axes and only its direction matters. Setting
@@ -406,7 +518,6 @@ int   craftBodyRcsBlocks(const CraftBody *cb);  // RCS parts in THIS group
 // like the RCS one: it is read at the next substep, and since LEG DEPLOY (P14) it is the
 // TARGET the animated fraction below chases rather than a pose the renderer reads raw.
 bool craftBodyDeployChute(CraftBody *cb);
-int  craftBodyChutes(const CraftBody *cb);      // chute parts in THIS group
 int  craftBodyChutePhase(const CraftBody *cb);  // MechChutePhase, as an int for the HUD
 void craftBodySetLegs(CraftBody *cb, bool out);
 bool craftBodyLegsOn(const CraftBody *cb);
@@ -415,6 +526,14 @@ bool craftBodyLegsOn(const CraftBody *cb);
 // mid-animation in between. This is what the flight draw scales the struts and pads by
 // and nothing else may invent its own copy of the number.
 float craftBodyLegFraction(const CraftBody *cb);
+
+// P20. Advance the gear fraction and the canopy state machine WITHOUT stepping the solver,
+// for a body the caller is not handing to Box2D this frame. craftBodyStep already does
+// this internally; this is for the one caller that returns before reaching it — the parked
+// (landed) branch in scene/world.c, where a craft on the pad would otherwise hold its gear
+// packed no matter what the player pressed. Airspeed is taken as zero, which is what a
+// parked craft's really is. See the note on the definition for the measurement.
+void craftBodyStepGear(CraftBody *cb, float dt);
 
 // Angular velocity, radians per second, positive counter-clockwise. Straight off the body:
 // the number the player is trying to null when they steer.
@@ -449,6 +568,19 @@ float craftBodyDensity(const CraftBody *cb);
 // `craftBodyDrag` is what makes it obvious when the explicit-integration guard in
 // applyFields is doing the clamping rather than the physics.
 float craftBodyDrag(const CraftBody *cb);
+
+// P18. The same substep's drag BEFORE that guard took anything off it — what the air did,
+// rather than what the integrator would accept. Hull and canopies together, as with
+// craftBodyDrag.
+//
+// sim/heating.c reads this one and the overlay reads the other, deliberately. Heat is the
+// energy the atmosphere pulls out of the craft, and the clamp is a property of the fixed
+// timestep rather than of the air; feeding it the clamped figure made a craft run COOLEST
+// in the steepest, fastest reentry — the exact regime where the clamp bites hardest, and
+// the only regime the heat model exists for.
+//
+// The two are equal whenever the guard is not clamping, which is almost always.
+float craftBodyDragAero(const CraftBody *cb);
 float craftBodyGee(const CraftBody *cb);
 float craftBodyRho(const CraftBody *cb);
 
@@ -516,6 +648,20 @@ wvec2 craftBodyOriginFromCom(const CraftBody *cb, wvec2 com, float draw_rot);
 // pointing sideways by the time it comes back. The terrain window is rebuilt only if one
 // exists — normally it does not, because rails begin far above CRAFTBODY_GROUND_SUSPEND_Y.
 void craftBodySetState(CraftBody *cb, wvec2 com, wvec2 v, float draw_rot, float spin);
+
+// P24. Velocity and spin ONLY, in whatever frame the body already has — no replant, no
+// ground window, no VAB chain.
+//
+// craftBodySetState is heavy BY DESIGN: it is for the moments a craft ARRIVES somewhere (off
+// rails, across an SOI hand-off), where the anchor really is stale and the static geometry
+// really does have to be rebuilt under it. The docking weld wanted none of that. It held
+// position and rewrote velocity, once per body per frame, for as long as the magnets take to
+// pull two craft together — and every one of those calls tore down and rebuilt both bodies'
+// ground chain, and over the pad the VAB collider with it. Sixty rebuilds a second, per body,
+// for seconds, to write two floats: precisely the per-frame rebuild that craftbody.c's
+// reanchor counter calls a runaway. Frame maintenance during flight is craftBodyStep's job,
+// and it already does it on a schedule of its own.
+void craftBodySetMotion(CraftBody *cb, wvec2 v, float spin);
 
 // -------------------------------------------------------------------------------
 // 8.2. The SOI hand-off — moving a body from one world to another.

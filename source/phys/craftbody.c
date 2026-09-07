@@ -54,6 +54,31 @@ static void buildGround(CraftBody *cb, double centre_angle)
 	cb->rebuilds++;
 }
 
+// P17. The launch site's building, put into this body's world or taken back out of it.
+//
+// ONE function and not two, exactly like buildGround above: it always begins by destroying
+// whatever is there, and `want` decides whether the second half runs. A separate remove path
+// would be a second place that has to remember to NULL the handle, and the caller that got
+// that wrong would get it wrong silently. Every caller that could have invalidated the chain
+// — a re-anchor, a primary swap, the range gate — funnels through here.
+static void buildVab(CraftBody *cb, bool want)
+{
+	if (cb->vab_body) {
+		b2cBodyDestroy(cb->world, cb->vab_body);
+		cb->vab_body = NULL;
+	}
+
+	if (!want || !cb->vab || !cb->vab->present)
+		return;
+
+	float xy[VAB_POINTS * 2];
+	const int n = vabBuild(xy, VAB_POINTS, cb->vab, cb->terrain, &cb->frame);
+	if (n < 2)
+		return;   // vabBuild refuses rather than truncates, same contract as groundWinBuild
+
+	cb->vab_body = b2cAddStaticChain(cb->world, xy, n);
+}
+
 // 5.1. Push the group's current mass properties into Box2D.
 //
 // Called once at build and again whenever propellant has left the craft. The collision
@@ -62,8 +87,41 @@ static void buildGround(CraftBody *cb, double centre_angle)
 static void weldSetMass(CraftBody *cb)
 {
 	const Weld w = weldCached(&cb->wcache, cb->craft, &cb->fuel);
-	if (w.mass <= 0.0f)
+
+	// P24, wave 7. NaN-SAFE, and this is the LAST LINE OF DEFENCE before a mass property
+	// reaches Box2D. The old `w.mass <= 0.0f` failed on exactly the value it exists to catch:
+	// every comparison against NaN is false, so a NaN mass — reachable from a NaN throttle
+	// via sim/fuel.c's craftGroupFuelBurn poisoning fuel->remaining[], see craftBodySetThrottle
+	// — sailed straight through and into b2cBodySetMassData below, along with whatever NaN COM
+	// and inertia came with it. `!(w.mass > 0.0f)` catches NaN, zero and negative alike.
+	if (!(w.mass > 0.0f))
 		return;   // b2Body::SetMassData(0) turns the craft into a static body
+
+	// P24, wave 7 (second pass) — AND THE OTHER THREE, which the comment above already names
+	// and the code above did not actually cover. A finite `w.mass` says nothing about `w.com`
+	// or `w.inertia`: weldCached computes them from separate accumulators, and the COM in
+	// particular is a division by the mass total, so it has a whole failure mode of its own
+	// that a non-zero mass does not rule out. The guard therefore let three of the four
+	// numbers it was standing in front of walk past it.
+	//
+	// What that costs: b2Body::SetMassData stores the centre and the rotational inertia
+	// verbatim. A NaN centre makes every torque arm on the body NaN on the next step, and a
+	// NaN inertia makes the angular solve NaN, so the craft's rotation is gone — which in a
+	// game whose entire control input is "point the rocket" is indistinguishable from the
+	// controls dying, with no error raised anywhere. Worse than the mass case, because a zero
+	// mass at least turns the craft static in a visible way.
+	//
+	// Returning is right here for the same reason it is right above: the body already HAS
+	// finite mass data from the previous call — this function is called once at build and
+	// again whenever propellant has left, so skipping one update flies the craft on slightly
+	// stale (but real, and recoverable) weight until the next burn step calls it again.
+	// Substituting a made-up centre or inertia would be inventing a physical property of the
+	// player's rocket, which is not this function's to invent.
+	//
+	// Reachable by the same path the mass case is: a NaN throttle poisons fuel->remaining[]
+	// in sim/fuel.c's craftGroupFuelBurn, and the weld accumulators are fuel-weighted.
+	if (!isfinite(w.com.x) || !isfinite(w.com.y) || !isfinite(w.inertia))
+		return;
 
 	b2cBodySetMassData(cb->body, w.mass, w.com.x, w.com.y, w.inertia);
 }
@@ -79,15 +137,27 @@ static void weldSetMass(CraftBody *cb)
 // starts at rest and the caller is the only one that knows what the right velocity is (see
 // comShift and craftBodyRebuild).
 //
-// Returns false having destroyed the old body but NOT the world, so the caller can decide
-// whether a failure here is fatal to the whole CraftBody or not.
+// P24 — BUILD THE NEW ONE, THEN DESTROY THE OLD ONE. This used to destroy first and it is
+// worth being explicit about what that cost, because the old comment here said the caller
+// "can decide whether a failure here is fatal" and NEITHER caller did.
+//
+// Failing early left `cb->body` NULL on a CraftBody the flight scene still had in s_body[],
+// still stepped, still drew and still read for the HUD. craftBodyStep no-ops on a NULL body,
+// so nothing crashed there — but craftBodyOrigin, craftBodyDrawRot, craftBodyComState,
+// craftBodyAltitude, craftBodyGroundClearance and craftBodyMass all call straight into
+// b2cBodyGetTransform / b2cBodyGetMassData with no NULL check, and gatherHud and worldDraw
+// touch every one of them every frame. A decoupler firing on a stack whose SURVIVING half
+// welds to a polygon Box2D refuses is therefore not a refused separation, it is a null
+// dereference on the next draw.
+//
+// Reordering removes the window rather than papering over it: on any failure the body that
+// was there is still there, unchanged, and the craft flies on with the hull it already had.
+// The two bodies coexist only between these lines and no b2World::Step runs in the gap, so
+// they never see each other.
+//
+// Returns false having changed NOTHING about the body, and having never touched the world.
 static bool compileGroup(CraftBody *cb, float x, float y, float a)
 {
-	if (cb->body) {
-		b2cBodyDestroy(cb->world, cb->body);
-		cb->body = NULL;
-	}
-
 	// 5.1. THE WELD. The whole group becomes ONE polygon fixture and ONE set of mass
 	// properties, both computed in sim/weld.c.
 	//
@@ -107,12 +177,14 @@ static bool compileGroup(CraftBody *cb, float x, float y, float a)
 		xy[k * 2 + 1] = hull[k].y;
 	}
 
-	cb->body = b2cAddDynamicBody(cb->world, x, y, a);
-	if (!cb->body)
+	// Built into a local, not into cb->body, until it is known to be good — see the block
+	// above the function.
+	b2cBody *nb = b2cAddDynamicBody(cb->world, x, y, a);
+	if (!nb)
 		return false;
 
 	// C15, stated rather than inherited. See b2c.h.
-	b2cBodySetSleepingAllowed(cb->body, true);
+	b2cBodySetSleepingAllowed(nb, true);
 
 	// 4.4. Continuous collision. NOT what keeps the craft out of the terrain: Box2D already
 	// sweeps every dynamic body against STATIC geometry whether or not this flag is set
@@ -122,20 +194,25 @@ static bool compileGroup(CraftBody *cb, float x, float y, float a)
 	// which is what a separated booster falling past the craft in Phase 5 will need. Set
 	// here so that case is covered the day it exists, and cheap because it only does work
 	// when two dynamic bodies would actually cross.
-	b2cBodySetBullet(cb->body, true);
+	b2cBodySetBullet(nb, true);
 
 	// Density ZERO. The fixture is collision only; every gram comes from weldSetMass below.
 	// A non-zero density here would be harmless right up until something called
 	// b2cBodyResetMassData and the craft silently became as heavy as its bounding shape.
-	if (!b2cBodyAddPolygon(cb->body, xy, hn, 0.0f, PART_FRICTION, PART_RESTITUTION)) {
+	if (!b2cBodyAddPolygon(nb, xy, hn, 0.0f, PART_FRICTION, PART_RESTITUTION)) {
 		// b2PolygonShape::Set welds nearly-coincident and collinear vertices without saying
 		// so, and b2cBodyAddPolygon refuses when the count comes back changed. Reaching here
 		// means weldHull produced a polygon Box2D will not take verbatim — refuse the craft
 		// rather than fly one whose collision shape is not the shape that was computed.
-		b2cBodyDestroy(cb->world, cb->body);
-		cb->body = NULL;
-		return false;
+		b2cBodyDestroy(cb->world, nb);
+		return false;   // cb->body is whatever it was; see the block above the function
 	}
+
+	// THE SWAP, and the first line in this function that changes anything the caller can see.
+	// Everything below here cannot fail.
+	if (cb->body)
+		b2cBodyDestroy(cb->world, cb->body);
+	cb->body = nb;
 
 	weldCacheBuild(&cb->wcache, cb->craft, cb->group);
 
@@ -178,9 +255,11 @@ static bool compileGroup(CraftBody *cb, float x, float y, float a)
 		}
 		if (partIsLeg(p)) {
 			float bottom = 0.0f;
-			for (int k = 0; k < p->hull_count; k++)
-				if (k == 0 || p->hull[k].y < bottom)
-					bottom = p->hull[k].y;
+			for (int k = 0; k < p->hull_count; k++) {
+				const float hy = partHullPoint(p, k, cb->craft->part[i].flip).y;
+				if (k == 0 || hy < bottom)
+					bottom = hy;
+			}
 
 			cb->leg[cb->legs] = i;
 			cb->leg_foot[cb->legs] = v2Add(cb->craft->part[i].offset,
@@ -232,6 +311,12 @@ bool craftBodyInit(CraftBody *cb, const Craft *craft, const Terrain *t,
 	cb->atmo    = atmo;
 	craftFuelInit(&cb->fuel, craft);
 
+	// P20. Every battery full, for the same reason every tank is: a rocket leaves the pad
+	// charged. `exposure` stays at the memset's zero until the first craftBodyPowerStep, so a
+	// gauge read on the very first frame says "dark" rather than saying a number nothing has
+	// computed yet.
+	craftPowerInit(&cb->power, craft);
+
 	// 4.5. Derived once, from numbers that already existed. See sim/gravity.h.
 	cb->mu = gravityMu((double)CRAFTBODY_G, t->radius);
 
@@ -259,7 +344,24 @@ bool craftBodyInit(CraftBody *cb, const Craft *craft, const Terrain *t,
 	}
 
 	buildGround(cb, pad_angle);
-	return cb->ground != NULL;
+	if (!cb->ground) {
+		// P24. This returned false with the world and the body still live, which broke the
+		// header's "false means it built nothing" promise — and not one of the three callers
+		// (scene/world.c twice, scene/weldbench.c once) calls craftBodyExit on a false return,
+		// because the header told them they did not have to. So the failure leaked a Box2D
+		// world and a body every time it happened.
+		//
+		// It cannot happen today: groundWinBuild only refuses on points < 2, radius <= 0 or a
+		// zero half-width, and WIN_POINTS is a fixed 48 against a Terrain that always has a
+		// positive radius. That is exactly why it is worth closing now rather than when it
+		// starts happening — the day a terrain gains a failure mode, this path is already
+		// honest instead of being a leak nobody is looking for.
+		b2cWorldDestroy(cb->world);
+		cb->world = NULL;
+		cb->body  = NULL;
+		return false;
+	}
+	return true;
 }
 
 bool craftBodyRebuild(CraftBody *cb)
@@ -278,7 +380,8 @@ bool craftBodyRebuild(CraftBody *cb)
 	const vec2 com_old = v2(cx, cy);
 
 	if (!compileGroup(cb, x, y, a))
-		return false;   // cb->body is NULL; the caller has a dead body and knows it
+		return false;   // P24: the body, the velocity and the hull are all exactly as they
+		                // were — this is a refused rebuild, not a dead body. See compileGroup.
 
 	const vec2 dv = comShift(cb, com_old, a, w);
 	b2cBodySetVelocity(cb->body, vx + dv.x, vy + dv.y, w);
@@ -294,6 +397,24 @@ bool craftBodyRebuild(CraftBody *cb)
 
 bool craftBodySplit(CraftBody *dst, const CraftBody *src, int group)
 {
+	// P24, wave 7. Zeroed FIRST, before either guard below can return — the same place in
+	// the sequence craftBodyInit zeroes `cb`, and for the same reason (see its memset at
+	// the top of this file). Before this, the two guards below ran before dst was touched
+	// at all, so a caller that handed in a dirty CraftBody — uninitialised stack space, or
+	// a slot still holding a destroyed body's old contents, which is what dropBody's
+	// swap-last in scene/world.c leaves at s_body[s_bodyCount] without clearing it — got
+	// that same dirty struct straight back on a refused split, indistinguishable from a
+	// struct nothing had ever written into. The header's contract says a refused split
+	// "builds nothing"; moving the memset here is what makes that true on every failure
+	// path instead of only the ones that already reached the memset further down.
+	//
+	// Checked live and found inert: every caller in scene/world.c (fireOneStage,
+	// breakOneStage, and the free-placement loop in buildFreshWorld) tests the bool and
+	// never reads dst again once it comes back false, so nothing today observes the old
+	// half-written dst. This closes the gap anyway, because the next caller does not get
+	// to inherit that assumption for free.
+	memset(dst, 0, sizeof(*dst));
+
 	if (!src->world || !src->body)
 		return false;
 	if (craftGroupCount(src->craft, group) < 1 || !craftGroupConnected(src->craft, group))
@@ -308,12 +429,18 @@ bool craftBodySplit(CraftBody *dst, const CraftBody *src, int group)
 	b2cBodyGetMassData(src->body, &m, &cx, &cy, &in);
 	const vec2 com_old = v2(cx, cy);
 
-	memset(dst, 0, sizeof(*dst));
 	dst->group   = group;
 	dst->craft   = src->craft;
 	dst->terrain = src->terrain;
 	dst->atmo    = src->atmo;
 	dst->mu      = src->mu;
+
+	// P17. The launch site comes across with the terrain and the atmosphere, and for the same
+	// reason: a booster shed over the pad is in the same place as the rocket that shed it, and
+	// has to hit the same building. The CHAIN is not copied — `vab_body` stays NULL out of the
+	// memset and the range gate in craftBodyStep builds it in this body's own world on its
+	// first step. Copying the handle would put a pointer to another world's body in here.
+	dst->vab = src->vab;
 
 	// The SAME physics frame, so both halves are in the same coordinates on the frame they
 	// separate in and the impulse below can be applied to both without a conversion. They
@@ -325,6 +452,14 @@ bool craftBodySplit(CraftBody *dst, const CraftBody *src, int group)
 	// slots (see sim/fuel.h), so the copy carries the discarded stage's real tank levels
 	// rather than a fresh full set — a dropped booster is not refuelled by being dropped.
 	dst->fuel = src->fuel;
+
+	// P20. And the charge array with it, on identical reasoning — a dropped booster is not
+	// recharged by being dropped. `power_net` and `exposure` are deliberately NOT copied: they
+	// are last frame's readings for a craft that no longer exists in that shape, and both are
+	// overwritten by this body's own first power step a fraction of a second later. Leaving
+	// them at the memset's zero means the one frame in between reads "nothing happening",
+	// which is closer to true than "whatever the whole stack was doing".
+	dst->power = src->power;
 
 	// The player's throttle carries over, because the booster's engine does not stop when
 	// the ring blows. If it did, a stage separation would look like the rocket switching off.
@@ -368,7 +503,18 @@ bool craftBodySplit(CraftBody *dst, const CraftBody *src, int group)
 
 void craftBodySeparate(CraftBody *above, CraftBody *below, float impulse, float axis_rot)
 {
-	if (impulse <= 0.0f || !above->body || !below->body)
+	// P24, wave 7 — WAS `impulse <= 0.0f`, WHICH IS FALSE FOR NaN. The two pointer checks
+	// beside it are exact; the numeric one was the loose member of the trio. A NaN impulse
+	// walks past this line into `dv = impulse / above->mass_now` further down and is handed
+	// to b2cBodySetVelocity, at which point Box2D is integrating a non-finite velocity and
+	// everything derived from it — the craft, its trajectory, the camera following it — is
+	// NaN for the rest of the flight, with no error raised anywhere.
+	//
+	// Not reachable today: `impulse` originates in the part table and part.c:70 rejects a
+	// non-finite field at parse, so nothing in data/parts.txt can deliver one. Fixed anyway,
+	// because that parser is the only thing standing between this line and an unrecoverable
+	// flight, and a guard one character from being right should be right.
+	if (!(impulse > 0.0f) || !above->body || !below->body)
 		return;
 
 	// The push is along the craft's own +Y — the axis the stack is built on — taken through
@@ -405,9 +551,10 @@ void craftBodyExit(CraftBody *cb)
 	// be correct and pointless; NULLing the handles is what stops a use-after-free.
 	if (cb->world)
 		b2cWorldDestroy(cb->world);
-	cb->world  = NULL;
-	cb->body   = NULL;
-	cb->ground = NULL;
+	cb->world    = NULL;
+	cb->body     = NULL;
+	cb->ground   = NULL;
+	cb->vab_body = NULL;   // P17. Same rule as `ground`: the world took it, the handle must go.
 }
 
 // 4.4. Replant the frame directly under the craft, preserving its state exactly.
@@ -448,6 +595,13 @@ static void reanchor(CraftBody *cb)
 	// correct. craftBodyStep rebuilds it on the way back down.
 	if (cb->ground)
 		buildGround(cb, th);
+
+	// P17. And the building, for exactly the same reason and with no altitude condition on it:
+	// unlike the terrain window there is no CRAFTBODY_GROUND_SUSPEND_Y case here, because the
+	// range gate in craftBodyStep has already decided whether the chain exists at all. If it
+	// does, it describes the OLD frame and is now a wall in the wrong place.
+	if (cb->vab_body)
+		buildVab(cb, true);
 }
 
 // 4.4. One fixed substep of propellant and thrust, before the solver runs.
@@ -592,8 +746,19 @@ static void pushRcs(CraftBody *cb)
 	// Applied one at a time at their own points, for the same reason the engines are: the
 	// torque is what the thrusters are FOR, and applying a summed force at the centre of
 	// mass would throw away the only part that matters.
+	//
+	// P24, wave 7 (phys audit) — WAS `level[i] <= 0.0f`, WHICH IS FALSE FOR NaN, the identical
+	// blind spot sim/rcs.c's own rcsResultant closed in its "same NaN blind spot as rcsSolve's
+	// force guard above" comment. A NaN level would fall through this continue and be handed to
+	// b2cBodyApplyForceLocal as a live force every step. `!(level[i] > 0.0f)` catches NaN, zero
+	// and negative alike, matching rcsResultant's own guard exactly.
+	//
+	// NOT REACHABLE TODAY — rcsSolve only ever writes 0.0f or 1.0f into `level` (see its `help`
+	// branch), never anything else, so this can only ever see one of those two values. Widened
+	// anyway for the same reason rcs.c's own guards were: consistency with every other force
+	// gate in this chain, in case rcsSolve's output ever stops being that narrow.
 	for (int i = 0; i < n; i++) {
-		if (level[i] <= 0.0f)
+		if (!(level[i] > 0.0f))
 			continue;
 		const vec2 f = v2Scale(t[i].dir, t[i].force * level[i]);
 		b2cBodyApplyForceLocal(cb->body, f.x, f.y, t[i].at.x, t[i].at.y, true);
@@ -602,10 +767,14 @@ static void pushRcs(CraftBody *cb)
 
 // 4.5. The two body forces — gravity and drag — for one fixed substep.
 //
-// Both act on the whole craft at once and both are applied at the CENTRE OF MASS, so
-// neither produces torque. For gravity that is exact at this scale (the field varies by
-// 3e-5 of itself over a 10 m rocket). For drag it is a stated simplification with no centre
-// of pressure; see sim/aero.h.
+// GRAVITY is applied at the CENTRE OF MASS and so produces no torque, which is exact at this
+// scale — the field varies by 3e-5 of itself over a 10 m rocket.
+//
+// DRAG IS NOT (P3). It is applied at the craft's CENTRE OF PRESSURE, which is where sim/aero.h
+// says the air actually pushes, and the offset between that point and the centre of mass is
+// the torque that makes a rocket weathervane into the airstream or tumble out of it. Before
+// P3 this force went through the centre of mass too and a craft had no aerodynamic stability
+// at all.
 //
 // Applied per substep rather than once per frame because the craft moves 10-70 m in a
 // substep during an ascent, and gravity at 1/r^2 is a different number at each end of that.
@@ -648,6 +817,25 @@ static void applyFields(CraftBody *cb)
 	const vec2  vloc = v2Rot(v2(vx, vy), -a);
 	vec2 fd = aeroDrag(&cb->cross, vloc, rho);
 
+	// --- CHUTES (P6) -----------------------------------------------------------------
+	// The canopies are worked out HERE, before anything is applied, because they share the
+	// hull's momentum budget — see the guard below. This is also the pass that has already
+	// paid for rho, alt and vloc, which is exactly what mechChuteDrag eats.
+	//
+	// THE CHUTE pulls opposite the velocity THROUGH ITS OWN MOUNT POINT, not through the
+	// centre of mass: a canopy above the stack is what makes a suspended craft hang
+	// nose-up instead of spinning under a central brake. Each canopy makes its own drag
+	// from its own declared area; the phase scaling (drogue quarter, full) comes from the
+	// one state machine on the body.
+	vec2 chute_drag[CRAFT_PART_MAX];
+	float chute_mag = 0.0f;
+	for (int cIdx = 0; cIdx < cb->chutes; cIdx++) {
+		const int   i = cb->chute[cIdx];
+		const Part *p = &cb->craft->table->part[cb->craft->part[i].part];
+		chute_drag[cIdx] = mechChuteDrag(&cb->chute_state, p->chute_area, vloc, rho);
+		chute_mag += v2Len(chute_drag[cIdx]);
+	}
+
 	// EXPLICIT INTEGRATION GUARD. Drag is quadratic in speed, so at 1 km/s in dense air the
 	// force can be large enough that `F/m * dt` exceeds the speed itself — an explicit step
 	// then REVERSES the velocity and the next step reverses it back, harder, and the craft
@@ -655,30 +843,55 @@ static void applyFields(CraftBody *cb)
 	// has, which is the physical limit (drag can bring a body to rest; it cannot push it
 	// backwards). Clamping is a lie about the physics only in the regime where the explicit
 	// integrator was already lying.
-	const float fmag = v2Len(fd);
-	if (fmag > 0.0f) {
+	//
+	// ONE BUDGET, SHARED. The hull and the canopies used to clamp SEPARATELY, and each cap
+	// was the same `mass * speed / step` — the whole craft's momentum — so a chute opening
+	// in dense air could be handed the full bound at the same moment the hull was, and the
+	// combined impulse reached twice the momentum the craft had. That is precisely the
+	// velocity reversal the guard exists to prevent, arrived at through the guard itself.
+	// The bound is a property of the CRAFT, so it is computed once and divided between
+	// everything pushing on the air.
+	const float fmag  = v2Len(fd);
+	const float total = fmag + chute_mag;
+	float drag_scale  = 1.0f;
+	if (total > 0.0f) {
 		const float fmax = mass * v2Len(vloc) / CRAFTBODY_STEP;
-		if (fmag > fmax)
-			fd = v2Scale(fd, fmax / fmag);
-
-		const vec2 fdf = v2Rot(fd, a);   // back into the physics frame
-		b2cBodyApplyForceToCentre(cb->body, fdf.x, fdf.y, false);
+		if (total > fmax)
+			drag_scale = fmax / total;
 	}
-	cb->drag = v2Len(fd);
-	cb->rho  = rho;
 
-	// --- CHUTES/LEGS (P6) ------------------------------------------------------------
-	// The arrival gear, inside the same pass that just paid for rho, alt and vloc because
-	// both actuators eat exactly those numbers.
+	if (fmag > 0.0f) {
+		// P3. Applied at the centre of pressure, in the craft's own frame — no rotation
+		// back into the physics frame here, because ApplyForceLocal takes both the
+		// direction and the point in body coordinates and does that itself. The clamp
+		// above scales the force and never moves the point, so a clamped step loses
+		// magnitude and keeps its torque arm.
+		const vec2 f   = v2Scale(fd, drag_scale);
+		const vec2 cop = aeroCentreOfPressure(&cb->cross, vloc);
+		b2cBodyApplyForceLocal(cb->body, f.x, f.y, cop.x, cop.y, false);
+	}
+
+	for (int cIdx = 0; cIdx < cb->chutes; cIdx++) {
+		const vec2 f = v2Scale(chute_drag[cIdx], drag_scale);
+		const vec2 o = cb->craft->part[cb->chute[cIdx]].offset;
+		b2cBodyApplyForceLocal(cb->body, f.x, f.y, o.x, o.y, false);
+	}
+
+	// TWO NUMBERS, BECAUSE TWO THINGS WANT DIFFERENT ANSWERS.
 	//
-	// THE CHUTE pulls opposite the velocity THROUGH ITS OWN MOUNT POINT, not through the
-	// centre of mass: a canopy above the stack is what makes a suspended craft hang
-	// nose-up instead of spinning under a central brake. Each canopy makes its own drag
-	// from its own declared area; the phase scaling (drogue quarter, full) comes from the
-	// one state machine on the body. The explicit-integration clamp below is the hull
-	// drag's own guard applied to the COMBINED figure — a canopy opening at speed is
-	// quadratic in v exactly like the hull is, and the NaN it could produce is identical.
+	// `drag` is what was APPLIED, which is what craftbody.h promises the overlay: the gap
+	// between it and the aerodynamic figure is how the clamp makes itself visible.
 	//
+	// `drag_aero` is what the AIR did, unclamped. sim/heating.c reads this one. Heat comes
+	// from the energy the atmosphere takes out of the craft, and the clamp is a property
+	// of the integrator rather than of the air — so feeding the clamped number to the heat
+	// model made a craft run COOLEST exactly in the steepest, fastest reentry, where the
+	// clamp bites hardest. That is the one regime the heat model exists for.
+	cb->drag      = total * drag_scale;
+	cb->drag_aero = total;
+	cb->rho       = rho;
+
+	// --- LEGS (P6) -------------------------------------------------------------------
 	// THE LEGS are one spring-damper foot per extended leg (LEG DEPLOY (P14): extended
 	// means the animated fraction is non-zero, so a leg mid-fold still pushes), pushed
 	// straight up the local
@@ -688,26 +901,6 @@ static void applyFields(CraftBody *cb)
 	// craft instead of merely arresting it. wake is FALSE for both forces, like gravity
 	// and hull drag above them: a craft asleep on its gear must stay asleep, and anything
 	// arriving fast enough to need these forces was never asleep to begin with.
-	vec2 chute_drag[CRAFT_PART_MAX];
-	float chute_mag = 0.0f;
-	for (int cIdx = 0; cIdx < cb->chutes; cIdx++) {
-		const int   i = cb->chute[cIdx];
-		const Part *p = &cb->craft->table->part[cb->craft->part[i].part];
-		chute_drag[cIdx] = mechChuteDrag(&cb->chute_state, p->chute_area, vloc, rho);
-		chute_mag += v2Len(chute_drag[cIdx]);
-	}
-	float chute_scale = 1.0f;
-	if (chute_mag > 0.0f) {
-		const float cmax = mass * v2Len(vloc) / CRAFTBODY_STEP;
-		if (chute_mag > cmax)
-			chute_scale = cmax / chute_mag;
-
-		for (int cIdx = 0; cIdx < cb->chutes; cIdx++) {
-			const vec2 f = v2Scale(chute_drag[cIdx], chute_scale);
-			const vec2 o = cb->craft->part[cb->chute[cIdx]].offset;
-			b2cBodyApplyForceLocal(cb->body, f.x, f.y, o.x, o.y, false);
-		}
-	}
 
 	// LEG DEPLOY (P14). The gate is the ANIMATED fraction, not the switch: a leg that
 	// is half-way through folding is still half-way out and still pushes. Only the
@@ -757,12 +950,6 @@ static void applyFields(CraftBody *cb)
 		}
 	}
 
-	// The HUD number — and sim/heating.h's heat input, which reads craftBodyDrag — sees
-	// the chute's drag folded in with the hull's. That is not bookkeeping convenience:
-	// opening a canopy really does dump kinetic energy into the air as fast as the hull
-	// does, and the safe-speed gate in mechanics.h exists precisely so deployment never
-	// happens where that extra power would glow.
-	cb->drag += chute_mag * chute_scale;
 }
 
 // 5.3. Did anything let go during the substep that just ran?
@@ -786,6 +973,34 @@ static bool checkBreaks(CraftBody *cb, vec2 accel_frame)
 	const vec2 al = v2Rot(accel_frame, -a);
 	const vec2 gl = v2Rot(cb->gvec, -a);
 
+	// P17. THE CONTACT RESIDUAL, taken before the joins are looked at.
+	//
+	// (a - g) is what damage.h scales by the root-side mass, and T/m is the thrust term it
+	// subtracts. What is left after both is the acceleration that came from somewhere neither
+	// this file nor sim/thrust.h applied — which, in a solver whose only other force source is
+	// contact, IS the contact. Multiplied by the substep it is a SPEED: the metres per second
+	// the collision took out of the craft.
+	//
+	// It is the same expression damage.h uses, deliberately, so "was this a crash" and "which
+	// join gave way" cannot end up describing two different collisions. It is computed for the
+	// WHOLE body rather than per join because a crash is one event and a join is a detail of
+	// it, and it is kept at its MAXIMUM over the frame's substeps because a craft that hits a
+	// building stops on one substep and rests against it for the others (see craftbody.h).
+	//
+	// DRAG IS NOT SUBTRACTED, and that is a knowing approximation rather than an omission.
+	// Drag is applied at the centre of pressure and is bounded by the momentum clamp, so at
+	// the speeds a chute or an airframe can produce it contributes at most a few m/s per
+	// substep of residual — below IMPACT_BUMP_MPS, and therefore incapable of reaching the
+	// crash threshold on its own. A craft decelerating hard in dense air reads as a small
+	// non-zero impact, which is honest: it IS being decelerated by something it ran into.
+	{
+		const float m  = cb->mass_now > 0.0f ? cb->mass_now : 1.0f;
+		const vec2  ra = v2Sub(v2Sub(al, gl), v2(0.0f, cb->thrust_axial / m));
+		const float dv = v2Len(ra) * CRAFTBODY_STEP;
+		if (dv > cb->impact_dv)
+			cb->impact_dv = dv;
+	}
+
 	// 5.5. The AXIAL thrust, not the magnitude: damage.h resolves the engine load along the
 	// craft's +Y, and a gimballed engine puts only cos(deflection) of itself there.
 	cb->breaks = damageFailedJoints(cb->craft, &cb->fuel, cb->group, al, gl, cb->thrust_axial,
@@ -801,7 +1016,10 @@ void craftBodyStep(CraftBody *cb, float dt)
 
 	// 5.3. Cleared here so a caller polling once a frame cannot act on the same break twice —
 	// the cut it makes in response would then be applied to a craft that had already been cut.
-	cb->breaks = 0;
+	// P17 clears the impact beside it, for the identical reason: a crash acted on twice
+	// destroys a vehicle that was already destroyed, on a slot another body now occupies.
+	cb->breaks    = 0;
+	cb->impact_dv = 0.0f;
 
 	float x, y, a;
 	b2cBodyGetTransform(cb->body, &x, &y, &a);
@@ -825,6 +1043,25 @@ void craftBodyStep(CraftBody *cb, float dt)
 		buildGround(cb, physFrameLongitudeAt(&cb->frame, x, cb->terrain->radius));
 	}
 
+	// P17. THE BUILDING, on the same C17 rule and in the same place: decided before the step,
+	// so the wall the craft is about to move into already exists.
+	//
+	// Note what is NOT here — the CRAFTBODY_GROUND_SUSPEND_Y case the terrain window above
+	// takes. A craft at 400 m over the pad has no terrain window and MUST still have the VAB,
+	// because the VAB's roof is at 44 m and a craft descending onto it from 400 m crosses that
+	// in well under a second. Gating the building on altitude the way the ground is gated
+	// would make it appear underneath a rocket that was already inside it.
+	//
+	// The gate is a plain "is it there or not" compare against vabNear rather than a rebuild
+	// on staleness, because unlike the terrain window the building does not move: once built
+	// in this frame it stays correct until the frame is re-anchored, and reanchor() handles
+	// that itself.
+	{
+		const bool want = vabNear(cb->vab, cb->terrain, &cb->frame, x, cb->radius);
+		if (want != (cb->vab_body != NULL))
+			buildVab(cb, want);
+	}
+
 	// Ambient density for Isp. Held on the struct so the HUD shows the number the engine
 	// actually ran at rather than one recomputed a frame later at a different altitude.
 	const float alt = (float)(wvLen(physFrameToWorld(&cb->frame, v2(x, y)))
@@ -836,7 +1073,25 @@ void craftBodyStep(CraftBody *cb, float dt)
 	// not about how many solver iterations the frame could afford. A body on rails never
 	// reaches this line, which is right: nothing moves up there for a canopy to act on,
 	// and sim/rails.h's rule is that rails bodies hold their state until handed back.
-	mechChuteUpdate(&cb->chute_state, dt);
+	// The state machine AND the canopy's appearance ride that one tick, off ONE reading of
+	// the body's velocity. The lateral airspeed the swing wants is the body-local x of that
+	// velocity — the component ACROSS the craft's own +Y, which is the axis the canopy hangs
+	// above. Taken here rather than reusing applyFields' per-substep copy, because that copy
+	// would tie both the rip test and the swing to how many substeps happened to run.
+	//
+	// P18 feeds the SPEED and the ambient DENSITY into mechChuteUpdate as well, because a
+	// canopy can now tear off above MECH_CHUTE_RIP_Q. `cb->density` is the number computed
+	// four lines up for the engines' Isp, so the chute and the engines answer to ONE
+	// atmosphere sample per frame instead of two taken at slightly different altitudes.
+	{
+		float vx, vy, w, x2, y2, a2;
+		b2cBodyGetVelocity(cb->body, &vx, &vy, &w);
+		b2cBodyGetTransform(cb->body, &x2, &y2, &a2);
+		const vec2 vloc_frame = v2Rot(v2(vx, vy), -a2);
+
+		mechChuteUpdate(&cb->chute_state, v2Len(vloc_frame), cb->density, dt);
+		mechChuteAnimate(&cb->chute_state, vloc_frame.x, dt);
+	}
 
 	// LEG DEPLOY (P14). The gear fraction rides the SAME tick, for the same reasons:
 	// it is a clock about the airframe rather than about solver iterations, and a rails
@@ -887,6 +1142,22 @@ void craftBodyStep(CraftBody *cb, float dt)
 
 void craftBodySetThrottle(CraftBody *cb, float t)
 {
+	// P24, wave 7. NaN-SAFE. A NaN throttle used to pass both clamps untouched — every
+	// comparison against NaN is false, so `t < 0.0f` and `t > 1.0f` were both false and a NaN
+	// landed in cb->throttle whole. From there it cleared `cb->throttle <= 0.0f` in
+	// burnAndPush (same reason: NaN <= 0.0f is false) and reached sim/fuel.c's
+	// craftGroupFuelBurn, where `frac = kg / total` came out NaN and every tank's
+	// `remaining[]` was poisoned by `f->remaining[i] -= f->remaining[i] * frac`. weldSetMass
+	// below picks that up on the very next call and used to hand Box2D a NaN mass, COM and
+	// inertia — see the guard added there in the same pass.
+	//
+	// REFUSE RATHER THAN CLAMP: `isfinite` is checked and returned on FIRST, before either
+	// clamp runs, so a bad value never touches cb->throttle at all and the craft keeps
+	// whatever throttle it had. Reached from the SAVE-LOAD path, which reads this straight
+	// out of a file on the SD card, so refusing here is refusing a corrupt save rather than
+	// a corrupt player input.
+	if (!isfinite(t))
+		return;
 	if (t < 0.0f) t = 0.0f;
 	if (t > 1.0f) t = 1.0f;
 	cb->throttle = t;
@@ -895,15 +1166,53 @@ void craftBodySetThrottle(CraftBody *cb, float t)
 // 5.5. Clamped like the throttle, and for the same reason: the caller is an input handler,
 // and a circle-pad reading that overshoots by a percent must not become a gimbal deflection
 // past the range the part file states.
+//
+// P24, wave 7 (phys audit) — THE SAME CLAMP BLIND SPOT AS THE OLD THROTTLE GUARD, and not yet
+// closed here: `s < -1.0f` and `s > 1.0f` are BOTH false for NaN, so a NaN steer used to walk
+// straight past this clamp and into cb->steer whole. From there it reaches
+// thrustGimbalAngle(-cb->steer, ...) in burnAndPush every substep the craft is thrusting —
+// unconditionally, not behind the pushRcs "is anything commanded" gate — and sim/thrust.c's
+// own command clamp has the identical blind spot (`command < -1.0f` / `> 1.0f`, both false for
+// NaN), so the NaN sails through THAT clamp too and becomes the gimbal angle handed to
+// thrustDirection. The resulting direction vector is NaN, and it goes straight into
+// b2cBodyApplyForceLocal as a live force every step from then on — Box2D has no internal
+// guard and never recovers, so the craft's position, velocity and every subsequent contact
+// are NaN for the rest of the flight, with no error raised anywhere.
+//
+// REFUSE RATHER THAN CLAMP, same choice as craftBodySetThrottle: isfinite is checked before
+// either comparison runs, so a bad value never reaches cb->steer and the craft keeps whatever
+// steer command it had.
+//
+// NOT REACHABLE TODAY — scene/world.c's only two call sites hand this a literal -1/0/+1 from
+// a D-pad read, which cannot be NaN. Fixed anyway, for the same reason craftBodySeparate's
+// impulse guard was: this is one call site away from the save-load or rails path that
+// craftBodySetThrottle and craftBodySetState already have to defend against, and a guard one
+// caller away from being needed should already be there.
 void craftBodySetSteer(CraftBody *cb, float s)
 {
+	if (!isfinite(s))
+		return;
 	if (s < -1.0f) s = -1.0f;
 	if (s >  1.0f) s =  1.0f;
 	cb->steer = s;
 }
 
+// P24, wave 7 (phys audit) — SAME GUARD, SAME REASONING. `cb->translate` is read in pushRcs
+// through v2Len2(cb->translate) > 1e-6f, which is false for a NaN component (so the "nothing
+// commanded" gate happens to fail safe there) — but burnAndPush never looks at `translate` at
+// all, and craftBodyCommanded and craftBodyPowerStep both branch on
+// `translate.x != 0.0f || translate.y != 0.0f`, which is also false for NaN and so reports "no
+// demand" for the one caller that would otherwise notice. Nothing here poisons Box2D directly
+// today because pushRcs's own gate is the only consumer that matters, but a component this
+// close to a force calculation should not be allowed to hold a non-finite value at all — the
+// same "refuse at the setter" policy applied above.
+//
+// NOT REACHABLE TODAY — scene/world.c's only call site hands this the circle pad's own reading
+// (a division by a compile-time constant), which cannot be NaN.
 void craftBodySetTranslate(CraftBody *cb, float x, float y)
 {
+	if (!isfinite(x) || !isfinite(y))
+		return;
 	cb->translate = v2(x, y);
 }
 
@@ -924,12 +1233,45 @@ bool craftBodyDeployChute(CraftBody *cb)
 	return mechChuteTryDeploy(&cb->chute_state, craftBodyAltitude(cb), speed);
 }
 
-int  craftBodyChutes(const CraftBody *cb)     { return cb->chutes; }
 int  craftBodyChutePhase(const CraftBody *cb) { return (int)cb->chute_state.phase; }
 void craftBodySetLegs(CraftBody *cb, bool out){ cb->legs_out = out; }
 bool craftBodyLegsOn(const CraftBody *cb)     { return cb->legs_out; }
 // LEG DEPLOY (P14). The animated fraction the flight draw scales its geometry by.
 float craftBodyLegFraction(const CraftBody *cb) { return cb->leg_frac; }
+
+// P20. THE MECHANISM TICK, ON ITS OWN, for a body the solver is not stepping.
+//
+// THE BUG THIS EXISTS FOR. craftBodyStep advances the gear fraction and the canopy state
+// machine near the top of itself — and a PARKED body never gets there. scene/world.c's
+// worldStepBody tests `s_landed[b].landed` first and returns from inside that branch
+// without calling craftBodyStep at all, which is right for the solver (a landed craft
+// would grind contacts sixty times a second for nothing) and wrong for everything that is
+// a clock rather than a force. So a craft sitting on the pad accepted the gear command,
+// set `legs_out`, and then held `leg_frac` at 0.0 for ever: the legs never came out, and
+// nothing on screen said why.
+//
+// MEASURED, NOT ASSUMED. scratchpad/p20legs6 flew the legs craft with the chord latched
+// onto the HUD and read `PARTS 1111` — both keys seen, the chord fired once, `legs_out`
+// TRUE — while the gear readout stayed GEAR UP for four game seconds against a deploy
+// time of 0.83 s. The command was arriving; the animation was not running.
+//
+// ZERO AIRSPEED IS THE TRUTH HERE, not a convenience: a parked body is not moving, so the
+// canopy has no air across it to rip on or to swing in. Passing the real zero keeps the
+// same state machine running on the pad — a chute that touched down half-swung now
+// settles instead of freezing at whatever angle it landed at.
+//
+// Rails bodies are deliberately NOT given this. craftbody.h's rule is that a body on rails
+// holds its pose until it is handed back, and a rails body is above the atmosphere where
+// gear does nothing; changing that is a design question, not a bug fix.
+void craftBodyStepGear(CraftBody *cb, float dt)
+{
+	if (!cb || !(dt > 0.0f))
+		return;
+
+	mechChuteUpdate(&cb->chute_state, 0.0f, cb->density, dt);
+	mechChuteAnimate(&cb->chute_state, 0.0f, dt);
+	cb->leg_frac = mechLegStep(cb->leg_frac, cb->legs_out, dt);
+}
 
 float craftBodySteer(const CraftBody *cb)        { return cb->steer; }
 bool  craftBodyRcsOn(const CraftBody *cb)        { return cb->rcs_on; }
@@ -960,11 +1302,31 @@ float craftBodyThrottle(const CraftBody *cb)     { return cb->throttle; }
 float craftBodyThrust(const CraftBody *cb)       { return cb->thrust; }
 float craftBodyDensity(const CraftBody *cb)      { return cb->density; }
 float craftBodyDrag(const CraftBody *cb)         { return cb->drag; }
+float craftBodyDragAero(const CraftBody *cb)     { return cb->drag_aero; }
 float craftBodyGee(const CraftBody *cb)          { return cb->gee; }
 float craftBodyRho(const CraftBody *cb)          { return cb->rho; }
 int   craftBodyReanchors(const CraftBody *cb)    { return cb->reanchors; }
 int   craftBodyBreaks(const CraftBody *cb)       { return cb->breaks; }
 int   craftBodyBreakTotal(const CraftBody *cb)   { return cb->break_total; }
+float craftBodyImpact(const CraftBody *cb)       { return cb->impact_dv; }
+
+void craftBodySetVab(CraftBody *cb, const VabSite *site)
+{
+	if (!cb)
+		return;
+
+	cb->vab = site;
+
+	// Act on it NOW rather than waiting for the next step's range gate. The site is handed
+	// over at world init and again on every load, and both of those are followed by frames
+	// that draw before they step — a craft that spawned inside the building and was only
+	// given a collider one step later would already be overlapping it.
+	if (cb->world && cb->body && cb->terrain) {
+		float x, y, a;
+		b2cBodyGetTransform(cb->body, &x, &y, &a);
+		buildVab(cb, vabNear(cb->vab, cb->terrain, &cb->frame, x, cb->radius));
+	}
+}
 
 int craftBodyBrokenJoint(const CraftBody *cb, int i)
 {
@@ -976,6 +1338,44 @@ int craftBodyBrokenJoint(const CraftBody *cb, int i)
 float craftBodyFuelFraction(const CraftBody *cb)
 {
 	return craftGroupFuelFraction(&cb->fuel, cb->craft, cb->group);
+}
+
+// -------------------------------------------------------------------------------
+// P20. Electricity. Thin on purpose: every decision about joules lives in
+// sim/electric.c, which is host-testable, and this is only the part that knows
+// which group the body is and what the RCS was doing.
+// -------------------------------------------------------------------------------
+
+float craftBodyPowerStep(CraftBody *cb, float exposure, float dt)
+{
+	if (dt <= 0.0f)
+		return cb->power_net;
+
+	// The DEMAND, exactly as craftBodyCommanded reads it, and not `rcs_open`. A thruster
+	// whose valve was commanded and could not open because the craft has no RCS block is
+	// already free — craftGroupPowerDraw only counts blocks that are actually on this group's
+	// part list, so a booster with no thrusters draws nothing no matter what it inherited.
+	// Reading the demand instead of the result also means a craft on rails, which has had no
+	// substep and therefore has a stale `rcs_open`, still pays for the RCS it is firing.
+	const bool rcs_firing = cb->rcs_on &&
+		(cb->steer != 0.0f || cb->translate.x != 0.0f || cb->translate.y != 0.0f);
+
+	cb->exposure  = exposure;
+	cb->power_net = craftPowerStep(&cb->power, cb->craft, cb->group, exposure, rcs_firing, dt);
+	return cb->power_net;
+}
+
+float craftBodyChargeFraction(const CraftBody *cb)
+{
+	return craftGroupChargeFraction(&cb->power, cb->craft, cb->group);
+}
+
+float craftBodyPowerNet(const CraftBody *cb)      { return cb->power_net; }
+float craftBodySolarExposure(const CraftBody *cb) { return cb->exposure; }
+
+bool craftBodyIsPowered(const CraftBody *cb)
+{
+	return craftGroupIsPowered(&cb->power, cb->craft, cb->group, cb->exposure);
 }
 
 float craftBodyMassNow(const CraftBody *cb)
@@ -1065,6 +1465,25 @@ wvec2 craftBodyOriginFromCom(const CraftBody *cb, wvec2 com, float draw_rot)
 
 void craftBodySetState(CraftBody *cb, wvec2 com, wvec2 v, float draw_rot, float spin)
 {
+	// P24, wave 7. THE FINITENESS GUARD. Nothing here checked com, v, draw_rot or spin before
+	// this pass — they went straight into physFrameSet, b2cBodySetTransform and
+	// b2cBodySetVelocity below with no check of any kind. Callers include the rails hand-off,
+	// the SOI hand-off (via craftBodySetPrimary, which forwards here) and the SAVE-LOAD path,
+	// which reads all four numbers straight out of a file on the SD card. A NaN or infinity
+	// written into a b2Body is permanent — Box2D has no internal guard and never recovers, so
+	// one bad float from a corrupted save poisons the body's position, velocity and every
+	// contact it makes for the rest of the flight.
+	//
+	// REFUSE, DO NOT SUBSTITUTE. The same choice scene/world.c already made for orbital
+	// elements (`if (!isfinite(o.a) || !isfinite(o.e) || ...) return;`) and the choice
+	// compileGroup makes for every one of its own failure paths: on refusal the body is left
+	// exactly as it was, still flying with the state it last had. Substituting a fabricated
+	// value — zero, say — would silently teleport the craft or null its velocity, which is a
+	// worse and much quieter failure than simply not applying a state that cannot be trusted.
+	if (!isfinite(com.x) || !isfinite(com.y) || !isfinite(v.x) || !isfinite(v.y)
+	    || !isfinite(draw_rot) || !isfinite(spin))
+		return;
+
 	// Replant the frame under wherever the craft has arrived. The orbit may have carried it
 	// half way round the planet while it was on rails, and the old anchor's "up" would then
 	// be pointing sideways — everything below is expressed in the NEW frame.
@@ -1090,6 +1509,29 @@ void craftBodySetState(CraftBody *cb, wvec2 com, wvec2 v, float draw_rot, float 
 	// does not leave one behind.
 	if (cb->ground)
 		buildGround(cb, th);
+
+	// P17. And the building, whose chain was also built in the old frame. Rebuilt rather than
+	// removed, because coming off rails over the pad is exactly the case where it has to still
+	// be there. scene/world.c calls craftBodySetVab after a primary swap, which is what stops
+	// a craft arriving at the Mun from carrying Earth's building with it.
+	if (cb->vab_body)
+		buildVab(cb, true);
+}
+
+void craftBodySetMotion(CraftBody *cb, wvec2 v, float spin)
+{
+	// P24, wave 7. Same guard, same reasoning as craftBodySetState above: this is the docking
+	// soft-pull's own path straight into b2cBodySetVelocity and carries no fewer of the hazard
+	// for being the lighter-weight of the two. Refuse and leave the body's velocity exactly as
+	// it was — see craftBodySetState for why refusing beats substituting.
+	if (!isfinite(v.x) || !isfinite(v.y) || !isfinite(spin))
+		return;
+
+	// The frame is left exactly where it is — the header says why this function exists at
+	// all. What is here is the velocity half of craftBodySetState with the position write,
+	// the replant and the two static rebuilds taken out.
+	const vec2 nv = physFrameDirToLocal(&cb->frame, v);
+	b2cBodySetVelocity(cb->body, nv.x, nv.y, spin);
 }
 
 void craftBodySetPrimary(CraftBody *cb, const Terrain *t, const Atmosphere *atmo,
@@ -1102,7 +1544,26 @@ void craftBodySetPrimary(CraftBody *cb, const Terrain *t, const Atmosphere *atmo
 	// correctness of this function.
 	cb->terrain = t;
 	cb->atmo    = atmo;
-	cb->mu      = mu;
+
+	// P24, wave 7 — THE ONE FIELD THIS FUNCTION WROTE WITHOUT VETTING. craftBodySetState,
+	// called on the next line, runs `com`, `v`, `draw_rot` and `spin` through isfinite();
+	// `mu` went straight in, so it was the single unchecked number in a function whose
+	// documented job is to hand the body a new planet safely.
+	//
+	// The consequence is worse than the usual NaN-in-a-field case, because the downstream
+	// guard LOOKS like it covers this and does not. applyFields computes
+	// `cb->gee = (float)gravityAccel(cb->mu, r)` behind `if (r > 0.0)`, and `r` is derived
+	// from the position, which IS checked — so the gate passes, and a NaN gee goes to
+	// b2cBodyApplyForceToCentre as a live force every step. See the note in gravity.h: that
+	// guard exists to stop NaN reaching Box2D, and it is guarding the wrong operand.
+	//
+	// Not reachable today — every caller sources `mu` from the compile-time s_bodies[] table
+	// in sim/bodies.c. Rejected rather than substituted: there is no sane stand-in for "the
+	// mass of the planet you are now orbiting", and keeping the previous primary's mu leaves
+	// the craft under a real, finite gravity it can be flown out of, which is the least
+	// destructive thing available.
+	if (isfinite(mu))
+		cb->mu = mu;
 
 	craftBodySetState(cb, com, v, draw_rot, spin);
 }
@@ -1134,7 +1595,8 @@ float craftBodyGroundClearance(const CraftBody *cb)
 		const Part *p = &cb->craft->table->part[cb->craft->part[i].part];
 		for (int k = 0; k < p->hull_count; k++) {
 			const vec2 w = v2Add(cb->craft->part[i].offset,
-			                     v2Rot(p->hull[k], cb->craft->part[i].rot));
+			                     v2Rot(partHullPoint(p, k, cb->craft->part[i].flip),
+			                           cb->craft->part[i].rot));
 			const vec2 r = v2Rot(w, a);
 			const float wy = y + r.y;
 			if (!any || wy < lowest) {

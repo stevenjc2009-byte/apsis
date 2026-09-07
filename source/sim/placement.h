@@ -47,12 +47,23 @@
 // composes it, so a rotated part draws, collides and drags correctly the moment it can be
 // created.
 //
-// WHAT IS DELIBERATELY NOT HERE
+// DELETION AND FLIP — ADDED IN P18, BECAUSE HE ASKED FOR THEM
 //
-// **No deletion.** PLAN.md 7.2 is "stylus placement, attach-node snapping, drag, rotate,
-// mirror" and delete is not in it. It is not an oversight to be helpfully corrected here.
+// This section used to read *"No deletion. PLAN.md 7.2 is 'stylus placement, attach-node
+// snapping, drag, rotate, mirror' and delete is not in it. It is not an oversight to be
+// helpfully corrected here."* That was the right call at 7.2 and it is superseded, not
+// wrong: on 2026-08-24 steve asked for both in his own words —
 //
-// **No undo, no symmetry mode, no part inspector.** Same reason.
+//   *"make sure there's a way to, like, delete parts. Like, if you've accidentally taken
+//   out a part that you didn't mean to bring out, make it... so if you drag it to, like,
+//   the bottom of the screen or something, it gets rid of it. And also add a flip button.
+//   So say you take out one of, like, the aerodynamic small fins, you can click on it and
+//   click the little flip button, and it'll flip the part."*
+//
+// So the paragraph is kept above rather than deleted, because "not in the plan" and "the
+// player asked for it" are different reasons and the file should show which one changed.
+//
+// **Still not here: no undo, no symmetry mode, no part inspector.** Nobody has asked.
 
 #pragma once
 
@@ -147,6 +158,42 @@ int editorMirror(Craft *c, int slot);
 // the most recently added part wins an overlap — that is also the draw order, so the part
 // the player can see is the part they select. -1 if nothing contains it.
 int editorHitTest(const Craft *c, vec2 p);
+
+// P18. MIRROR ONE PART IN PLACE — the flip button. Toggles `slot`'s own flip bit so its
+// sprite, its collision hull, its aero silhouette and its attach nodes all mirror about the
+// part's local Y axis. Returns 1, or 0 for a bad slot.
+//
+// It flips ONE PART, not a subtree, because that is what he asked for: *"you can click on
+// it and click the little flip button, and it'll flip the part."* editorMirror is still the
+// function that mirrors a whole side booster across to the other side of the rocket, and
+// since P18 it toggles this bit on everything it moves so that the parts arrive mirrored as
+// well as relocated.
+//
+// THE JOIN IS HELD STILL. A fin's attach node is off to one side, so mirroring the part
+// would move that node — and the fin would visibly jump away from the tank it is bolted to.
+// So the join is found first (the part's own node nearest to any node of its parent),
+// mirrored, and the whole moved piece translated back by the difference. A part attached to
+// nothing has no join to hold, and keeps its centre instead.
+int editorFlip(Craft *c, int slot);
+
+// P18. DELETE `slot` AND ITS WHOLE SUBTREE — the drag-to-the-bottom-of-the-screen gesture.
+// Returns how many parts were removed, or 0 on refusal.
+//
+// The SUBTREE goes with it, which is the same rule dragging already follows: editorMove and
+// editorDetach carry everything hanging off the part being dragged, so a drag that ends over
+// the bin removing exactly what a drag that ended anywhere else would have carried is the
+// only version that is not a surprise.
+//
+// Refuses to delete the ROOT unless the root's subtree is the entire craft — i.e. unless the
+// craft ends up empty. Slot 0 defines craft space and every other offset is measured from
+// it, so deleting a root that still has detached islands beside it would silently re-anchor
+// them; refusing is honest, and "delete everything" still works because it usually IS
+// everything.
+//
+// Surviving slots are compacted down and every `parent` index remapped, so the invariant the
+// whole of sim/craft.c relies on — a parent is always a LOWER index than its child — holds
+// afterwards. tests/test_placement.c asserts that rather than trusting it.
+int editorDelete(Craft *c, int slot);
 
 // True if `maybe_descendant` is `slot` itself or hangs off it. Exposed because both
 // editorFindSnapFor and editorMove need it and a second copy of a subtree walk is a

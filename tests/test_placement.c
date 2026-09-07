@@ -635,4 +635,368 @@ void test_placement(void)
 		           craftGroupConnected(&c, CRAFT_GROUP_ROOT) &&
 		           craftGroupCount(&c, CRAFT_GROUP_ROOT) == 5);
 	}
+
+	// ---- FLIP: mirroring one part in place, holding its join still ------------------------
+	//
+	// fin_small is the part this feature exists for and the only one in data/parts.txt whose
+	// geometry can prove it: a right triangle whose hull is asymmetric in x, with its single
+	// attach node off-centre at (-0.5, 0). A symmetric part would pass every check below with
+	// the flip code deleted.
+	{
+		Craft c;
+		craftInit(&c, &s_table);
+		craftSetRoot(&c, "tank_small");                       // slot 0, centre (0,0)
+		const int fin = craftAttach(&c, "fin_small", 0, "right", "root");
+		CHECK_EQ_INT("a fin mounts on the tank's right flank", fin, 1);
+
+		// Placement put the fin's root node on the tank's right node at (1, 0), so the fin's
+		// centre is half a metre outboard of it.
+		CHECK_NEAR_F("the unflipped fin sits outboard", c.part[fin].offset.x, 1.5f, 1e-4f);
+		CHECK_EQ_INT("and starts unflipped", c.part[fin].flip, 0);
+
+		const Part *fp = &s_table.part[c.part[fin].part];
+
+		// The join, in craft space, before anything moves.
+		const vec2 joint_before =
+			v2Add(c.part[fin].offset, partNodePoint(fp, 0, c.part[fin].flip != 0));
+
+		CHECK_EQ_INT("flip reports the one part it moved", editorFlip(&c, fin), 1);
+		CHECK_EQ_INT("the flip bit is set", c.part[fin].flip, 1);
+
+		const vec2 joint_after =
+			v2Add(c.part[fin].offset, partNodePoint(fp, 0, c.part[fin].flip != 0));
+		CHECK_NEAR_F("the join does not move, x", joint_after.x, joint_before.x, 1e-4f);
+		CHECK_NEAR_F("the join does not move, y", joint_after.y, joint_before.y, 1e-4f);
+
+		// Holding the join still means the CENTRE had to move: the node is off-centre, so a
+		// flip that left the centre alone would have dragged the fin off the tank. This is
+		// the check that goes red if the translate-back is dropped.
+		CHECK_NEAR_F("so the centre moved instead", c.part[fin].offset.x, 0.5f, 1e-4f);
+
+		// The hull really is mirrored, and still counter-clockwise. A clockwise hull is the
+		// failure Box2D does not report: b2PolygonShape::Set accepts it and builds inward
+		// normals, and everything falls through the fin. See sim/part.h.
+		float area2 = 0.0f;
+		for (int k = 0; k < fp->hull_count; k++) {
+			const vec2 a = partHullPoint(fp, k, true);
+			const vec2 b = partHullPoint(fp, (k + 1) % fp->hull_count, true);
+			area2 += a.x * b.y - b.x * a.y;
+		}
+		CHECK_TRUE("the mirrored hull is still counter-clockwise", area2 > 0.0f);
+
+		float area2_plain = 0.0f;
+		for (int k = 0; k < fp->hull_count; k++) {
+			const vec2 a = partHullPoint(fp, k, false);
+			const vec2 b = partHullPoint(fp, (k + 1) % fp->hull_count, false);
+			area2_plain += a.x * b.y - b.x * a.y;
+		}
+		CHECK_NEAR_F("and encloses exactly the same area", area2, area2_plain, 1e-4f);
+
+		// The mirrored hull is a different shape, not the same one relabelled: fin_small's
+		// vertical edge is on the left unflipped and on the right flipped.
+		float min_x = 0.0f, max_x = 0.0f;
+		int on_left = 0, on_right = 0;
+		for (int k = 0; k < fp->hull_count; k++) {
+			const vec2 v = partHullPoint(fp, k, true);
+			if (k == 0 || v.x < min_x) min_x = v.x;
+			if (k == 0 || v.x > max_x) max_x = v.x;
+		}
+		for (int k = 0; k < fp->hull_count; k++) {
+			const vec2 v = partHullPoint(fp, k, true);
+			if (v.x <= min_x + 1e-4f) on_left++;
+			if (v.x >= max_x - 1e-4f) on_right++;
+		}
+		CHECK_EQ_INT("the flipped fin's straight edge is on the right", on_right, 2);
+		CHECK_EQ_INT("and its point is on the left", on_left, 1);
+
+		// Flipping twice is the identity, hull, node and offset alike. A sign error here is
+		// invisible on a symmetric part and fatal on this one.
+		CHECK_EQ_INT("flip again", editorFlip(&c, fin), 1);
+		CHECK_EQ_INT("the bit is clear again", c.part[fin].flip, 0);
+		CHECK_NEAR_F("and the fin is exactly back where it started",
+		             c.part[fin].offset.x, 1.5f, 1e-4f);
+		CHECK_NEAR_F("in y too", c.part[fin].offset.y, 0.0f, 1e-4f);
+
+		// A part attached to nothing has no join to hold, so its centre stays put.
+		const int island = editorPlaceFree(&c, "fin_small", v2(6.0f, 6.0f), 0.0f);
+		CHECK_TRUE("an island fin is placed", island > 0);
+		CHECK_EQ_INT("flip moves it", editorFlip(&c, island), 1);
+		CHECK_NEAR_F("an unattached part keeps its centre, x",
+		             c.part[island].offset.x, 6.0f, 1e-4f);
+		CHECK_NEAR_F("an unattached part keeps its centre, y",
+		             c.part[island].offset.y, 6.0f, 1e-4f);
+
+		CHECK_EQ_INT("flip refuses an out-of-range slot", editorFlip(&c, 99), 0);
+		CHECK_EQ_INT("flip refuses a negative slot", editorFlip(&c, -1), 0);
+		CHECK_EQ_INT("flip refuses a NULL craft", editorFlip(NULL, 0), 0);
+	}
+
+	// ---- FLIP CARRIES ITS SUBTREE ---------------------------------------------------------
+	//
+	// The part moves to keep its join still, and anything bolted to it has to come along or
+	// it is left hanging in space.
+	{
+		Craft c;
+		craftInit(&c, &s_table);
+		craftSetRoot(&c, "tank_small");
+		const int fin = craftAttach(&c, "fin_small", 0, "right", "root");
+		const int rcs = craftAttach(&c, "rcs_block", fin, "root", "top");
+		CHECK_TRUE("something is bolted to the fin", rcs > fin);
+
+		const vec2 gap = v2Sub(c.part[rcs].offset, c.part[fin].offset);
+		editorFlip(&c, fin);
+		const vec2 gap_after = v2Sub(c.part[rcs].offset, c.part[fin].offset);
+		CHECK_NEAR_F("the subtree is carried rigidly, x", gap_after.x, gap.x, 1e-4f);
+		CHECK_NEAR_F("the subtree is carried rigidly, y", gap_after.y, gap.y, 1e-4f);
+		CHECK_EQ_INT("and the child is NOT itself flipped", c.part[rcs].flip, 0);
+	}
+
+	// ---- FLIP MISPOSITIONS A CHILD ON AN OFF-AXIS NODE, P24 wave 7 ------------------------
+	//
+	// separator_radial has TWO nodes, both off the part's own centre-line: `root` at
+	// (-0.5, 0) is where it joins the stack, and `out` at (0.5, 0) is where a side booster
+	// hangs off it. Every part flipped above (fin_small included) has only ONE node, so
+	// `keep` -- the node the flip solves for and holds fixed -- and the node any child
+	// attaches to were always the SAME node, and the single uniform translation the old code
+	// applied to the whole subtree was, by coincidence, also the right answer for whatever
+	// hung off that one node. separator_radial is the first part in this file with a SECOND
+	// node to be wrong about, and it ships on the real craft, so this is not a hypothetical.
+	//
+	// A CHILD ON THE `out` NODE: after the flip, `out`'s own craft-space position has moved
+	// by a DIFFERENT amount than `root`'s did -- `root` stayed exactly put (that is what the
+	// translation is solved for), `out` did not, because mirroring negates node x in the
+	// part's own frame and root.x and out.x have opposite signs. A child rigidly bolted to
+	// `out` has to move by exactly how far `out` moved, not by the correction computed for
+	// `root`, or it comes loose from the node it is still nominally attached to.
+	{
+		Craft c;
+		craftInit(&c, &s_table);
+		craftSetRoot(&c, "tank_small");                                             // slot 0
+		const int sep = craftAttach(&c, "separator_radial", 0, "right", "root");    // slot 1
+		const int rcs = craftAttach(&c, "rcs_block", sep, "out", "bottom");          // slot 2
+		CHECK_EQ_INT("separator mounts on the tank's right flank", sep, 1);
+		CHECK_EQ_INT("rcs mounts on the separator's out node", rcs, 2);
+
+		const Part *sp = &s_table.part[c.part[sep].part];
+		const Part *rp = &s_table.part[c.part[rcs].part];
+
+		// Node indices, straight from data/parts.txt's declaration order: separator_radial
+		// declares `root` then `out`, so root = 0, out = 1; rcs_block declares `top` then
+		// `bottom`, so bottom = 1.
+		const int OUT_NODE    = 1;
+		const int BOTTOM_NODE = 1;
+
+		// The rcs's own node is glued to the separator's `out` node before anything moves --
+		// re-stating what craftAttach already guaranteed, as a check on the fixture rather
+		// than on the code under test.
+		const vec2 out_before = v2Add(c.part[sep].offset,
+		                              v2Rot(partNodePoint(sp, OUT_NODE, c.part[sep].flip != 0),
+		                                    c.part[sep].rot));
+		const vec2 join_before = v2Add(c.part[rcs].offset,
+		                               v2Rot(partNodePoint(rp, BOTTOM_NODE, c.part[rcs].flip != 0),
+		                                     c.part[rcs].rot));
+		CHECK_NEAR_F("setup: rcs starts glued to the separator's out node, x",
+		             join_before.x, out_before.x, 1e-4f);
+		CHECK_NEAR_F("setup: rcs starts glued to the separator's out node, y",
+		             join_before.y, out_before.y, 1e-4f);
+
+		CHECK_EQ_INT("flip reports the one part it moved", editorFlip(&c, sep), 1);
+
+		// THE CHECK THAT GOES RED ON THE OLD CODE: the join has to survive the flip. `out`
+		// moved (unlike `root`, which the flip explicitly holds still), so this is NOT
+		// asserting the rcs stays where it was -- it asserts the rcs followed the node it is
+		// bolted to, wherever that node ended up.
+		const vec2 out_after = v2Add(c.part[sep].offset,
+		                             v2Rot(partNodePoint(sp, OUT_NODE, c.part[sep].flip != 0),
+		                                   c.part[sep].rot));
+		const vec2 join_after = v2Add(c.part[rcs].offset,
+		                              v2Rot(partNodePoint(rp, BOTTOM_NODE, c.part[rcs].flip != 0),
+		                                    c.part[rcs].rot));
+		CHECK_NEAR_F("FLIP OFF-AXIS: rcs stays glued to the separator's out node, x",
+		             join_after.x, out_after.x, 1e-4f);
+		CHECK_NEAR_F("FLIP OFF-AXIS: rcs stays glued to the separator's out node, y",
+		             join_after.y, out_after.y, 1e-4f);
+
+		// The hand-computed numbers behind that check, at rot = 0, so a future reader does
+		// not have to re-derive them: the tank's right node is at (1,0); the separator's
+		// centre starts at (1.5,0) so its root node (local -0.5,0) lands there. Flipping
+		// negates root's local x too, so holding it fixed moves the separator's centre by
+		// (-1,0), to (0.5,0). The separator's `out` node (local 0.5,0) was at (2,0) and,
+		// mirrored about the NEW centre, ends up at (0.5,0)+(-0.5,0) = (0,0) -- a 2 m swing,
+		// not the 1 m `root` got. The rcs, attached there via its own `bottom` node (local
+		// 0,-0.25), has to land at (0,-0.25) relative to that, i.e. centre (0, 0.25) --
+		// exactly 1 m away from where the OLD code (translating the rcs by the separator's
+		// own correction for `root`) would have put it, which is the audit's "1 m adrift".
+		CHECK_NEAR_F("rot=0: separator's centre moved by its own correction",
+		             c.part[sep].offset.x, 0.5f, 1e-4f);
+		CHECK_NEAR_F("rot=0: rcs's centre followed the OUT node, not the separator's own delta",
+		             c.part[rcs].offset.x, 0.0f, 1e-4f);
+		CHECK_NEAR_F("rot=0: rcs's centre y is unaffected", c.part[rcs].offset.y, 0.25f, 1e-4f);
+	}
+
+	// ---- SAME DEFECT, RECHECKED AT A NON-ZERO ROTATION, P24 wave 7 -----------------------
+	//
+	// The residual error the old code left behind carries a `(cos rot, sin rot)` factor --
+	// a fix that only gets rot = 0 right (say, one that hard-codes an axis instead of
+	// rotating the correction) would pass the block above and still be wrong here.
+	{
+		Craft c;
+		craftInit(&c, &s_table);
+		craftSetRoot(&c, "tank_small");
+		const int sep = craftAttachAt(&c, "separator_radial", 0, "right", "root", 0.7f);
+		const int rcs = craftAttach(&c, "rcs_block", sep, "out", "bottom");
+		CHECK_TRUE("setup: rotated separator placed", sep > 0);
+		CHECK_TRUE("setup: rcs placed on it", rcs > sep);
+
+		const Part *sp = &s_table.part[c.part[sep].part];
+		const Part *rp = &s_table.part[c.part[rcs].part];
+		const int OUT_NODE = 1, BOTTOM_NODE = 1;
+
+		CHECK_EQ_INT("flip at a non-zero rot still reports 1", editorFlip(&c, sep), 1);
+
+		const vec2 out_after = v2Add(c.part[sep].offset,
+		                             v2Rot(partNodePoint(sp, OUT_NODE, c.part[sep].flip != 0),
+		                                   c.part[sep].rot));
+		const vec2 join_after = v2Add(c.part[rcs].offset,
+		                              v2Rot(partNodePoint(rp, BOTTOM_NODE, c.part[rcs].flip != 0),
+		                                    c.part[rcs].rot));
+		CHECK_NEAR_F("FLIP OFF-AXIS at rot=0.7: rcs stays glued to out, x",
+		             join_after.x, out_after.x, 1e-4f);
+		CHECK_NEAR_F("FLIP OFF-AXIS at rot=0.7: rcs stays glued to out, y",
+		             join_after.y, out_after.y, 1e-4f);
+	}
+
+	// ---- THREE DEEP: a grandchild has to follow its OWN parent's carry, not slot's, P24
+	// wave 7 ---------------------------------------------------------------------------------
+	//
+	// rcs2 is not attached to the flipped separator at all -- it is bolted to the rcs block
+	// that IS. The fix has to get this right by walking the subtree in increasing slot order
+	// and having rcs2 inherit whatever displacement its own parent (rcs) already received,
+	// not by re-deriving a node pair against `sep` a second time.
+	{
+		Craft c;
+		craftInit(&c, &s_table);
+		craftSetRoot(&c, "tank_small");
+		const int sep  = craftAttach(&c, "separator_radial", 0, "right", "root");
+		const int rcs  = craftAttach(&c, "rcs_block", sep, "out", "bottom");
+		const int rcs2 = craftAttach(&c, "rcs_block", rcs, "top", "bottom");
+		CHECK_TRUE("setup: three-deep chain built", rcs2 > rcs && rcs > sep && sep > 0);
+
+		const Part *sp  = &s_table.part[c.part[sep].part];
+		const Part *rp  = &s_table.part[c.part[rcs].part];
+		const Part *rp2 = &s_table.part[c.part[rcs2].part];
+		const int OUT_NODE = 1, TOP_NODE = 0, BOTTOM_NODE = 1;
+
+		CHECK_EQ_INT("flip reports 1 for the three-deep chain", editorFlip(&c, sep), 1);
+
+		const vec2 out_after = v2Add(c.part[sep].offset,
+		                             v2Rot(partNodePoint(sp, OUT_NODE, c.part[sep].flip != 0),
+		                                   c.part[sep].rot));
+		const vec2 rcs_bottom_after =
+			v2Add(c.part[rcs].offset,
+			      v2Rot(partNodePoint(rp, BOTTOM_NODE, c.part[rcs].flip != 0), c.part[rcs].rot));
+		CHECK_NEAR_F("three-deep: rcs (sep's direct child) still glued to out, x",
+		             rcs_bottom_after.x, out_after.x, 1e-4f);
+		CHECK_NEAR_F("three-deep: rcs (sep's direct child) still glued to out, y",
+		             rcs_bottom_after.y, out_after.y, 1e-4f);
+
+		const vec2 rcs_top_after =
+			v2Add(c.part[rcs].offset,
+			      v2Rot(partNodePoint(rp, TOP_NODE, c.part[rcs].flip != 0), c.part[rcs].rot));
+		const vec2 rcs2_bottom_after =
+			v2Add(c.part[rcs2].offset,
+			      v2Rot(partNodePoint(rp2, BOTTOM_NODE, c.part[rcs2].flip != 0), c.part[rcs2].rot));
+		CHECK_NEAR_F("three-deep: the GRANDCHILD is still glued to rcs's top node, x",
+		             rcs2_bottom_after.x, rcs_top_after.x, 1e-4f);
+		CHECK_NEAR_F("three-deep: the GRANDCHILD is still glued to rcs's top node, y",
+		             rcs2_bottom_after.y, rcs_top_after.y, 1e-4f);
+	}
+
+	// ---- MIRROR NOW FLIPS WHAT IT MOVES ----------------------------------------------------
+	//
+	// Before P18 a mirrored side booster arrived on the far side of the rocket still drawn the
+	// way it had been drawn. Mirroring twice must still be the identity.
+	{
+		Craft c;
+		craftInit(&c, &s_table);
+		craftSetRoot(&c, "tank_small");
+		const int fin = craftAttach(&c, "fin_small", 0, "right", "root");
+
+		const float x0 = c.part[fin].offset.x;
+		CHECK_EQ_INT("mirror moves the fin", editorMirror(&c, fin), 1);
+		CHECK_NEAR_F("to the other side", c.part[fin].offset.x, -x0, 1e-4f);
+		CHECK_EQ_INT("and mirrors the part itself", c.part[fin].flip, 1);
+
+		CHECK_EQ_INT("mirror back", editorMirror(&c, fin), 1);
+		CHECK_NEAR_F("returns the position", c.part[fin].offset.x, x0, 1e-4f);
+		CHECK_EQ_INT("and the flip bit", c.part[fin].flip, 0);
+	}
+
+	// ---- DELETE: the drag-to-the-bin gesture ------------------------------------------------
+	{
+		Craft c;
+		buildChain(&c);   // 0 engine · 1 tank(par 0) · 2 decoupler(par 0)
+		                  // 3 decoupler(par 1) · 4 rcs(par 3)
+		const int part2 = c.part[2].part;   // remember what survives, by part id
+
+		CHECK_EQ_INT("deleting the tank takes its subtree with it", editorDelete(&c, 1), 3);
+		CHECK_EQ_INT("two parts are left", c.count, 2);
+		CHECK_EQ_INT("the engine is still slot 0", c.part[0].parent, -1);
+		CHECK_EQ_INT("the sibling decoupler compacted down into slot 1",
+		             c.part[1].part, part2);
+		CHECK_EQ_INT("and its parent index was remapped, not left at 0 by luck",
+		             c.part[1].parent, 0);
+
+		// THE INVARIANT the whole of sim/craft.c walks on. Asserted rather than trusted.
+		for (int i = 0; i < c.count; i++)
+			CHECK_TRUE("every parent is a lower index than its child",
+			           c.part[i].parent < i);
+
+		CHECK_EQ_INT("delete refuses an out-of-range slot", editorDelete(&c, 99), 0);
+		CHECK_EQ_INT("delete refuses a negative slot", editorDelete(&c, -1), 0);
+		CHECK_EQ_INT("delete refuses a NULL craft", editorDelete(NULL, 0), 0);
+	}
+
+	// ---- DELETE: a remap that a straight copy would get wrong -------------------------------
+	//
+	// Deleting slot 1 shifts everything above it down by one. If the parent indices were
+	// copied across unchanged, slot 4's parent would still read 3 and it would silently end
+	// up hanging off a different part. This is the case that goes red without the remap.
+	{
+		Craft c;
+		buildChain(&c);
+		const int rcs_id = c.part[4].part;
+
+		CHECK_EQ_INT("delete the sibling decoupler alone", editorDelete(&c, 2), 1);
+		CHECK_EQ_INT("four parts left", c.count, 4);
+		// Old 3 -> new 2, old 4 -> new 3.
+		CHECK_EQ_INT("the top decoupler is now slot 2", c.part[2].parent, 1);
+		CHECK_EQ_INT("the rcs block followed it down", c.part[3].part, rcs_id);
+		CHECK_EQ_INT("and still points at the decoupler that carries it",
+		             c.part[3].parent, 2);
+		for (int i = 0; i < c.count; i++)
+			CHECK_TRUE("parent still below child after a mid-craft delete",
+			           c.part[i].parent < i);
+	}
+
+	// ---- DELETE: the root ------------------------------------------------------------------
+	{
+		Craft c;
+		buildChain(&c);
+		CHECK_EQ_INT("deleting the root clears the whole craft", editorDelete(&c, 0), 5);
+		CHECK_EQ_INT("nothing is left", c.count, 0);
+	}
+	{
+		Craft c;
+		buildChain(&c);
+		const int island = editorPlaceFree(&c, "fin_small", v2(8.0f, 0.0f), 0.0f);
+		CHECK_TRUE("an island exists beside the tree", island > 0);
+		CHECK_EQ_INT("so deleting the root is refused", editorDelete(&c, 0), 0);
+		CHECK_EQ_INT("and nothing was removed", c.count, 6);
+
+		// Clear the island and the root goes, because now it really is everything.
+		CHECK_EQ_INT("the island deletes on its own", editorDelete(&c, island), 1);
+		CHECK_EQ_INT("now the root takes the rest", editorDelete(&c, 0), 5);
+		CHECK_EQ_INT("craft empty", c.count, 0);
+	}
 }

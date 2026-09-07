@@ -107,9 +107,20 @@ void test_part(void)
 				// medium and wide, extended the engine ladder with the Saker and
 				// the Condor, and finally shipped the nose cone part.h promised.
 				// Fourteen since P6's parachute and legs and P7's docking port
-				// arrived. Pinned to an exact count on purpose: a part that appears
+				// arrived. Thirty-one since P16 answered steve's part request of
+				// 2026-08-23 — a command pod, two more tanks, three more engines,
+				// two more nose cones, two fins, two separators, an adapter, a
+				// girder, a large chute, large legs and an RCS nozzle.
+				// Pinned to an exact count on purpose: a part that appears
 				// in this file without a test is a part nothing checks the numbers of.
-				CHECK_EQ_INT("it defines fourteen parts", t.count, 14);
+				//
+				// Forty-eight since P19 answered the parts half of steve's overnight
+				// brief of 2026-08-24: the 1 m tank ladder he asked for by name
+				// ("small, medium and large for that one meter"), three solid
+				// structural blocks at 1/2/4 m, two more command pods, two probe
+				// cores, the whole new ELECTRICAL rail — two batteries, two solar
+				// panels and an RTG — a drogue chute and a large docking port.
+				CHECK_EQ_INT("it defines forty-eight parts", t.count, 48);
 
 				const Part *tank = partFind(&t, "tank_small");
 				const Part *eng  = partFind(&t, "engine_small");
@@ -139,8 +150,11 @@ void test_part(void)
 				if (dec) {
 					// 4000 N s under a 4300 kg upper stage is 0.93 m/s of
 					// separation - the figure data/parts.txt reasons about.
-					CHECK_TRUE("the decoupler is filed under utility",
-					           strcmp(dec->category, "utility") == 0);
+					// P16 gave the master spec's seven categories their own rail
+					// entries, so the decoupler moved out of the utility drawer it
+					// was parked in and into the one named for what it does.
+					CHECK_TRUE("the decoupler is filed under separation",
+					           strcmp(dec->category, "separation") == 0);
 					CHECK_NEAR_F("the decoupler carries 4000 N s",
 					             dec->sep_impulse, 4000.0f, 0.001f);
 					CHECK_TRUE("the decoupler is a decoupler", partIsDecoupler(dec));
@@ -171,12 +185,19 @@ void test_part(void)
 					CHECK_TRUE("the tank is not an engine", !partIsEngine(tank));
 					CHECK_EQ_INT("the tank has no engine node", tank->engine_node, -1);
 					CHECK_EQ_INT("the tank's hull is a quad", tank->hull_count, 4);
-					CHECK_EQ_INT("the tank has two nodes", tank->node_count, 2);
+					// Four, not the two it had through P15: P16 added `left` and
+					// `right` at the flanks so radial parts — the fins and the
+					// radial separator — have something to snap to. Every node in
+					// the file used to sit on the centreline, which meant nothing
+					// could mount on a tank's side at all.
+					CHECK_EQ_INT("the tank has four nodes", tank->node_count, 4);
 					CHECK_NEAR_F("the tank's top node is at the top of the hull",
 					             tank->node[partNodeIndex(tank, "top")].pos.y,
 					             tank->height * 0.5f, 0.001f);
-					CHECK_TRUE("the tank is filed under tanks",
-					           strcmp(tank->category, "tanks") == 0);
+					// `tanks` was renamed to `fuel` in P16 — the parts did not move,
+					// the category took the word the master spec uses for it.
+					CHECK_TRUE("the tank is filed under fuel",
+					           strcmp(tank->category, "fuel") == 0);
 				}
 
 				if (half) {
@@ -185,8 +206,8 @@ void test_part(void)
 					// rest of the hull segments.
 					CHECK_TRUE("the half tank's label kept its space",
 					           strcmp(half->label, "Half Tank") == 0);
-					CHECK_TRUE("the half tank is filed under tanks",
-					           strcmp(half->category, "tanks") == 0);
+					CHECK_TRUE("the half tank is filed under fuel",
+					           strcmp(half->category, "fuel") == 0);
 					CHECK_NEAR_F("the half tank is 2.0 m wide",
 					             half->width, 2.0f, 0.001f);
 					CHECK_NEAR_F("the half tank is 2.0 m tall",
@@ -202,7 +223,7 @@ void test_part(void)
 					CHECK_TRUE("the half tank does not separate", !partIsDecoupler(half));
 					CHECK_EQ_INT("the half tank has no engine node", half->engine_node, -1);
 					CHECK_EQ_INT("the half tank's hull is a quad", half->hull_count, 4);
-					CHECK_EQ_INT("the half tank has two nodes", half->node_count, 2);
+					CHECK_EQ_INT("the half tank has four nodes", half->node_count, 4);
 					// 8 texels per metre (BRANDING.md), so both sides must be whole
 					// texels or tools/gen_atlas.py stops rather than rounding.
 					CHECK_NEAR_F("its width is whole texels",
@@ -217,8 +238,8 @@ void test_part(void)
 				// masses below are not four more magic numbers, they are the
 				// same two numbers divided out again.
 				if (tiny) {
-					CHECK_TRUE("the tiny tank is filed under tanks",
-					           strcmp(tiny->category, "tanks") == 0);
+					CHECK_TRUE("the tiny tank is filed under fuel",
+					           strcmp(tiny->category, "fuel") == 0);
 					CHECK_NEAR_F("the tiny tank is 2.0 m wide", tiny->width, 2.0f, 0.001f);
 					CHECK_NEAR_F("the tiny tank is 1.0 m tall", tiny->height, 1.0f, 0.001f);
 					CHECK_NEAR_F("the tiny tank is 100 kg dry", tiny->dry_mass, 100.0f, 0.001f);
@@ -230,7 +251,7 @@ void test_part(void)
 					CHECK_TRUE("the tiny tank is nothing else",
 					           !partIsEngine(tiny) && !partIsDecoupler(tiny));
 					CHECK_EQ_INT("the tiny tank's hull is a quad", tiny->hull_count, 4);
-					CHECK_EQ_INT("the tiny tank has two nodes", tiny->node_count, 2);
+					CHECK_EQ_INT("the tiny tank has four nodes", tiny->node_count, 4);
 					CHECK_NEAR_F("its width is whole texels",
 					             tiny->width * 8.0f, 16.0f, 0.0001f);
 					CHECK_NEAR_F("its height is whole texels",
@@ -238,8 +259,8 @@ void test_part(void)
 				}
 
 				if (med) {
-					CHECK_TRUE("the medium tank is filed under tanks",
-					           strcmp(med->category, "tanks") == 0);
+					CHECK_TRUE("the medium tank is filed under fuel",
+					           strcmp(med->category, "fuel") == 0);
 					CHECK_NEAR_F("the medium tank is 2.0 m wide", med->width, 2.0f, 0.001f);
 					CHECK_NEAR_F("the medium tank is 6.0 m tall", med->height, 6.0f, 0.001f);
 					CHECK_NEAR_F("the medium tank is 600 kg dry", med->dry_mass, 600.0f, 0.001f);
@@ -251,7 +272,7 @@ void test_part(void)
 					CHECK_TRUE("the medium tank is nothing else",
 					           !partIsEngine(med) && !partIsDecoupler(med));
 					CHECK_EQ_INT("the medium tank's hull is a quad", med->hull_count, 4);
-					CHECK_EQ_INT("the medium tank has two nodes", med->node_count, 2);
+					CHECK_EQ_INT("the medium tank has four nodes", med->node_count, 4);
 					CHECK_NEAR_F("its width is whole texels",
 					             med->width * 8.0f, 16.0f, 0.0001f);
 					CHECK_NEAR_F("its height is whole texels",
@@ -262,8 +283,8 @@ void test_part(void)
 					// The first break from the 2.0 m girth: twice the diameter at
 					// tank_small's height, so by the area law exactly twice both
 					// of its figures.
-					CHECK_TRUE("the wide tank is filed under tanks",
-					           strcmp(wide->category, "tanks") == 0);
+					CHECK_TRUE("the wide tank is filed under fuel",
+					           strcmp(wide->category, "fuel") == 0);
 					CHECK_NEAR_F("the wide tank is 4.0 m wide", wide->width, 4.0f, 0.001f);
 					CHECK_NEAR_F("the wide tank is 4.0 m tall", wide->height, 4.0f, 0.001f);
 					CHECK_NEAR_F("the wide tank is 800 kg dry", wide->dry_mass, 800.0f, 0.001f);
@@ -275,7 +296,13 @@ void test_part(void)
 					CHECK_TRUE("the wide tank is nothing else",
 					           !partIsEngine(wide) && !partIsDecoupler(wide));
 					CHECK_EQ_INT("the wide tank's hull is a quad", wide->hull_count, 4);
-					CHECK_EQ_INT("the wide tank has two nodes", wide->node_count, 2);
+					// Four like the rest of the family, but its flank nodes sit at
+					// +/-2.0 m rather than +/-1.0: the side node goes on the hull,
+					// and this is the only tank that broke the 2.0 m girth.
+					CHECK_EQ_INT("the wide tank has four nodes", wide->node_count, 4);
+					CHECK_NEAR_F("the wide tank's right node is on its flank",
+					             wide->node[partNodeIndex(wide, "right")].pos.x,
+					             wide->width * 0.5f, 0.001f);
 					CHECK_NEAR_F("its width is whole texels",
 					             wide->width * 8.0f, 32.0f, 0.0001f);
 					CHECK_NEAR_F("its height is whole texels",
@@ -286,8 +313,10 @@ void test_part(void)
 					// The cap. Inert by construction — no thrust, no fuel, no
 					// impulse, no nozzles — so every derived flag must read
 					// false, and the join it carries is the only live number.
-					CHECK_TRUE("the nose cone is filed under utility",
-					           strcmp(nose->category, "utility") == 0);
+					// P16 moved it to `aerodynamics`, alongside the two new cones
+					// and the two fins — it is drag furniture, not utility.
+					CHECK_TRUE("the nose cone is filed under aerodynamics",
+					           strcmp(nose->category, "aerodynamics") == 0);
 					CHECK_NEAR_F("the nose cone is 2.0 m wide", nose->width, 2.0f, 0.001f);
 					CHECK_NEAR_F("the nose cone is 2.0 m tall", nose->height, 2.0f, 0.001f);
 					CHECK_NEAR_F("the nose cone is 100 kg dry", nose->dry_mass, 100.0f, 0.001f);
@@ -307,8 +336,10 @@ void test_part(void)
 					// A label given in the file wins; the id is only the fallback.
 					CHECK_TRUE("the engine's label is not its id",
 					           strcmp(eng->label, "Kestrel") == 0);
-					CHECK_TRUE("the engine is filed under engines",
-					           strcmp(eng->category, "engines") == 0);
+					// `engines` was renamed to `propulsion` in P16, the master
+					// spec's word; the engines themselves did not move.
+					CHECK_TRUE("the engine is filed under propulsion",
+					           strcmp(eng->category, "propulsion") == 0);
 					CHECK_TRUE("the engine is an engine", partIsEngine(eng));
 					CHECK_TRUE("the engine carries no fuel of its own",
 					           !partIsTank(eng));
@@ -331,9 +362,9 @@ void test_part(void)
 				// scaling would make the mid strictly better in every column),
 				// and gimbal range falls as the nozzles get heavier to swing.
 				if (mid && big) {
-					CHECK_TRUE("both new engines are filed under engines",
-					           strcmp(mid->category, "engines") == 0 &&
-					           strcmp(big->category, "engines") == 0);
+					CHECK_TRUE("both new engines are filed under propulsion",
+					           strcmp(mid->category, "propulsion") == 0 &&
+					           strcmp(big->category, "propulsion") == 0);
 					CHECK_NEAR_F("the Saker is 180 kN in vacuum — exactly 1.5 Kestrels",
 					             mid->thrust_vac, 180000.0f, 0.1f);
 					CHECK_NEAR_F("the Condor is 300 kN in vacuum — exactly 2.5 Kestrels",
@@ -410,6 +441,390 @@ void test_part(void)
 					             rcs->width * 8.0f, 16.0f, 0.0001f);
 					CHECK_NEAR_F("its height is whole texels",
 					             rcs->height * 8.0f, 4.0f, 0.0001f);
+				}
+
+				// -----------------------------------------------------------
+				// P16. The seventeen parts steve asked for on 2026-08-23, and
+				// the one new capability that came with them. The count pin at
+				// the top of this block says a part with no test is a part
+				// nothing checks the numbers of — this is those numbers.
+				// -----------------------------------------------------------
+				const Part *pod    = partFind(&t, "command_pod");
+				const Part *large  = partFind(&t, "tank_large");
+				const Part *whalf  = partFind(&t, "tank_wide_half");
+				const Part *etiny  = partFind(&t, "engine_tiny");
+				const Part *ehuge  = partFind(&t, "engine_huge");
+				const Part *evac   = partFind(&t, "engine_vac");
+				const Part *nwide  = partFind(&t, "nose_cone_wide");
+				const Part *nlong  = partFind(&t, "nose_cone_long");
+				const Part *fins   = partFind(&t, "fin_small");
+				const Part *finl   = partFind(&t, "fin_large");
+				const Part *sepw   = partFind(&t, "separator_wide");
+				const Part *sepr   = partFind(&t, "separator_radial");
+				const Part *adapt  = partFind(&t, "adapter_wide");
+				const Part *gird   = partFind(&t, "girder");
+				const Part *chutel = partFind(&t, "parachute_large");
+				const Part *legsl  = partFind(&t, "legs_large");
+				const Part *rcsn   = partFind(&t, "rcs_nozzle");
+				CHECK_TRUE("every P16 part is in the table",
+				           pod && large && whalf && etiny && ehuge && evac &&
+				           nwide && nlong && fins && finl && sepw && sepr &&
+				           adapt && gird && chutel && legsl && rcsn);
+
+				if (pod) {
+					// The whole point of the pod. steve's rule, in his words:
+					// "rockets cannot launch unless they have a command pod".
+					// partIsCommand is the question; scene/editor.c is where the
+					// refusal lives.
+					CHECK_EQ_INT("the pod carries one crew", pod->crew, 1);
+					CHECK_TRUE("the pod can command", partIsCommand(pod));
+					CHECK_TRUE("the pod is filed under command",
+					           strcmp(pod->category, "command") == 0);
+					CHECK_TRUE("the pod is inert otherwise",
+					           !partIsEngine(pod) && !partIsTank(pod) &&
+					           !partIsDecoupler(pod) && !partIsRcs(pod));
+					CHECK_NEAR_F("the pod is 500 kg dry", pod->dry_mass, 500.0f, 0.001f);
+				}
+				// The control the flag needs: if EVERY part answered yes, or every
+				// part answered no, the launch gate would be untestable. These two
+				// are the parts a craft is otherwise made of.
+				if (tank)
+					CHECK_TRUE("a tank cannot command", !partIsCommand(tank));
+				if (eng)
+					CHECK_TRUE("an engine cannot command", !partIsCommand(eng));
+
+				// The tank law again — 50 kg of structure and 450 kg of fuel per
+				// square metre of drawn area — carried out to the two new sizes,
+				// so they are not two more magic numbers either.
+				if (large) {
+					CHECK_TRUE("the large tank is filed under fuel",
+					           strcmp(large->category, "fuel") == 0);
+					CHECK_NEAR_F("32 square metres is 1600 kg dry",
+					             large->dry_mass, 1600.0f, 0.001f);
+					CHECK_NEAR_F("...and 14400 kg of fuel",
+					             large->fuel_mass, 14400.0f, 0.001f);
+					CHECK_EQ_INT("it has flank nodes like the rest of the family",
+					             large->node_count, 4);
+				}
+				if (whalf) {
+					CHECK_NEAR_F("8 square metres is 400 kg dry",
+					             whalf->dry_mass, 400.0f, 0.001f);
+					CHECK_NEAR_F("...and 3600 kg of fuel",
+					             whalf->fuel_mass, 3600.0f, 0.001f);
+				}
+
+				// The engine ladder's two new ends and the vacuum bell. The vacuum
+				// engine is the one worth pinning: its sea-level isp is DELIBERATELY
+				// terrible, which is the only thing stopping it being a free upgrade.
+				if (etiny && ehuge && evac) {
+					CHECK_TRUE("all three are filed under propulsion",
+					           strcmp(etiny->category, "propulsion") == 0 &&
+					           strcmp(ehuge->category, "propulsion") == 0 &&
+					           strcmp(evac->category, "propulsion") == 0);
+					CHECK_NEAR_F("the Sparrow is 40 kN", etiny->thrust_vac, 40000.0f, 0.1f);
+					CHECK_NEAR_F("the Titan is 750 kN", ehuge->thrust_vac, 750000.0f, 0.1f);
+					// Against ALL FIVE other engines, not just one neighbour — a single
+					// comparison only proves "smaller than eng", which is compatible
+					// with the Sparrow secretly being the second-largest of the six.
+					CHECK_TRUE("the Sparrow is the smallest of the six",
+					           etiny->thrust_vac < eng->thrust_vac &&
+					           etiny->thrust_vac < mid->thrust_vac &&
+					           etiny->thrust_vac < big->thrust_vac &&
+					           etiny->thrust_vac < ehuge->thrust_vac &&
+					           etiny->thrust_vac < evac->thrust_vac);
+					CHECK_TRUE("the Titan is the largest of the six",
+					           ehuge->thrust_vac > eng->thrust_vac &&
+					           ehuge->thrust_vac > mid->thrust_vac &&
+					           ehuge->thrust_vac > big->thrust_vac &&
+					           ehuge->thrust_vac > etiny->thrust_vac &&
+					           ehuge->thrust_vac > evac->thrust_vac);
+					CHECK_TRUE("the Frontier is punished at sea level",
+					           evac->isp_sl < evac->isp_vac * 0.5f);
+					CHECK_TRUE("...and rewarded in vacuum",
+					           evac->isp_vac > eng->isp_vac);
+					CHECK_TRUE("all three fire downward",
+					           etiny->node[etiny->engine_node].pos.y < 0.0f &&
+					           ehuge->node[ehuge->engine_node].pos.y < 0.0f &&
+					           evac->node[evac->engine_node].pos.y < 0.0f);
+				}
+
+				// Fins. Drag is what makes them stabilising rather than decorative
+				// — Phase 3 applies drag at a cd-weighted centre of pressure, so a
+				// fin with the nose cone's drag would do nothing at all.
+				if (fins && finl && nose) {
+					CHECK_TRUE("both fins are filed under aerodynamics",
+					           strcmp(fins->category, "aerodynamics") == 0 &&
+					           strcmp(finl->category, "aerodynamics") == 0);
+					CHECK_TRUE("a fin drags harder than a nose cone",
+					           fins->cd > nose->cd);
+					CHECK_TRUE("the large fin drags harder than the small one",
+					           finl->cd > fins->cd);
+					CHECK_EQ_INT("a fin mounts by one node only", fins->node_count, 1);
+					CHECK_TRUE("that node is on its root edge",
+					           partNodeIndex(fins, "root") >= 0);
+					CHECK_EQ_INT("its hull is the triangle it is drawn as",
+					             fins->hull_count, 3);
+					CHECK_TRUE("a fin carries no fuel and no thrust",
+					           !partIsTank(fins) && !partIsEngine(fins));
+				}
+				if (nwide && nlong) {
+					CHECK_TRUE("both new cones are filed under aerodynamics",
+					           strcmp(nwide->category, "aerodynamics") == 0 &&
+					           strcmp(nlong->category, "aerodynamics") == 0);
+					CHECK_NEAR_F("the wide cone caps a 4 m stack",
+					             nwide->width, 4.0f, 0.001f);
+					CHECK_NEAR_F("the long cone is taller than it is wide",
+					             nlong->height - nlong->width, 2.0f, 0.001f);
+				}
+
+				// Separation. The wide separator has to shove twice the mass the
+				// small one does, so it carries twice the impulse.
+				if (sepw && sepr && dec) {
+					CHECK_TRUE("both are filed under separation",
+					           strcmp(sepw->category, "separation") == 0 &&
+					           strcmp(sepr->category, "separation") == 0);
+					CHECK_TRUE("both actually separate",
+					           partIsDecoupler(sepw) && partIsDecoupler(sepr));
+					CHECK_NEAR_F("the wide separator carries 8000 N s",
+					             sepw->sep_impulse, 8000.0f, 0.001f);
+					CHECK_TRUE("...which is twice the small one",
+					           sepw->sep_impulse > dec->sep_impulse * 1.99f);
+					CHECK_EQ_INT("the radial separator mounts sideways",
+					             sepr->node_count, 2);
+				}
+
+				// Structural. These two are the only parts in the file that carry
+				// no capability at all — the assertion is that they stay that way.
+				if (adapt && gird) {
+					CHECK_TRUE("both are filed under structural",
+					           strcmp(adapt->category, "structural") == 0 &&
+					           strcmp(gird->category, "structural") == 0);
+					CHECK_TRUE("the adapter does nothing but hold",
+					           !partIsTank(adapt) && !partIsEngine(adapt) &&
+					           !partIsDecoupler(adapt) && !partIsRcs(adapt) &&
+					           !partIsCommand(adapt));
+					CHECK_TRUE("the girder does nothing but hold",
+					           !partIsTank(gird) && !partIsEngine(gird) &&
+					           !partIsDecoupler(gird) && !partIsRcs(gird) &&
+					           !partIsCommand(gird));
+					CHECK_NEAR_F("the adapter is the 4 m to 2 m taper",
+					             adapt->width, 4.0f, 0.001f);
+					CHECK_EQ_INT("the girder mounts on all four sides",
+					             gird->node_count, 4);
+				}
+
+				// Utility's three new members. Each is pinned on its ONE capability
+				// number, which is also the flag that says what it is.
+				if (chutel && legsl && rcsn) {
+					CHECK_TRUE("the large chute is a chute", chutel->chute_area > 0.0f);
+					CHECK_NEAR_F("it is worth 400 square metres of canopy",
+					             chutel->chute_area, 400.0f, 0.001f);
+					CHECK_EQ_INT("a chute mounts by its bottom only",
+					             chutel->node_count, 1);
+					CHECK_TRUE("the large legs are legs", legsl->leg_reach > 0.0f);
+					CHECK_NEAR_F("they reach 1.4 m", legsl->leg_reach, 1.4f, 0.001f);
+					CHECK_TRUE("the RCS nozzle is an RCS part", partIsRcs(rcsn));
+					CHECK_NEAR_F("it is 250 N", rcsn->rcs_force, 250.0f, 0.001f);
+					// Asserted as the ratio itself, not merely "less than" — a
+					// less-than check would still pass at a tenth, or a thousandth,
+					// of the block's force, which is not what "a HALF" claims.
+					if (rcs) {
+						CHECK_NEAR_F("it is exactly HALF of the block's 500 N per nozzle",
+						             rcsn->rcs_force, rcs->rcs_force * 0.5f, 0.001f);
+					}
+				}
+
+				// -----------------------------------------------------------
+				// P19. The seventeen parts steve asked for on 2026-08-24, by
+				// the same rule as the P16 block above: the count pin at the
+				// top of this function says a part with no test is a part
+				// nothing checks the numbers of, so these are those numbers.
+				// -----------------------------------------------------------
+				const Part *tss   = partFind(&t, "tank_slim_small");
+				const Part *tsm   = partFind(&t, "tank_slim_med");
+				const Part *tsl   = partFind(&t, "tank_slim_large");
+				const Part *blk1  = partFind(&t, "block_one");
+				const Part *blk2  = partFind(&t, "block_two");
+				const Part *blk4  = partFind(&t, "block_four");
+				const Part *podS  = partFind(&t, "command_pod_small");
+				const Part *podL  = partFind(&t, "command_pod_large");
+				const Part *prb   = partFind(&t, "probe_core");
+				const Part *prbL  = partFind(&t, "probe_core_large");
+				const Part *batS  = partFind(&t, "battery_small");
+				const Part *batL  = partFind(&t, "battery_large");
+				const Part *sol   = partFind(&t, "solar_panel");
+				const Part *solL  = partFind(&t, "solar_panel_large");
+				const Part *rtg   = partFind(&t, "rtg");
+				const Part *drog  = partFind(&t, "parachute_drogue");
+				const Part *dockL = partFind(&t, "docking_port_large");
+				CHECK_TRUE("every P19 part is in the table",
+				           tss && tsm && tsl && blk1 && blk2 && blk4 && podS &&
+				           podL && prb && prbL && batS && batL && sol && solL &&
+				           rtg && drog && dockL);
+
+				// The 1 m ladder, which is the gap steve named: "if there's,
+				// like, a one meter width, make sure there's small, medium, and
+				// large for that one meter". Same tank law as every tank above
+				// — 50 kg of structure and 450 kg of fuel per square metre —
+				// so these are the same two numbers divided out again, not six
+				// new magic ones. 1 m wide at 1/2/3 m tall is 1/2/3 m².
+				if (tss && tsm && tsl) {
+					CHECK_TRUE("all three are filed under fuel",
+					           strcmp(tss->category, "fuel") == 0 &&
+					           strcmp(tsm->category, "fuel") == 0 &&
+					           strcmp(tsl->category, "fuel") == 0);
+					CHECK_TRUE("all three are 1 m wide",
+					           tss->width == 1.0f && tsm->width == 1.0f &&
+					           tsl->width == 1.0f);
+					CHECK_NEAR_F("1 square metre is 50 kg dry",
+					             tss->dry_mass, 50.0f, 0.001f);
+					CHECK_NEAR_F("...and 450 kg of fuel",
+					             tss->fuel_mass, 450.0f, 0.001f);
+					CHECK_NEAR_F("2 square metres is 100 kg dry",
+					             tsm->dry_mass, 100.0f, 0.001f);
+					CHECK_NEAR_F("...and 900 kg of fuel",
+					             tsm->fuel_mass, 900.0f, 0.001f);
+					CHECK_NEAR_F("3 square metres is 150 kg dry",
+					             tsl->dry_mass, 150.0f, 0.001f);
+					CHECK_NEAR_F("...and 1350 kg of fuel",
+					             tsl->fuel_mass, 1350.0f, 0.001f);
+					CHECK_TRUE("the ladder actually climbs",
+					           tss->fuel_mass < tsm->fuel_mass &&
+					           tsm->fuel_mass < tsl->fuel_mass);
+					CHECK_TRUE("all three are tanks and nothing else",
+					           partIsTank(tss) && partIsTank(tsm) &&
+					           partIsTank(tsl) && !partIsEngine(tsl) &&
+					           !partIsDecoupler(tsl));
+					CHECK_EQ_INT("and they carry the family's four nodes",
+					             tsl->node_count, 4);
+				}
+
+				// The structural blocks — "one little block, two block, four
+				// block", in his words. 30 kg per square metre, which is the
+				// same law the girder is priced on (60 kg at 1 x 2 m), so a
+				// 2 m block is 2/4/8 m² and 60/120/240 kg.
+				if (blk1 && blk2 && blk4) {
+					CHECK_TRUE("all three are filed under structural",
+					           strcmp(blk1->category, "structural") == 0 &&
+					           strcmp(blk2->category, "structural") == 0 &&
+					           strcmp(blk4->category, "structural") == 0);
+					CHECK_NEAR_F("2 square metres is 60 kg",
+					             blk1->dry_mass, 60.0f, 0.001f);
+					CHECK_NEAR_F("4 square metres is 120 kg",
+					             blk2->dry_mass, 120.0f, 0.001f);
+					CHECK_NEAR_F("8 square metres is 240 kg",
+					             blk4->dry_mass, 240.0f, 0.001f);
+					CHECK_TRUE("a block does nothing but hold",
+					           !partIsTank(blk2) && !partIsEngine(blk2) &&
+					           !partIsDecoupler(blk2) && !partIsRcs(blk2) &&
+					           !partIsCommand(blk2) && !partIsBattery(blk2));
+					CHECK_TRUE("and carries no fuel",
+					           blk4->fuel_mass == 0.0f);
+				}
+
+				// The pod variants. The load-bearing assertion is the crew
+				// count, because partIsCommand is what the launch gate reads:
+				// a variant that forgot `crew` would be a capsule that cannot
+				// fly, and it would LOOK completely fine in the browser.
+				if (podS && podL) {
+					CHECK_TRUE("both are filed under command",
+					           strcmp(podS->category, "command") == 0 &&
+					           strcmp(podL->category, "command") == 0);
+					CHECK_EQ_INT("the lander can carries one", podS->crew, 1);
+					CHECK_EQ_INT("the heavy capsule carries three", podL->crew, 3);
+					CHECK_TRUE("both can command",
+					           partIsCommand(podS) && partIsCommand(podL));
+					CHECK_TRUE("the heavy capsule is the heavier of the two",
+					           podL->dry_mass > podS->dry_mass);
+					CHECK_TRUE("neither is a tank or an engine",
+					           !partIsTank(podL) && !partIsEngine(podL));
+				}
+
+				// Probe cores — "satellite probe cores that can be unmanned".
+				// Two assertions matter: they command (so a craft can fly
+				// without a crew), and they are NOT crewed (so the EVA path
+				// and the pod art never see them as a capsule).
+				if (prb && prbL) {
+					CHECK_TRUE("both are filed under command",
+					           strcmp(prb->category, "command") == 0 &&
+					           strcmp(prbL->category, "command") == 0);
+					CHECK_TRUE("a probe core commands",
+					           partIsCommand(prb) && partIsProbe(prb));
+					CHECK_EQ_INT("but carries nobody", prb->crew, 0);
+					CHECK_TRUE("and it eats power to do it",
+					           partDrawsPower(prb) && prb->power_draw > 0.0f);
+					CHECK_TRUE("the large core draws more than the small one",
+					           prbL->power_draw > prb->power_draw);
+					// The control: a crewed pod is not a probe, or partIsProbe
+					// would be true of everything that can command and the
+					// distinction would be untestable.
+					CHECK_TRUE("a crewed pod is not a probe", !partIsProbe(podS));
+				}
+
+				// The ELECTRICAL rail. Units are stated once in sim/electric.h
+				// and are the thing to get wrong here: charge is JOULES, output
+				// and draw are WATTS. A battery in watts would run a probe core
+				// for a fraction of a second and look like a physics bug.
+				if (batS && batL && sol && solL && rtg) {
+					CHECK_TRUE("all five are filed under electrical",
+					           strcmp(batS->category, "electrical") == 0 &&
+					           strcmp(batL->category, "electrical") == 0 &&
+					           strcmp(sol->category, "electrical") == 0 &&
+					           strcmp(solL->category, "electrical") == 0 &&
+					           strcmp(rtg->category, "electrical") == 0);
+					CHECK_TRUE("the batteries store charge",
+					           partIsBattery(batS) && partIsBattery(batL));
+					CHECK_NEAR_F("the small cell is 150 kJ",
+					             batS->charge_max, 150000.0f, 1.0f);
+					CHECK_NEAR_F("the large cell is 900 kJ",
+					             batL->charge_max, 900000.0f, 1.0f);
+					CHECK_TRUE("a battery generates nothing on its own",
+					           partPeakOutput(batS) == 0.0f);
+					CHECK_TRUE("the panels generate",
+					           partIsSolar(sol) && partIsSolar(solL));
+					CHECK_NEAR_F("the small panel is 60 W",
+					             sol->solar_output, 60.0f, 0.001f);
+					CHECK_NEAR_F("the large panel is 140 W",
+					             solL->solar_output, 140.0f, 0.001f);
+					CHECK_TRUE("a panel stores nothing",
+					           !partIsBattery(sol) && !partIsBattery(solL));
+					CHECK_TRUE("the RTG generates too", partIsRtg(rtg));
+					CHECK_NEAR_F("at 40 W", rtg->rtg_output, 40.0f, 0.001f);
+					CHECK_TRUE("but not from sunlight", !partIsSolar(rtg));
+					CHECK_TRUE("the RTG is the heaviest watt in the game",
+					           rtg->dry_mass / rtg->rtg_output >
+					           solL->dry_mass / solL->solar_output);
+					// And the point of the whole family: an RTG can run a probe
+					// core outright. sim/electric.h's worked example is exactly
+					// this pair, so if this goes red that comment is a lie.
+					if (prb)
+						CHECK_TRUE("an RTG outruns a probe core's draw",
+						           rtg->rtg_output > prb->power_draw);
+				}
+
+				// The drogue, which is a SEPARATE canopy and not a smaller main
+				// — it exists to be deployed fast and high, so the assertion
+				// that matters is that it is much smaller than the mains.
+				if (drog && chutel) {
+					CHECK_TRUE("the drogue is a chute", drog->chute_area > 0.0f);
+					CHECK_NEAR_F("it is worth 40 square metres",
+					             drog->chute_area, 40.0f, 0.001f);
+					CHECK_TRUE("which is a fraction of the large main",
+					           drog->chute_area < chutel->chute_area * 0.2f);
+					CHECK_EQ_INT("and it mounts by its bottom only",
+					             drog->node_count, 1);
+				}
+
+				// The large docking port, checked against the small one so the
+				// family has a control: both dock, and the large one has the
+				// wider capture range that is the only reason to carry it.
+				if (dockL) {
+					const Part *dockS = partFind(&t, "docking_port");
+					CHECK_TRUE("the large port docks", dockL->dock_range > 0.0f);
+					CHECK_TRUE("with a wider capture range than the small one",
+					           dockS && dockL->dock_range > dockS->dock_range);
+					CHECK_TRUE("...and it is heavier for it",
+					           dockS && dockL->dry_mass > dockS->dry_mass);
 				}
 			}
 			free(text);
@@ -548,6 +963,38 @@ void test_part(void)
 		           P_HULL
 		           "end\n",
 		           7);
+
+		// A negative thrust would drag the rocket backward under its own engine, and it
+		// would do so QUIETLY: partIsEngine is `thrust_vac > 0.0f`, so a negative value
+		// fails that test the same way zero does, which means it also slips past the
+		// "thrust but no engine node" and "thrust but no isp" checks further down — those
+		// only fire when thrust_vac is POSITIVE. P_HEAD is lines 1-4, so thrust is line 5,
+		// the hull is 6, and `end` — where validation runs — is 7.
+		expectFail("negative thrust",
+		           P_HEAD
+		           "\tthrust -50000\n"
+		           P_HULL
+		           "end\n",
+		           7);
+
+		// The positive control: an ordinary positive thrust, with the isp and engine node
+		// it needs to be valid, still parses. Without this, "negative thrust is refused"
+		// could pass by refusing every part that so much as mentions thrust.
+		{
+			PartTable t;
+			PartParseError e;
+			CHECK_TRUE("a part with a positive thrust parses",
+			           parseText(&t, P_HEAD
+			                     "\tthrust 50000\n"
+			                     "\tisp 250 280\n"
+			                     "\tnode bottom 0 -0.5\n"
+			                     "\tengine bottom\n"
+			                     P_HULL
+			                     "end\n", &e));
+			if (t.count == 1)
+				CHECK_NEAR_F("...and keeps the newtons it was given",
+				             t.part[0].thrust_vac, 50000.0f, 0.001f);
+		}
 
 		// 5.3. Negative is the one value that reads as though a limit had been set
 		// while making partCanBreak false — i.e. it would produce an indestructible

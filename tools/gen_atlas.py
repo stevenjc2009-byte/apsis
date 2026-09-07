@@ -62,15 +62,38 @@ import zlib
 # #defines and source/gfx/atlas.c is what consumes them, so a disagreement is a compile
 # error there rather than a wrong-looking rocket here.
 # --------------------------------------------------------------------------------------
-ATLAS_W = 512
+ATLAS_W = 1024
 ATLAS_H = 256
 
 # The parts region is the middle strip: the left 128 px hold the Phase 1 spike's synthetic
-# cells (which must not change — their numbers are the H1 benchmark) and the right 256 px
-# hold the star tile.
+# cells (which must not change — their numbers are the H1 benchmark) and the star tile sits
+# to the right of it.
+#
+# PARTS_W WAS 128 AND THE PACKER RAN OUT. Fourteen sprites at 16 texels/metre needed 232 of
+# the 256 rows; Phase 16's part families (command pod, fins, structural, separators, extra
+# cones, extra tanks, a bigger and a smaller engine) want roughly another 60,000 texels
+# against the 3,000 that were left. 384 wide gave 98,304 texels, three times the old region.
+#
+# AND 384 IS NOW ALSO FULL (P18, 2026-08-24) — 87.5% of it, with steve's overnight brief
+# asking for the whole tank matrix (small/medium/large at every width), structural blocks,
+# command-pod variants, probe cores, batteries, solar panels, RTGs, docking ports, drogue
+# chutes and more engines still to come. So the region takes the last of the texture: the
+# star tile moves from x=512 to x=768 — into the 256-wide strip atlas.h deliberately
+# reserved for exactly this — and the parts strip grows into the space it left, 128..768.
+#
+# THE STAR TILE IS THE THING THAT HAD TO MOVE, not be shrunk or re-laid. It is 256x256 drawn
+# at 1:1 texel-to-pixel and that mapping is the one thing in this atlas that cannot absorb a
+# rescale (see atlas.h). Sliding it 256 texels right changes only its U, which every
+# consumer recomputes from ATLAS_W, and it lands texel-aligned at a power-of-two offset, so
+# the seam behaviour is bit-for-bit what it was.
+#
+# 640 x 256 is 163,840 texels. There is no more after this: the next parts family needs a
+# taller atlas, and ATLAS_H is the divisor in every V calculation in atlas.h, so that is a
+# real piece of work rather than a constant change. The packer says so out loud when it
+# fills.
 PARTS_X = 128
 PARTS_Y = 0
-PARTS_W = 128
+PARTS_W = 640
 PARTS_H = 256
 
 # BRANDING.md's original scale rule was 1 part-metre = 8 texels. The 2026-08-22 art
@@ -78,8 +101,14 @@ PARTS_H = 256
 # there was no room to paint bell flares, rim rings or weld seams at all. Every consumer
 # reads this value back out of the emitted manifest (atlasSpriteSize divides by it, the
 # host test asserts against it), so doubling the texels doubles the rectangles and leaves
-# every world-space size exactly what it was — logical part sizes never moved. BRANDING.md
-# still says 8; it is owed an update, and this comment is where the discrepancy lives.
+# every world-space size exactly what it was — logical part sizes never moved.
+#
+# 2026-09-07: this comment used to end "BRANDING.md still says 8; it is owed an update, and
+# this comment is where the discrepancy lives." BRANDING.md was updated at some point after
+# that was written and now correctly says 16 — but nobody came back here, so the note
+# outlived the discrepancy it described and started asserting a doc mismatch that did not
+# exist. The next person to read it would have gone off to "fix" a file that was already
+# right. Worth the line it costs: a stale comment about drift is itself drift.
 TEXELS_PER_METRE = 16
 
 # The PICA200 tiles textures in 8x8 blocks. Rounding the emitted blob up to that keeps the
@@ -104,6 +133,24 @@ PALETTE = {
     "HULL_SHADE": (0x8A, 0x92, 0x9E),   # Cylinder edge falloff
     "HULL_DARK":  (0x3A, 0x40, 0x49),   # Engine bells, greebles, nose cones
     "HAZARD":     (0xF0, 0xB4, 0x29),   # Decoupler stripes, warnings
+    # P16. The command pod's heat shield wants a warm brown, and BRANDING.md already has
+    # exactly one: Regolith, the Moon/Mercury/Mars terrain colour. Reused rather than
+    # invented, so this dict stays what its comment says it is — the table, verbatim.
+    "REGOLITH":   (0xC8, 0xB9, 0xA0),   # Moon / Mercury / Mars terrain
+    # P19. The electrical family needs two colours that are not metal, and BRANDING.md
+    # already has both, so nothing new was invented here either.
+    #
+    # SEA is the photovoltaic blue. A solar panel painted in the hull ramp is a silver
+    # rectangle, which at 16 x 32 texels is indistinguishable from a structural plate; the
+    # blue is the entire read. Reusing the Earth-sea blue rather than adding a sixteenth
+    # colour keeps the palette the fifteen the document promises.
+    #
+    # ORBIT is the charge indicator on a battery, and it is used here for the same reason
+    # BRANDING.md gives it to trajectory lines: it is the one colour in the palette that
+    # says "instrumentation" rather than "structure". Deliberately NOT hazard yellow — rule
+    # 3 spends that on things that separate or go wrong, and a charged battery is neither.
+    "SEA":        (0x2E, 0x5F, 0x8A),   # Earth sea
+    "ORBIT":      (0x3F, 0xD0, 0xC9),   # Trajectory lines, UI accents
 }
 
 
@@ -252,7 +299,7 @@ def nose_profile(mx, my, hw, hh, tip_ratio):
     return abs(mx) <= limit
 
 
-def ribbed_bell(mount_w, throat_w, exit_w, len_px, ribs):
+def ribbed_bell(mount_w, throat_w, exit_w, len_px, ribs, bright=0.0):
     """Build the painter for one engine's expansion bell, from the assembly's own
     geometry in texels: the widths the bell hangs between (mount plate, throat,
     exit) and its length in rows. The exit/throat ratio sets how much of the bell
@@ -267,8 +314,15 @@ def ribbed_bell(mount_w, throat_w, exit_w, len_px, ribs):
     """
     flare = float(throat_w) / float(exit_w)
     rings = max(1, min(3, len_px // 14))
-    bell_dark = PALETTE["HULL_DARK"]
-    bell_shade = PALETTE["HULL_SHADE"]
+    # P16. `bright` lifts BOTH ends of the bell's own ramp toward HULL_LIGHT before any
+    # shading happens, which is how one engine ends up made of pale metal while the rest
+    # stay dark steel. It exists for the vacuum engine: measured off the Spaceflight
+    # Simulator sprite sheet on 2026-08-23, the Frontier is the only bell in that game
+    # painted near-white (#E1E1E1 against the Hawk's #626262), and it is also the only one
+    # with no cooling ribs at all — brightness plus a bare surface plus the widest flare is
+    # the entire reason it reads as a different machine rather than a bigger one.
+    bell_dark = lerp_rgb(PALETTE["HULL_DARK"], PALETTE["HULL_LIGHT"], bright)
+    bell_shade = lerp_rgb(PALETTE["HULL_SHADE"], PALETTE["HULL_LIGHT"], bright)
 
     def paint(bx, t, hw_row):
         # Centre-line glow: the cone faces the viewer down its axis and falls into
@@ -303,11 +357,32 @@ def ribbed_bell(mount_w, throat_w, exit_w, len_px, ribs):
 # move. Bigger tiers spend a SMALLER share of their height on plate and machinery
 # and a bigger share on bell: the Condor is a longer-winded nozzle than the Kestrel,
 # not a scaled-up one, which is what "bigger engines" means on the reference sheet.
+#
+# P16 ADDS TWO MORE COLUMNS, because three tiers of the same silhouette is exactly the
+# complaint steve made ("different looking engines because they all look the same"). The
+# proportions alone only ever made a Condor a stretched Kestrel. What separates real
+# engines on the Spaceflight Simulator sheet, measured 2026-08-23, is PLUMBING and
+# SURFACE: the Hawk carries one turbopump offset to the right, the Titan carries a
+# symmetric twin pair, and the Frontier carries a bare, near-white bell with no cooling
+# ribs at all. So:
+#
+#   pumps   1 = one dome plus one offset hump (the Hawk's asymmetry)
+#           2 = one dome plus a mirrored PAIR of humps (the Titan's symmetry)
+#   bright  0..1 lift of the whole bell toward HULL_LIGHT, for the vacuum engine
+#
+# Rib counts now follow the measured sheet as well: ~9 on the Hawk, ~10-11 on the Titan,
+# 0 on the Frontier. The small tier keeps fewer than the sheet says only because a
+# 16-texel-wide bell cannot resolve nine grooves.
 ENGINE_TIERS = {
-    # sprite           mount   deck   throat  ribs
-    "engine_small": (0.12, 0.26, 0.09, 6),
-    "engine_mid":   (0.09, 0.20, 0.06, 8),
-    "engine_big":   (0.07, 0.16, 0.05, 10),
+    # sprite           mount   deck   throat  ribs  pumps  bright
+    "engine_tiny":  (0.16, 0.30, 0.10, 3,  1, 0.00),
+    "engine_small": (0.12, 0.26, 0.09, 9,  1, 0.00),
+    "engine_mid":   (0.09, 0.20, 0.06, 8,  2, 0.00),
+    "engine_big":   (0.07, 0.16, 0.05, 10, 2, 0.00),
+    "engine_huge":  (0.06, 0.14, 0.04, 11, 2, 0.00),
+    # The bell starts at 0.10 + 0.26 + 0.08 = 0.44, so it is the bottom 56% of the sprite
+    # — the measured Frontier proportion, and the longest bell of the six.
+    "engine_vac":   (0.10, 0.26, 0.08, 0,  1, 0.55),
 }
 
 
@@ -332,9 +407,16 @@ def read_parts(path):
             key = tok[0]
 
             if key == "part":
+                # P19 added battery/solar/rtg/probe. Every one of these mirrors a field
+                # source/sim/part.c already parses, and they are read here for exactly one
+                # reason: paint_sprite dispatches on physics fields, so a family this
+                # reader does not know falls through to the tank painter and a solar panel
+                # ships looking like a fuel drum. Defaulted to 0.0 like the rest — zero
+                # means "not one of those", which is the part-file convention throughout.
                 cur = {"id": tok[1], "sprite": None, "size": None,
                        "hull": [], "thrust": 0.0, "separate": 0.0, "rcs": 0.0,
-                       "chute": 0.0, "legs": 0.0, "dock": 0.0}
+                       "chute": 0.0, "legs": 0.0, "dock": 0.0, "crew": 0.0,
+                       "battery": 0.0, "solar": 0.0, "rtg": 0.0, "probe": 0.0}
                 continue
             if cur is None:
                 continue
@@ -368,6 +450,16 @@ def read_parts(path):
                 cur["legs"] = float(tok[1])
             elif key == "dock":
                 cur["dock"] = float(tok[1])
+            elif key == "crew":
+                cur["crew"] = float(tok[1])
+            elif key == "battery":
+                cur["battery"] = float(tok[1])
+            elif key == "solar":
+                cur["solar"] = float(tok[1])
+            elif key == "rtg":
+                cur["rtg"] = float(tok[1])
+            elif key == "probe":
+                cur["probe"] = float(tok[1])
             elif key == "hull":
                 vals = [float(v) for v in tok[1:]]
                 cur["hull"] = [(vals[i], vals[i + 1]) for i in range(0, len(vals), 2)]
@@ -473,6 +565,23 @@ def paint_sprite(part):
 
     DOCKING PORTS are concentric rings about the mid-height: outer capture ring,
     shoulder, inner ring, bright seal — with dark alignment ticks at the seal's ends.
+
+    SOLAR PANELS are the only non-metal part in the sheet: a dark frame around SEA-blue
+    cells with a four-texel joint grid and a deliberately shallow sheen, because a panel
+    is flat and the cylinder ramp would round it.
+
+    BATTERIES keep the cylinder ramp, gain heavy dark end rails and vertical cell
+    divisions, and carry one ORBIT charge stripe inset across the middle as a gauge.
+
+    RTGs are a dark central drum flanked by combs of horizontal COOLING FINS with a
+    transparent gap every third row. Fins are what makes one not-a-tank at a glance.
+
+    PROBE CORES are dark and squat — lit mounting collar, body ramped toward HULL_DARK,
+    one ORBIT sensor eye — against the capsule's dark and TAPERED.
+
+    STRUCTURAL BLOCKS are filled plate: machined dark edge, lit top bevel, four bolt
+    heads, and a mid seam once tall enough to need one. They are the deliberate opposite
+    of the girder's open lattice, so the STRUCTURAL rail is not four silver rectangles.
     """
     w, h = sprite_size_texels(part)
     hw = part["size"][0] * 0.5
@@ -484,9 +593,37 @@ def paint_sprite(part):
     is_dock = part["dock"] > 0.0
     is_chute = part["chute"] > 0.0
     is_leg = part["legs"] > 0.0
+    # P16. The pod is keyed off `crew` — the same rule every other family here follows,
+    # because crew IS the command flag (source/sim/part.h) and there is nothing else a
+    # crewed part could be.
+    is_pod = part["crew"] > 0.0
     # Keyed off the id for the same reason nose_cone's tip test always was: whether a
     # part is a cone is art intent, not sim data, and parts.txt is not the place for it.
-    is_nose = part["id"] == "nose_cone"
+    # The prefix, not equality, since P16 added nose_cone_wide and nose_cone_long.
+    is_nose = part["id"].startswith("nose_cone")
+    # Same rule, same reason: fin-ness and girder-ness are art, not simulation. A fin's
+    # cd is what the physics reads; nothing in sim/ asks whether a part is triangular.
+    is_fin = part["id"].startswith("fin_")
+    is_girder = part["id"] == "girder"
+
+    # P19 — the electrical family, plus the solid structural blocks.
+    #
+    # The three electrical ones key off physics fields, exactly like every family above:
+    # `solar`, `battery` and `rtg` ARE the flags (source/sim/part.h), and a part carrying
+    # one cannot be anything else. `is_probe` additionally excludes crew, because is_pod is
+    # tested first and a crewed part is a capsule no matter what else it does — that
+    # ordering is what stops a future manned command pod with an autopilot losing its
+    # capsule art.
+    #
+    # `is_block` keys off the id, like is_fin and is_girder, and for the same stated
+    # reason: whether a structural part is an open lattice or a solid plate is ART, and
+    # parts.txt has no field for it because the simulation does not care. The two must look
+    # different or the STRUCTURAL rail is four sprites of the same silver rectangle.
+    is_solar = part["solar"] > 0.0
+    is_battery = part["battery"] > 0.0
+    is_rtg = part["rtg"] > 0.0
+    is_probe = part["probe"] > 0.0 and part["crew"] <= 0.0
+    is_block = part["id"].startswith("block_")
 
     # Pulled once from PALETTE, the single source of truth, rather than each call site
     # spelling out a dict key.
@@ -552,7 +689,7 @@ def paint_sprite(part):
     # bell painter built from the widths the bell actually hangs between.
     # ----------------------------------------------------------------------------------
     if is_engine:
-        mount_f, deck_f, throat_f, ribs = ENGINE_TIERS.get(
+        mount_f, deck_f, throat_f, ribs, pumps, bright = ENGINE_TIERS.get(
             part["sprite"], ENGINE_TIERS["engine_mid"])
         mount_end = max(2, int(round(h * mount_f)))
         deck_end = max(mount_end + 2, int(round(h * (mount_f + deck_f))))
@@ -560,7 +697,7 @@ def paint_sprite(part):
                          int(round(h * (mount_f + deck_f + throat_f))))
         bell_len = h - throat_end
         bell = ribbed_bell(int(round(w * throat_ratio)), int(round(w * throat_ratio)),
-                           w, bell_len, ribs)
+                           w, bell_len, ribs, bright)
 
     px = bytearray(w * h * 4)
     for ty in range(h):
@@ -603,8 +740,17 @@ def paint_sprite(part):
                     cy = deck_top + deck_h * 0.38
                     ry = deck_h * 0.60
                     e_dome = (bx / 0.62) ** 2 + ((v - cy) / ry) ** 2
-                    e_pump = ((bx - 0.45) / 0.34) ** 2 + \
+                    # ONE pump offset right, or a MIRRORED PAIR. This is the cheapest
+                    # honest difference between two engines that share a silhouette,
+                    # and it is the one the reference sheet actually shows: the Hawk's
+                    # plumbing is lopsided, the Titan's is symmetric. Taking the NEAREST
+                    # of the pair (min of the two ellipse tests) draws both without a
+                    # second painting pass.
+                    e_pump = ((abs(bx) - 0.45) / 0.34) ** 2 + \
                              (((v - cy) - ry * 0.45) / (ry * 0.55)) ** 2
+                    if pumps < 2:
+                        e_pump = ((bx - 0.45) / 0.34) ** 2 + \
+                                 (((v - cy) - ry * 0.45) / (ry * 0.55)) ** 2
                     if e_pump < 1.0:
                         r, g, b = lerp_rgb(hull_dark, hull_shade, 0.42)
                         if e_pump < 0.45:
@@ -632,6 +778,38 @@ def paint_sprite(part):
                         r, g, b = hull_dark
                     if ty >= h - 2:
                         r, g, b = lerp_rgb((r, g, b), hull_light, 0.60)
+
+            elif is_girder:
+                # Structure only, like the leg: everything that is not a member goes
+                # FULLY TRANSPARENT even though the hull covers it. An X-braced bay —
+                # two verticals down the sides, a diagonal each way, a cap rail top and
+                # bottom — which is what a girder is and what a solid rectangle called
+                # one is not. The HULL stays the full rectangle, so the sprite remains a
+                # strict subset of what the part collides as.
+                d1 = seg_dist(tx + 0.5, ty + 0.5, 0.5, 0.5, w - 0.5, h - 0.5)
+                d2 = seg_dist(tx + 0.5, ty + 0.5, w - 0.5, 0.5, 0.5, h - 0.5)
+                rail = ty < 1 or ty >= h - 1
+                post = tx < 1 or tx >= w - 1
+                if not (d1 < 1.0 or d2 < 1.0 or rail or post):
+                    continue
+                if rail or post:
+                    r, g, b = lerp_rgb(hull_dark, hull_shade, 0.55)
+                else:
+                    r, g, b = hull_dark
+
+            elif is_fin:
+                # A flat plate seen edge-on-ish, not a cylinder: NO sheen band, because a
+                # band would round it and the whole read of a fin is that it is flat. One
+                # gentle span-wise gradient (lit at the root, falling toward the tip) with
+                # a dark LEADING edge, which is the hypotenuse the hull already describes
+                # and which pass one has already narrowed each row to. bx is row-local, so
+                # "within a texel of this row's outer end" tracks the sweep for free.
+                span = 1.0 - 0.45 * (1.0 - abs(u * 2.0 - 1.0))
+                r, g, b = scale_rgb(hull_mid, 0.72 + 0.28 * span)
+                if (tx - row_lo[ty]) < 1 or (row_hi[ty] - tx) < 1:
+                    r, g, b = lerp_rgb((r, g, b), hull_dark, 0.55)
+                if ty >= h - 2:
+                    r, g, b = lerp_rgb((r, g, b), hull_light, 0.25)
 
             elif is_leg:
                 # Structure only, and everything else goes FULLY TRANSPARENT even though
@@ -701,6 +879,32 @@ def paint_sprite(part):
                         if ty >= h - 2:
                             r, g, b = lerp_rgb(ramp, hull_light, 0.55)
 
+                elif is_pod:
+                    # THE ONE DARK, TAPERED PART among pale cylinders, and that contrast is
+                    # the entire reason it reads as "the crew ride in this" — measured off
+                    # the Spaceflight Simulator capsule on 2026-08-23, which has no window
+                    # at all and still reads as a capsule at 16 px. Three bands, top down:
+                    #
+                    #   * a thin BRIGHT collar where a chute or a port bolts on, which is
+                    #     also the only place the pod touches the hull palette;
+                    #   * the dark tapered body, still carrying the sheen band so it is a
+                    #     cone and not a cut-out, but ramped down hard toward HULL_DARK;
+                    #   * the ablative HEAT SHIELD across the base in Regolith, darkened
+                    #     to read as scorched rather than as sand, with its bottom rows
+                    #     lifted where the rim catches light.
+                    shield_top = 0.72
+                    collar = 2.0 / h
+                    if v < collar:
+                        r, g, b = lerp_rgb(ramp, hull_light, 0.75)
+                    elif v < shield_top:
+                        body = lerp_rgb(ramp, hull_dark, 0.72)
+                        r, g, b = scale_rgb(body, 0.88 + 0.24 * (1.0 - v))
+                    else:
+                        shield = lerp_rgb(PALETTE["REGOLITH"], hull_dark, 0.45)
+                        r, g, b = shield
+                        if ty >= h - 2:
+                            r, g, b = lerp_rgb(shield, PALETTE["REGOLITH"], 0.55)
+
                 elif is_dock:
                     # Ringed collar built symmetrically about the mid-height — outer
                     # capture ring, shoulder, inner ring, seal — with alignment ticks
@@ -718,6 +922,103 @@ def paint_sprite(part):
                         r, g, b = hull_dark
                     else:
                         r, g, b = hull_light
+
+                elif is_solar:
+                    # P19. A PANEL OF GLASS IN A FRAME, and the blue is the whole read:
+                    # painted in the hull ramp this is a silver rectangle, which at 32 x 16
+                    # texels is the same object as a structural plate. Dark frame one texel
+                    # all round, SEA-blue cells inside it, cell joints every four texels,
+                    # and a very shallow horizontal sheen — shallow because a panel is FLAT
+                    # and the strong three-band ramp the cylinders wear would round it,
+                    # which is the one thing the silhouette must not say.
+                    if tx < 1 or tx >= w - 1 or ty < 1 or ty >= h - 1:
+                        r, g, b = lerp_rgb(hull_dark, hull_shade, 0.50)
+                    else:
+                        cell = scale_rgb(PALETTE["SEA"],
+                                         0.82 + 0.40 * (1.0 - abs(u * 2.0 - 1.0)))
+                        r, g, b = cell
+                        if tx % 4 == 0 or ty % 4 == 0:
+                            r, g, b = lerp_rgb(cell, hull_dark, 0.45)
+
+                elif is_battery:
+                    # A CELL STACK, not a tank: same cylinder ramp underneath — it is still
+                    # a drum bolted into the stack — with heavy dark rails top and bottom,
+                    # vertical divisions marking the individual cells, and one ORBIT stripe
+                    # across the middle as the charge indicator. The stripe is inset from
+                    # both ends so it reads as a gauge window rather than as a paint band,
+                    # and it is the last thing written so it survives a cell division
+                    # landing under it.
+                    r, g, b = ramp
+                    if ty < 1 or ty >= h - 1:
+                        r, g, b = lerp_rgb(ramp, hull_dark, 0.65)
+                    elif tx % 5 == 2:
+                        r, g, b = lerp_rgb(ramp, hull_dark, 0.45)
+                    if ty == h // 2 and (w // 6) <= tx < w - (w // 6):
+                        r, g, b = PALETTE["ORBIT"]
+
+                elif is_rtg:
+                    # COOLING FINS, which is what makes a radioisotope generator instantly
+                    # not-a-tank. A dark central drum down the middle 60% carrying segment
+                    # joints, and to either side a comb of horizontal fins with a fully
+                    # TRANSPARENT gap every third row — the same trick the girder and the
+                    # leg use, and legal for the same reason: the sprite stays a strict
+                    # subset of the hull, so the art can never claim metal the part does not
+                    # collide with. Deliberately NOT alert red despite being the hottest
+                    # thing on the rocket; rule 3 spends that colour on failure, and an RTG
+                    # running normally is not a failure.
+                    if abs(u - 0.5) < 0.30:
+                        r, g, b = lerp_rgb(ramp, hull_dark, 0.55)
+                        if ty % 6 == 0:
+                            r, g, b = lerp_rgb(ramp, hull_dark, 0.85)
+                    else:
+                        if ty % 3 == 2:
+                            continue
+                        r, g, b = lerp_rgb(ramp, hull_shade, 0.35)
+                        if (tx - row_lo[ty]) < 1 or (row_hi[ty] - tx) < 1:
+                            r, g, b = lerp_rgb((r, g, b), hull_dark, 0.50)
+
+                elif is_probe:
+                    # AN INSTRUMENT DECK. Eight texels tall is too short for bands, so this
+                    # is three cues and no more: a lit mounting collar on the top row, a
+                    # body ramped hard toward HULL_DARK, and a single ORBIT sensor eye on
+                    # the centre line. Dark-and-squat is the read — the opposite of the
+                    # capsule directly above it in the rail, which is dark-and-TAPERED.
+                    #
+                    # is_pod is tested before this branch, and `crew <= 0` is in is_probe
+                    # as well: a part that is both crewed and computerised is a capsule,
+                    # and belt-and-braces here costs nothing and survives a re-order.
+                    r, g, b = lerp_rgb(ramp, hull_dark, 0.62)
+                    if ty < 1:
+                        r, g, b = lerp_rgb(ramp, hull_light, 0.55)
+                    elif ty >= h - 1:
+                        r, g, b = lerp_rgb(ramp, hull_dark, 0.85)
+                    elif 2 <= ty <= h - 3 and \
+                            abs((tx + 0.5) - w / 2.0) < max(1.5, w / 10.0):
+                        r, g, b = PALETTE["ORBIT"]
+
+                elif is_block:
+                    # SOLID BOLTED PLATE, which exists to be the thing the girder is not.
+                    # The girder is an open X-braced lattice with transparent bays; these
+                    # are filled plate with a dark machined edge, a lit top bevel and four
+                    # bolt heads set in from the corners. Without that contrast the
+                    # STRUCTURAL rail is four sprites of the same silver rectangle in four
+                    # different heights, and the player is picking by label alone.
+                    #
+                    # Tall blocks additionally get a mid seam, so a 4 m block reads as two
+                    # plates bolted together rather than as one implausibly long casting —
+                    # the same honesty rule the tank's weld bead follows, and gated on the
+                    # same kind of height threshold for the same reason.
+                    r, g, b = ramp
+                    if tx < 1 or tx >= w - 1 or ty < 1 or ty >= h - 1:
+                        r, g, b = lerp_rgb(ramp, hull_dark, 0.55)
+                    elif ty == 1:
+                        r, g, b = lerp_rgb(ramp, hull_light, 0.45)
+                    if h >= 32 and ty == h // 2:
+                        r, g, b = lerp_rgb(ramp, hull_dark, 0.50)
+                    bolt_in = 3
+                    if (tx == bolt_in or tx == w - 1 - bolt_in) and \
+                            (ty == bolt_in or ty == h - 1 - bolt_in):
+                        r, g, b = hull_dark
 
                 else:
                     # Tank, and nose_cone: cylinders finished with elliptical rim caps
@@ -762,12 +1063,15 @@ def pack(sprites):
     existing shelf it still fits, a new shelf below the rest when none does.
 
     History: this was a plain left-to-right walk over the id-sorted list, which fit the
-    128 x 256 parts region at 8 texels/metre. At 16 it needed 276 rows and overflowed —
-    and the region cannot grow, because tests/test_atlas_uv.c pins HOST_ATLAS_H 256 and
-    HOST_ATLAS_STAR_X 256, capping this strip at 128 wide forever. The single-shelf walk
-    also strands whole rows whenever a wide sprite cannot follow a narrow one onto an
-    otherwise empty shelf. First-fit over ALL open shelves keeps those gaps working;
-    these fourteen sprites land in 232 rows instead of not fitting at all.
+    128 x 256 parts region at 8 texels/metre. At 16 it needed 276 rows and overflowed.
+    The single-shelf walk also strands whole rows whenever a wide sprite cannot follow a
+    narrow one onto an otherwise empty shelf. First-fit over ALL open shelves keeps those
+    gaps working; those fourteen sprites landed in 232 rows instead of not fitting at all.
+
+    The region HAS since grown twice — 128 -> 384 (P16) -> 640 (P18), each time by taking
+    texture the star tile or the reserve strip was holding. An older version of this note
+    said it could never grow because the host test pinned the star tile's X; that was
+    backwards. The host mirror is a MIRROR, and moving the layout means moving it too.
 
     Still nowhere near tightest-possible packing, and still exactly reproducible, which
     is the property PLAN.md 4.2 actually demands: the order is a stable sort on

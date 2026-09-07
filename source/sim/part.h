@@ -82,9 +82,16 @@
 // why. Four, along the part's local +X, -X, +Y and -Y in that order.
 #define PART_RCS_NOZZLES 4
 
-// The table itself. 32 parts is far more than Phases 4-6 will define and the whole
-// table is ~14 KB of .bss, which is nothing against 64 MB.
-#define PART_TABLE_MAX 32
+// The table itself. It was 32, which was "far more than Phases 4-6 will define" and was
+// then thirty-one thirty-seconds full the moment P16 added the command, aerodynamics,
+// separation and structural families. 48 was the next ceiling and P18 filled it too:
+// steve asked for a full tank matrix (three lengths at every diameter), structural
+// blocks, pod variants, probe cores, an electrical family and drogue chutes.
+//
+// 96 costs about 21 KB of .bss against 64 MB of app RAM. The point of a ceiling is to be
+// a ceiling rather than a fit, and this is the third time that has had to be relearned,
+// so it is now set at roughly twice what the game has rather than a little above it.
+#define PART_TABLE_MAX 96
 
 typedef struct {
 	char name[PART_ID_MAX];
@@ -180,6 +187,64 @@ typedef struct {
 	// module allows and the other refuses.
 	float dock_range;
 
+	// P16. HOW MANY PEOPLE (or, at zero crew, how many autopilots) this part can command
+	// the rocket with, and 0 for a part that cannot command anything. This IS the command
+	// flag, the same rule every capability above follows: one number that both says what
+	// the part is and says how much of it there is.
+	//
+	// It is an INT and not a float, unlike every other capability here, because it counts
+	// discrete people. Nothing in the simulator reads the magnitude yet — the editor's
+	// launch gate (scene/editor.c) only asks whether the craft has ANY — but a crew figure
+	// that could arrive as 2.5 would be a lie the day a life-support or a science system
+	// wants to divide by it.
+	int crew;
+
+	// P18. HOW MANY AUTOPILOT CORES this part carries, and 0 for a part that has none. The
+	// second half of the command flag, and its own number rather than a redefinition of
+	// `crew`, because the sentence above — "or, at zero crew, how many autopilots" — was
+	// written when nothing could be flown unmanned and is now wrong. steve asked for
+	// "satellite probe cores that can be unmanned", which is precisely a part that commands
+	// the rocket while carrying nobody, so the two have to be countable separately: a life
+	// support system divides by crew, and a signal-delay or a power budget divides by this.
+	//
+	// An INT for the same reason `crew` is one. Zero is the default, so every part written
+	// before P18 is exactly as commandable as it was.
+	int probe;
+
+	// P18. THE ELECTRICAL FAMILY. Four numbers, each of them simultaneously the flag and
+	// the magnitude, exactly as every capability above is — see the note on `kind` at the
+	// top of this file. Joules and watts, because the units rule here is SI with no
+	// conversion anywhere and a kilowatt-hour is a conversion factor waiting to be wrong.
+	//
+	// A battery's STORE, in joules. 0 for a part that stores nothing. Every part with a
+	// store contributes to one pooled figure per welded group, the same way tanks pool
+	// fuel per group in sim/fuel.h — a per-part charge would need a distribution rule, and
+	// wire routing is not a feature anyone asked for.
+	float charge_max;
+
+	// A solar panel's OUTPUT IN WATTS at full, unoccluded sunlight at Earth's distance from
+	// the sun. 0 for a part that is not a panel. It is scaled at runtime by the inverse
+	// square of the craft's actual distance and by whether the primary body is between the
+	// craft and the sun — sim/daynight.h already answers both questions for the terrain
+	// shading, so the panel asks the same function rather than growing its own sun model.
+	float solar_output;
+
+	// An RTG's OUTPUT IN WATTS, constant, forever. 0 for a part that is not one. Separate
+	// from `solar_output` and not a shared "generates" number with a flag beside it: the
+	// whole point of an RTG is that it does NOT care about the sun, and the difference
+	// between the two parts is exactly the difference between the two fields. Real decay is
+	// deliberately not modelled — a half-life of 87 years against a flight measured in days
+	// would be a number that never changes, dressed up as a system.
+	float rtg_output;
+
+	// WATTS this part consumes while it is doing its job, and 0 for a part that costs
+	// nothing to run. A probe core draws continuously; an RCS block and a reaction system
+	// draw while firing. The distinction between "always" and "while active" is NOT stored
+	// here — it follows from what the part is, and sim/electric.h holds that rule, because
+	// a per-part duty-cycle field would be a second source of truth for something the
+	// capability numbers already say.
+	float power_draw;
+
 	// Collision polygon, part-local metres, COUNTER-CLOCKWISE and CONVEX. Both are
 	// checked at parse time rather than trusted — see the note on PART_HULL_MAX.
 	vec2 hull[PART_HULL_MAX];
@@ -251,6 +316,65 @@ static inline bool partIsLeg(const Part *p)   { return p->leg_reach  > 0.0f; }
 // undock belongs to the decoupler chain the pair was built with.
 static inline bool partIsDockingPort(const Part *p) { return p->dock_range > 0.0f; }
 
+// P16. Whether this part can fly the rocket. steve's rule, stated in his own words on
+// 2026-08-23: "rockets cannot launch unless they have a command pod". The refusal itself
+// lives in scene/editor.c, where the LAUNCH button is; this predicate is only the question.
+//
+// P18 widened it to include probe cores, because he then asked for "satellite probe cores
+// that can be unmanned" and a core that cannot satisfy the launch gate is a core that
+// cannot launch a satellite. The gate is still "something aboard can fly this"; what
+// changed is that a machine now counts as something.
+static inline bool partIsCommand(const Part *p) { return p->crew > 0 || p->probe > 0; }
+
+// P18. The two halves of the above, for the callers that need to tell them apart — a
+// crewed pod is the one that can carry the EVA astronaut out of it, and a probe core is
+// the one that dies when the batteries run flat.
+static inline bool partIsCrewed(const Part *p) { return p->crew  > 0; }
+static inline bool partIsProbe(const Part *p)  { return p->probe > 0; }
+
+// P18. The electrical family, derived from their numbers like every other predicate here.
+// A part can be more than one — a probe core with a small internal battery is a battery
+// AND a consumer AND a command part, and nothing in this file minds.
+static inline bool partIsBattery(const Part *p)  { return p->charge_max   > 0.0f; }
+static inline bool partIsSolar(const Part *p)    { return p->solar_output > 0.0f; }
+static inline bool partIsRtg(const Part *p)      { return p->rtg_output   > 0.0f; }
+static inline bool partDrawsPower(const Part *p) { return p->power_draw   > 0.0f; }
+
+// Total watts this part generates when it is in full sunlight. The one number a generator
+// audit wants, so that no caller has to remember that there are two kinds of generator.
+static inline float partPeakOutput(const Part *p) { return p->solar_output + p->rtg_output; }
+
 // Fully-fuelled mass, kg. The number the solver wants; kept here so no caller has to
 // remember that `mass` in the data file is the DRY mass.
 static inline float partWetMass(const Part *p) { return p->dry_mass + p->fuel_mass; }
+
+// P18. THE MIRRORED PART. steve, 2026-08-24: *"add a flip button. So say you take out one
+// of, like, the aerodynamic small fins, you can click on it and click the little flip
+// button, and it'll flip the part. So you can put on the other side of the rocket."*
+//
+// A flip is a reflection about the part's OWN local Y axis: x negates, y does not. It is
+// stored as one field on the craft slot (CraftPart.flip, sim/craft.h) and never on the Part
+// itself, because the same fin is flipped on one side of a rocket and not on the other — it
+// is a property of where a part was placed, not of what the part is.
+//
+// THE WINDING IS THE WHOLE TRAP. Negating x turns a counter-clockwise polygon CLOCKWISE, and
+// b2PolygonShape::Set does not reject a clockwise hull — it builds one with its normals
+// pointing inward, which is a fin everything falls straight through. Walking the vertices
+// backwards while negating restores counter-clockwise. That is why this is one shared
+// function rather than fourteen open-coded negations at the fourteen sites that read a hull.
+static inline vec2 partHullPoint(const Part *p, int k, bool flip)
+{
+	if (!flip)
+		return p->hull[k];
+	const vec2 v = p->hull[p->hull_count - 1 - k];
+	return v2(-v.x, v.y);
+}
+
+// An attach node's position under the same reflection. A node has no winding to preserve, so
+// this really is only the negation — it is a function anyway so that no caller has to
+// remember which of the two needs the reversal and which does not.
+static inline vec2 partNodePoint(const Part *p, int k, bool flip)
+{
+	const vec2 v = p->node[k].pos;
+	return flip ? v2(-v.x, v.y) : v;
+}

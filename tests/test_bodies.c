@@ -55,7 +55,11 @@ void test_bodies(void)
 	// 1. The table itself.
 	// -------------------------------------------------------------------------------
 	{
-		CHECK_EQ_INT("the table has the eight bodies PLAN.md names", BODIES_COUNT, 8);
+		// Ten since P5, not the eight PLAN.md:19-20 scoped: steve reversed "no Jupiter at
+		// launch" and the table gained BODY_JUPITER and BODY_SATURN. The literal stays a
+		// literal on purpose — writing BODIES_COUNT on both sides would make this line
+		// agree with any table, and its whole job is to notice that the table changed.
+		CHECK_EQ_INT("the table has the ten bodies the game ships", BODIES_COUNT, 10);
 		CHECK_TRUE("the system fits in a System", BODIES_COUNT <= SYSTEM_MAX_BODIES);
 
 		CHECK_TRUE("out-of-range indices return NULL",
@@ -90,6 +94,45 @@ void test_bodies(void)
 				if (bodiesGet(i)->seed == bodiesGet(j)->seed)
 					seeds_distinct = 0;
 		CHECK_TRUE("no two bodies share a terrain seed", seeds_distinct);
+	}
+
+	// -------------------------------------------------------------------------------
+	// 1b. bodiesTable() itself — P24, wave 7.
+	//
+	// Everything above and below reads the system through bodiesGet, which never
+	// exercises bodiesTable directly. The two are documented (bodies.h:165, 168) as
+	// the SAME array, one raw and one bounds-checked, and that claim is worth checking
+	// on its own: a caller that took bodiesTable() once (every real consumer does,
+	// since the header calls it "the table") would be silently reading a stale copy
+	// the moment bodiesGet's storage diverged from it.
+	// -------------------------------------------------------------------------------
+	{
+		const BodyDef *table = bodiesTable();
+		CHECK_TRUE("bodiesTable returns something", table != NULL);
+
+		// A static const array, not a fresh copy assembled per call — two calls must
+		// hand back the identical base address.
+		CHECK_TRUE("bodiesTable returns the same base pointer on a second call",
+		           bodiesTable() == table);
+
+		// bodiesGet is a bounds-checked accessor INTO this table, not a second store —
+		// so every in-range index must resolve to the SAME ADDRESS, not merely to a
+		// struct with equal field values (which a copy would also produce).
+		int same_addr = 1;
+		for (int i = 0; i < BODIES_COUNT; i++)
+			if (&table[i] != bodiesGet(i))
+				same_addr = 0;
+		CHECK_TRUE("bodiesGet(i) always points INTO bodiesTable(), never a copy of it",
+		           same_addr);
+
+		// And the raw table agrees with what bodiesGet already claimed in section 1:
+		// row 0 is the rootless Sun, and Mercury's row names it as parent — checked
+		// through the OTHER accessor so a table that silently reordered itself under
+		// bodiesGet could not hide from bodiesTable.
+		CHECK_TRUE("the raw table's first row is the rootless Sun",
+		           table[BODY_SUN].parent < 0);
+		CHECK_TRUE("...and Mercury's row names the Sun as its parent",
+		           table[BODY_MERCURY].parent == BODY_SUN);
 	}
 
 	// -------------------------------------------------------------------------------
@@ -159,8 +202,18 @@ void test_bodies(void)
 	// 4. The radii are the real ones over 20, and in the real order.
 	// -------------------------------------------------------------------------------
 	{
+		// The eight rocky rows are VOLUMETRIC MEAN radii, which is the figure a body with
+		// a surface is quoted by. The two giants cannot use that convention because they
+		// have no surface to mean: their radius is the NASA fact sheets' EQUATORIAL
+		// RADIUS AT THE 1-BAR LEVEL, which is the reference every other number about a
+		// giant — including its 24.79 / 10.44 m/s^2 surface gravity — is quoted against,
+		// and it is what bodies.c sets kill_radius to. Pairing the 1-bar radius with the
+		// 1-bar gravity is what makes mu come out at the real 1.26687e17 for Jupiter;
+		// pairing it with the volumetric mean would not, and the round-trip check above
+		// would catch that. So this is one rule with a stated exception, not two rules.
 		const double real_km[BODIES_COUNT] = {
-			695700.0, 2439.7, 6051.8, 6371.0, 1737.4, 3389.5, 11.267, 6.2
+			695700.0, 2439.7, 6051.8, 6371.0, 1737.4, 3389.5, 11.267, 6.2,
+			71492.0, 60268.0
 		};
 		int all_scaled = 1;
 		for (int i = 0; i < BODIES_COUNT; i++) {
@@ -303,9 +356,46 @@ void test_bodies(void)
 		CHECK_NEAR_D("Mars's year likewise",                       marsyr, 686.98 / sqrt20, 0.10);
 		CHECK_NEAR_D("and Phobos still goes round in under 2 hours of game time",
 		             phobos, 7.653 / sqrt20, 0.02);
+
+		// P5. The two giants get the same almanac treatment, and they are the rows where
+		// it earns its keep: a semi-major axis is the one field here nobody can eyeball,
+		// and the fact sheets print TWO numbers that both look like one. Saturn's entry
+		// uses 1,426,666,000 km (the J2000 semi-major axis) and NOT the 1,433,530,000 km
+		// printed beside it as "mean orbital distance" — the time-averaged radius, which
+		// is larger for an eccentric orbit. Putting the mean distance in `a` would give
+		// Saturn a 10,833-day year against the real 10,759: 0.7%, invisible by eye and
+		// fatal to a transfer window. This check is what tells the two apart, so its
+		// tolerance is deliberately tighter than the 0.7% the mistake would cost.
+		const double jovyr = DAYS(orbitPeriod(&sys.bodies[BODY_JUPITER].orbit));
+		const double satyr = DAYS(orbitPeriod(&sys.bodies[BODY_SATURN].orbit));
+		// JUPITER IS THE MOON'S PROBLEM AGAIN, for the other reason. Its observed 4332.589
+		// days is a TWO-BODY period: the real Jupiter and the Sun both orbit their common
+		// barycentre, so the almanac figure is set by G(M_sun + M_jupiter). Patched conics
+		// have no barycentre — a planet orbits a fixed Sun — so the game can only use
+		// G*M_sun, and a smaller mu means a longer year. Jupiter is 1/1047 of a solar mass,
+		// which lengthens it by half of that, 0.048%, and the observed figure is also not a
+		// pure Keplerian period to begin with. Kepler's third law run forward from the same
+		// semi-major axis gives 4336.6 days, and 4336.6/sqrt(20) = 969.7 is what this table
+		// produces, 1.1 days off the naive target below. That is the mass term, not a typo:
+		// the SAME arithmetic on Saturn (1/3498 of a solar mass) lands within 0.6 days,
+		// which is the control. Tolerance admits the mass term and nothing larger — the
+		// mean-distance-instead-of-semi-major-axis mistake Saturn's row warns about would
+		// be 74 days out here, sixty times this.
+		CHECK_NEAR_D("Jupiter's year is the real one over sqrt(20), to within the "
+		             "barycentre term patched conics cannot represent",
+		             jovyr,  4332.589 / sqrt20, 1.5);
+		CHECK_NEAR_D("Saturn's year is the real one over sqrt(20)",  satyr, 10759.22  / sqrt20, 2.0);
+
 		TEST_LOG("      (game year %.1f days, month %.2f days, Mercury %.1f days, "
-		         "Mars %.1f days, Phobos %.2f hours)\n",
-		         year, month, mercyr, marsyr, phobos);
+		         "Mars %.1f days, Phobos %.2f hours, Jupiter %.0f days, Saturn %.0f days)\n",
+		         year, month, mercyr, marsyr, phobos, jovyr, satyr);
+
+		// And they are outside everything else, in the right order. A giant that landed
+		// inside Mars would still pass every period check above — the elements would just
+		// be self-consistently wrong — so the ordering is checked separately.
+		CHECK_TRUE("both giants orbit outside Mars, Saturn outside Jupiter",
+		           bodiesGet(BODY_JUPITER)->a > bodiesGet(BODY_MARS)->a &&
+		           bodiesGet(BODY_SATURN)->a > bodiesGet(BODY_JUPITER)->a);
 
 		// Orbital SPEED divides by sqrt(20) too, which is what makes a launch a minute
 		// of burning rather than eight. Checked at a 60 km circular orbit — just clear
@@ -512,5 +602,94 @@ void test_bodies(void)
 				sane = 0;
 		}
 		CHECK_TRUE("no body's terrain digs through its own centre", sane);
+	}
+
+	// ---- P18: THE SYSTEM IS BUILT AT THE TIME IT IS ASKED FOR -------------------------------
+	//
+	// bodiesBuild takes a time and stamps every body with it, but used to place them all at the
+	// epoch regardless — so loading a save rebuilt the solar system back at time zero while
+	// telling the rest of the game it was at time t. Every planet, and every SOI the player's
+	// saved trajectory was drawn against, moved.
+	{
+		System s0, s1;
+		CHECK_EQ_INT("the system builds at t = 0", bodiesBuild(&s0, 0.0), BODIES_COUNT);
+
+		// A quarter of Earth's year at this scale. Long enough that a body which ignored `t`
+		// would be visibly in the wrong place, short enough to stay well inside one orbit.
+		const BodyDef *earth_def = NULL;
+		int earth_idx = -1;
+		for (int i = 0; i < BODIES_COUNT; i++) {
+			if (strcmp(bodiesGet(i)->name, "Earth") == 0) {
+				earth_def = bodiesGet(i);
+				earth_idx = i;
+				break;
+			}
+		}
+		CHECK_TRUE("Earth is in the table", earth_def != NULL && earth_idx >= 0);
+		if (!earth_def)
+			return;
+
+		const Orbit eo = {
+			.mu   = bodyMu(bodiesGet(earth_def->parent)),
+			.a    = earth_def->a,
+			.e    = earth_def->e,
+			.argp = earth_def->argp,
+			.t0   = 0.0,
+			.dir  = 1,
+		};
+		const double year    = 2.0 * M_PI / orbitMeanMotion(&eo);
+		const double quarter = year * 0.25;
+
+		CHECK_EQ_INT("and again a quarter of a year later",
+		             bodiesBuild(&s1, quarter), BODIES_COUNT);
+
+		// A Body stores its ORBIT, not a position, so the state is asked for at the time
+		// each system claims to be at. That is exactly the comparison the bug broke: both
+		// systems answered with the epoch position, one of them while insisting it was a
+		// quarter of a year later.
+		wvec2 p0, v0, p1, v1;
+		systemBodyState(&s0, earth_idx, 0.0,     &p0, &v0);
+		systemBodyState(&s1, earth_idx, quarter, &p1, &v1);
+		const double moved = wvLen(wvSub(p1, p0));
+		const double r0    = wvLen(p0);
+
+		// A quarter turn moves a near-circular orbit by about sqrt(2) radii. Anything under
+		// one radius means the body did not advance at all, which is exactly the bug.
+		CHECK_TRUE("Earth actually moved", moved > r0);
+		TEST_LOG("      (Earth moved %.3f radii over a quarter year)\n", moved / r0);
+
+		// And it moved to the RIGHT place, not just somewhere. Advancing the same elements by
+		// hand is the independent answer; the two must agree to floating-point noise.
+		const double M  = earth_def->m0 + orbitMeanMotion(&eo) * quarter;
+		const double E  = orbitSolveKepler(M, earth_def->e);
+		const double nu = orbitTrueFromEccentric(E, earth_def->e);
+		wvec2 want_r, want_v;
+		orbitStateAtTrue(&eo, nu, &want_r, &want_v);
+		CHECK_TRUE("and to the position its own elements predict",
+		           wvLen(wvSub(p1, want_r)) < wvLen(want_r) * 1e-6);
+
+		// A moon must advance about its PARENT, not just be carried along with it. Checked in
+		// the parent's frame so Earth's own motion cannot make this pass on its own.
+		int moon_idx = -1;
+		for (int i = 0; i < BODIES_COUNT; i++)
+			if (strcmp(bodiesGet(i)->name, "Moon") == 0)
+				moon_idx = i;
+		CHECK_TRUE("the Moon is in the table", moon_idx >= 0);
+		if (moon_idx >= 0) {
+			wvec2 m0r, m0v, m1r, m1v;
+			systemRelativeState(&s0, moon_idx, earth_idx, 0.0,     &m0r, &m0v);
+			systemRelativeState(&s1, moon_idx, earth_idx, quarter, &m1r, &m1v);
+			CHECK_TRUE("the Moon advanced around Earth as well",
+			           wvLen(wvSub(m1r, m0r)) > wvLen(m0r) * 0.1);
+		}
+
+		// THE CONTROL. Building twice at the same time must give the same system, or the
+		// check above would pass on nothing better than noise.
+		System again;
+		bodiesBuild(&again, quarter);
+		wvec2 ar, av;
+		systemBodyState(&again, earth_idx, quarter, &ar, &av);
+		CHECK_TRUE("building at the same time twice gives the same positions",
+		           wvLen(wvSub(ar, p1)) == 0.0);
 	}
 }

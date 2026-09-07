@@ -45,6 +45,22 @@ int trajDrawBuild(const wvec2 *pts, int count, const Camera *cam,
 	float prevA = style->a_head;
 
 	for (int i = 1; i < count; i++) {
+		// P24, wave 7 — skip a non-finite sample before it ever becomes a vertex,
+		// the same way trajMarkerBuild's isfinite(m->ap_r) (line 186) skips a bad
+		// marker rather than drawing one. sim/trajectory.c's trajSegmentVisible now
+		// fails CLOSED on a non-finite endpoint, so a NaN point could no longer put
+		// a NaN vertex in the shared buffer even without this check — every segment
+		// touching it is already rejected there. But that guard only stops the two
+		// segments the bad point directly touches; leaving `prev` set to a NaN
+		// projection would keep failing the NEXT segment too, once `prev = cur`
+		// runs at the bottom of the (i-1)-th iteration's not-visible branch,
+		// widening a one-sample glitch into a two-segment gap in the drawn line for
+		// no reason. Skipping the point here — never projecting it, never letting it
+		// become `prev` — narrows the gap back to exactly the one bad sample.
+		if (!isfinite(pts[i].x) || !isfinite(pts[i].y)) {
+			dropped++;
+			continue;
+		}
 		const vec2 cur = project(cam, pts[i], ox, oy);
 		// Fade along the SAMPLE index, not along arc length. The samples are already
 		// bunched near the craft, so index is where the player's attention is; fading by
@@ -196,11 +212,20 @@ int trajMarkerBuild(const TrajMarkers *m, const Camera *cam,
 		snprintf(scr->pe_label, sizeof scr->pe_label, "%s", "");
 	}
 
+	// P24, wave 7 — `*_on` now follows whether emitRing ACTUALLY WROTE the ring, not
+	// whether it was merely attempted. emitRing returns 0 and writes nothing when
+	// `max - used < TRAJ_MARKER_VERTS`, but the old code set the flag unconditionally
+	// before calling it, so the scene (which gates label drawing on this same flag) could
+	// have drawn a label anchored to a ring that was never emitted — worse than drawing
+	// neither, per this file's own TrajMarkerScreen header comment. Unlikely to fire
+	// today given the documented vertex budget; corrected as a logic-order defect, not a
+	// live symptom.
 	if (m->has_ap) {
 		scr->ap_px = projectMarker(cam, m->ap);
 		if (markerOnScreen(scr->ap_px, r, w, h)) {
-			scr->ap_on = true;
-			used += emitRing(scr->ap_px, r, MARKER_RGB_LINE, out + used, max - used);
+			const int wrote = emitRing(scr->ap_px, r, MARKER_RGB_LINE, out + used, max - used);
+			scr->ap_on = (wrote > 0);
+			used += wrote;
 		} else {
 			culledN++;
 		}
@@ -209,8 +234,9 @@ int trajMarkerBuild(const TrajMarkers *m, const Camera *cam,
 	if (m->has_pe) {
 		scr->pe_px = projectMarker(cam, m->pe);
 		if (markerOnScreen(scr->pe_px, r, w, h)) {
-			scr->pe_on = true;
-			used += emitRing(scr->pe_px, r, MARKER_RGB_LINE, out + used, max - used);
+			const int wrote = emitRing(scr->pe_px, r, MARKER_RGB_LINE, out + used, max - used);
+			scr->pe_on = (wrote > 0);
+			used += wrote;
 		} else {
 			culledN++;
 		}
@@ -219,8 +245,9 @@ int trajMarkerBuild(const TrajMarkers *m, const Camera *cam,
 	if (m->soi != TRAJ_SOI_NONE) {
 		scr->soi_px = projectMarker(cam, m->soi_pt);
 		if (markerOnScreen(scr->soi_px, r, w, h)) {
-			scr->soi_on = true;
-			used += emitRing(scr->soi_px, r, MARKER_RGB_SOI, out + used, max - used);
+			const int wrote = emitRing(scr->soi_px, r, MARKER_RGB_SOI, out + used, max - used);
+			scr->soi_on = (wrote > 0);
+			used += wrote;
 		} else {
 			culledN++;
 		}

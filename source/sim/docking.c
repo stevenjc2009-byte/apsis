@@ -27,6 +27,22 @@ bool dockingCanCapture(const DockPortPose *a, const DockPortPose *b)
 	if (!(dist <= reach))
 		return false;
 
+	// P24 — COINCIDENT FIRST, and this test used to sit BELOW the facing checks, where it
+	// could never run. `sep` is the zero vector when the two ports share a position, so
+	// both of the dots below are exactly 0.0f and both strict `> 0.0f` tests refuse — a
+	// pair that had closed the whole way was rejected as though it were back to back, and
+	// the comment promising otherwise described a branch nothing could reach. That is not
+	// an exotic input: docking.h's soft weld damps the residual gap TOWARD zero on purpose,
+	// so it is where a normal approach ends up.
+	//
+	// Above the facing checks rather than merged into them because at zero separation there
+	// is no direction left to have an opinion about — sep carries the geometry, and a zero
+	// vector carries none. The facing rule is untouched for every pair that is actually
+	// apart, including one a millimetre out and pointing the wrong way (tests/test_docking.c
+	// pins that case beside this one).
+	if (dist <= 0.0f)
+		return true; // coincident: the magnet has won already
+
 	// Each face must point TOWARD the other. A strict test on a normalised dot against
 	// zero means two ports side by side, or back to back, are refused even inside range —
 	// which is the whole point of the facing check. `sep` need not be normalised for the
@@ -41,8 +57,6 @@ bool dockingCanCapture(const DockPortPose *a, const DockPortPose *b)
 	// two ports sliding past each other on parallel axes are closing zero gap while
 	// approaching each other not at all. Distances live in float here (vec2); the
 	// -Wdouble-promotion discipline is about the ORBITAL doubles in wvec2, not this.
-	if (dist <= 0.0f)
-		return true; // coincident: the magnet has won already
 
 	const vec2 rel = v2Sub(b->vel, a->vel);
 	const float closing = -v2Dot(rel, sep) / dist;

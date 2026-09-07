@@ -85,8 +85,17 @@ typedef struct {
 	// that produces them and the rings they sit beside cannot disagree about rounding.
 	// Radius above the primary's surface, kilometres, e.g. "AP 142 KM". A periapsis
 	// below the surface reads negative, which is the truth and is SFS's behaviour too.
-	char ap_label[16];
-	char pe_label[16];
+	//
+	// P24: 24 bytes and not 16. "AP " + digits + " KM" leaves NINE digits inside a 16-byte
+	// buffer, and nine digits of kilometres runs out just past Neptune's orbit at this
+	// scale — a craft on a barely-bound solar orbit is over it, and so is one on a long
+	// ellipse out of the Jovian system. snprintf truncates rather than overflows, so the
+	// failure was never a crash: the label quietly loses its " KM" and then its last
+	// digits, which a player reads as a SMALLER apoapsis rather than as a broken string.
+	// A negative periapsis costs a character too. 24 leaves seventeen digits, past the
+	// width a double can state exactly.
+	char ap_label[24];
+	char pe_label[24];
 
 	// Single-character name initial of the body beyond the SOI hand-off, NUL-terminated,
 	// or empty when there is no hand-off marker / no body to name.

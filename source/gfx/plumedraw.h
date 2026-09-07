@@ -23,6 +23,7 @@
 
 #include "gfx/vertex.h"
 #include "sim/camera.h"
+#include "sim/plume.h"      // PLUME_DISK_COUNT, for the quad budget below
 #include "sim/vec2.h"
 #include "sim/wvec2.h"
 
@@ -40,18 +41,30 @@ typedef struct {
 	float nozzle;
 } PlumeSource;
 
-// Appends up to six vertices per engine to `out`, in screen pixels with the origin at
-// the BOTTOM-LEFT, and returns how many it wrote.
+// Appends up to PLUME_QUADS_MAX quads per engine to `out`, in screen pixels with the
+// origin at the BOTTOM-LEFT, and returns how many VERTICES it wrote.
 //
 // `throttle` is 0..1 and `density_norm` is the ambient density normalised to 1 at the
 // reference radius — the craft's, not the part's, because at Phase 4 every engine on a
 // craft is at the same altitude and running the same throttle. Per-engine throttle is
 // Phase 5's problem and is a change to this array, not to this signature.
 //
-// Returns 6 * (engines that were neither throttle-culled nor off-screen), so the caller
-// can report the cull working rather than assert that it does.
+// `time_s` is a monotonic time in seconds and is used ONLY for P20's flicker; only
+// differences matter, so the sim clock, the wall clock or a frame counter over 60 all
+// work. Passing a constant gives the pre-P20 look of a flame that never breathes.
+//
+// P20 CHANGED WHAT ONE ENGINE COSTS. It was one quad, the orange flare. It is now that
+// flare, a white-hot core over it, and up to PLUME_DISK_COUNT shock diamonds down the jet
+// in dense air — see sim/plume.h for what each of those is and why. The return is
+// therefore no longer 6 * engines, and any caller deriving an engine count from it must
+// stop. Nothing in the project was.
+//
+// The off-screen cull is still decided ONCE per engine, against the outer flare, because
+// the other quads are geometrically inside it.
+#define PLUME_QUADS_MAX (2 + PLUME_DISK_COUNT)
+
 int plumeDrawBuild(const PlumeSource *src, int count,
-                   float throttle, float density_norm,
+                   float throttle, float density_norm, float time_s,
                    wvec2 origin, float rot,
                    const Camera *cam, int screen_w, int screen_h,
                    Vertex *out, int max);

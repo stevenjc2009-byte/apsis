@@ -16,16 +16,46 @@ void atmosphereInit(Atmosphere *a, double radius, double height, double scale_he
 
 double atmosphereDensity(const Atmosphere *a, double altitude)
 {
+	// P24, wave 7: `altitude <= 0.0` and `altitude >= a->height` are both false for a NaN
+	// altitude, so it fell through to the exp() curve below and returned NaN — which
+	// atmosphereBakeGradient then casts to `unsigned char`, undefined behaviour on ARM, and
+	// which atmosphereBuildBand's caller would otherwise blend straight into a vertex colour.
+	if (!isfinite(altitude)) return 0.0;
+
+	// P24, wave 7 (finishing this file): `altitude`'s own finiteness check above does
+	// nothing for `a->height` / `a->scale_height` — they are struct fields set once by
+	// atmosphereInit, and `altitude >= a->height` is false for a NaN a->height for the exact
+	// same reason a NaN altitude used to get through: NaN fails every ordered comparison.
+	// A corrupt body definition would fall through to `exp(-a->height / a->scale_height)`
+	// below and return NaN, which atmosphereBakeGradient's `(unsigned char)` cast and every
+	// vertex-colour blend downstream have no way to survive.
+	// NOT REACHABLE TODAY: every atmosphereInit call site in this tree (sim/bodies.c's body
+	// table, weldbench.c, gfx/atlas.c, and every test) passes compile-time literal constants
+	// for height and scale_height. Nothing computes them at runtime yet, so guarded here
+	// rather than relied on.
+	if (!isfinite(a->height) || !isfinite(a->scale_height)) return 0.0;
+
 	if (altitude <= 0.0)      return 1.0;
 	if (altitude >= a->height) return 0.0;
-	if (a->scale_height <= 0.0) return 0.0;
+
+	// P24, wave 7: same spelling defect as gravity.c's `r <= 0` guard — `scale_height` must
+	// be strictly positive for the division below to mean anything, but `<= 0.0` is false
+	// for a NaN, so the old spelling let a NaN scale_height fall through to
+	// exp(-altitude / a->scale_height) = exp(-altitude / NaN) = NaN. The isfinite guard just
+	// above already closes this for a NaN specifically; `!(x > 0.0)` is fixed here too so
+	// the zero/negative case reads correctly on its own, matching the rest of this wave.
+	if (!(a->scale_height > 0.0)) return 0.0;
 
 	// Shifted and renormalised so the curve hits exactly 0 at the top of atmosphere.
 	// A bare exp(-alt/hs) is ~0.007 at the top for a 5-scale-height atmosphere, and 2/255
 	// of alpha across a screen-wide quad is a visible line, not a rounding error.
 	const double top = exp(-a->height / a->scale_height);
 	const double den = 1.0 - top;
-	if (den <= 0.0)
+	// P24, wave 7: same spelling defect. `den` must be strictly positive for the division
+	// below to be meaningful. With the guards above, `top` can no longer be NaN, so this is
+	// defence in depth rather than a live gap today — but the wrong spelling would silently
+	// readmit one if a future edit ever reopened the guards above.
+	if (!(den > 0.0))
 		return 0.0;
 
 	return (exp(-altitude / a->scale_height) - top) / den;
@@ -73,7 +103,24 @@ int atmosphereBuildBand(const Atmosphere *a, double camera_radius, double ground
 	info->v_lo           = 0.0;
 	info->v_hi           = 0.0;
 
-	if (mpp <= 0.0 || screen_w <= 0 || screen_h <= 0 || a->height <= 0.0)
+	// P24, wave 7 (finishing this file): `mpp` and `a->height` are doubles, so `<= 0.0` is
+	// the spelling that lets a NaN through — `screen_w`/`screen_h` are ints and cannot be
+	// NaN, so they are untouched. A NaN mpp would reach `half_w_m`/`half_h_m` below, and a
+	// NaN a->height would reach `hi` a few lines further down (see that fix too); both are
+	// caught here instead. NOT REACHABLE TODAY: mpp is the renderer's zoom state in world.c,
+	// driven by finite arithmetic, and a->height is the same compile-time-literal field
+	// covered in atmosphereDensity above.
+	if (!(mpp > 0.0) || screen_w <= 0 || screen_h <= 0 || !(a->height > 0.0))
+		return 0;
+
+	// P24, wave 7: world.c reads camera_radius off cameraRadius(&s_cam) with no finiteness
+	// guard of its own before calling this. A NaN camera_radius (or ground_radius) makes
+	// `alt_cam` NaN, which fails the `alt_cam >= a->height` outside-check below AND the
+	// `hi <= lo` clip-away check further down — both are false for NaN, same as everywhere
+	// else in this wave — so info->visible ended up true with NaN vertices reaching the
+	// renderer. One upfront check on every caller-supplied radius, matching trajectory.c's
+	// trajSegmentVisible fix, rather than patching each downstream comparison individually.
+	if (!isfinite(camera_radius) || !isfinite(ground_radius))
 		return 0;
 
 	const double alt_cam = camera_radius - a->radius;
@@ -111,7 +158,22 @@ int atmosphereBuildBand(const Atmosphere *a, double camera_radius, double ground
 	if (hi >  half_h_m) hi =  half_h_m;
 	if (lo < -half_h_m) lo = -half_h_m;
 
-	if (hi <= lo)
+	// P24 audit — THE REPORTED FAIL-OPEN: `hi` and `lo` are both doubles built from the
+	// caller-supplied radii and this file's own `a->radius`/`a->height`. `hi <= lo` is false
+	// whenever either operand is NaN, so a NaN that reached this far (e.g. a NaN a->radius
+	// corrupting `hi = (a->radius + a->height) - camera_radius` above) fell straight through
+	// this check, left `info->visible = true`, and the vertex block below wrote NaN
+	// positions and UVs into what the renderer treats as a normal, drawable quad.
+	// `!(hi > lo)` rejects `hi <= lo` exactly as before (equality — a zero-height band — must
+	// still be rejected here, so this is not a "zero is legitimate" site) AND rejects a NaN
+	// in either operand.
+	// REACHABLE TODAY only through a->radius: the isfinite checks above cover
+	// camera_radius/ground_radius, but nothing upstream of this function guards a->radius
+	// itself. In practice every current atmosphereInit caller sets it from a compile-time
+	// literal (sim/bodies.c's body table), so it is not reachable through real data yet —
+	// fixed anyway because this is the one place in the function a NaN a->radius could still
+	// get past.
+	if (!(hi > lo))
 		return 0;   // the band is entirely off screen
 
 	info->visible  = true;

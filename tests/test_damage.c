@@ -39,6 +39,7 @@
 // printed line instead of a rocket that comes apart on a handheld for reasons nobody can
 // reproduce.
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -432,5 +433,29 @@ void test_damage(void)
 			tank->joint_strength = saved;
 			CHECK_TRUE("the rating was put back", partCanBreak(tank));
 		}
+	}
+
+	// ---- P24, wave 7: a NaN load is not an overload, it is a measurement that failed --------
+	//
+	// `if (load <= p->joint_strength) continue;` is the OPPOSITE polarity from every other site
+	// in this wave: `NaN <= strength` is false, so a NaN load was NOT being skipped — it fell
+	// through, `r = load / strength` came out NaN, and the insertion sort's comparisons (all
+	// false against NaN) let it lodge in the worst slot regardless of where it landed. The
+	// caller then reports a real joint failure that never happened — the failure mode here is a
+	// PHANTOM BREAK, not a swallowed one. accel/gravity are the caller's own inputs (a body's
+	// measured acceleration each substep), so a NaN reaching this function is not hypothetical
+	// in the way a hand-edited save is.
+	{
+		const vec2 nan_accel = v2((float)NAN, 0.0f);
+		const vec2 g         = v2(0.0f, G0);
+
+		CHECK_TRUE("a NaN acceleration produces a NaN load (confirming the premise)",
+		           !isfinite(damageJointForce(&s_a, &s_fa, CRAFT_GROUP_ROOT, 3,
+		                                      nan_accel, g, 0.0f)));
+
+		int out[CRAFT_PART_MAX];
+		const int n = damageFailedJoints(&s_a, &s_fa, CRAFT_GROUP_ROOT, nan_accel, g,
+		                                 0.0f, out, CRAFT_PART_MAX);
+		CHECK_EQ_INT("a NaN load reports NO failed joints, not every joint failed", n, 0);
 	}
 }

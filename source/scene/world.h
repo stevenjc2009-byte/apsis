@@ -117,7 +117,6 @@ int worldCraftGroup(void);
 // array subscript. The tally is for the device measurement rather than the player: `N/M` says
 // where a run ended up, and only a cumulative count says how it got there.
 int worldActiveIndex(void);
-int worldSwitches(void);
 
 // 5.3. How many joins have failed under load since the craft was built, summed over every
 // body. On the readout because a break and a decoupler produce the same thing on screen —
@@ -228,16 +227,15 @@ double worldNodeDeltaV(void);
 double worldNodeDvPro(void);
 double worldNodeDvNorm(void);
 double worldNodeEta(void);       // seconds until the burn; negative once it is in the past
-int    worldNodePoints(void);
 int    worldNodeEmitted(void);
-int    worldNodeCulled(void);
 double worldNodeApoapsis(void);
 double worldNodePeriapsis(void);
 
 // 8.5. The mission log, reduced to what fits on a 40-column console.
 //
 // `worldMissionScore` is achievements earned across every body, out of
-// BODIES_COUNT * MISSION_FLAG_COUNT = 32. `worldMissionFlags` writes the CURRENT primary's
+// BODIES_COUNT * MISSION_FLAG_COUNT = 40 since P5 added the giants (it was 32 before them).
+// `worldMissionFlags` writes the CURRENT primary's
 // four-character record ("----" through "AOLD") and always NUL-terminates within `cap`.
 //
 // The current body and not a total, because every other number on that console is measured

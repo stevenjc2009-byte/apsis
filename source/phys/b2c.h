@@ -104,30 +104,6 @@ void      b2cBodySetTransform(b2cBody *body, float x, float y, float angleRad);
 // Phase 4.4 additions — a rocket that burns propellant and moves.
 // ---------------------------------------------------------------------------
 
-// How many fixtures a body actually has. Only useful as a cross-check against the part
-// count before rewriting densities, which is exactly what it is for.
-int       b2cBodyFixtureCount(const b2cBody *body);
-
-// Rewrite every fixture's density, one entry per fixture in the order they were ADDED
-// with b2cBodyAddPolygon — i.e. craft slot order.
-//
-// THE ORDER MATTERS AND IS NOT OBVIOUS. b2Body::CreateFixture PREPENDS to the fixture
-// list, so GetFixtureList() walks them in REVERSE creation order. Getting this backwards
-// puts the tank's density on the engine and the engine's on the tank: the total mass stays
-// right, the centre of mass moves, and the rocket flies with its weight at the wrong end —
-// a bug that looks aerodynamic and is not. The reversal is handled here, once, rather
-// than at the call site.
-//
-// Returns false, changing nothing, if `n` is not the body's fixture count.
-//
-// Does NOT recompute the body's mass — call b2cBodyResetMassData after. Two calls rather
-// than one because a craft rewrites every density and then wants a single recomputation,
-// not one per part.
-bool      b2cBodySetDensities(b2cBody *body, const float *density, int n);
-
-// Recompute mass, centre of mass and inertia from the current fixture densities.
-void      b2cBodyResetMassData(b2cBody *body);
-
 // Phase 5.1. Set mass, centre of mass and rotational inertia DIRECTLY, overriding whatever
 // the fixtures would have produced.
 //

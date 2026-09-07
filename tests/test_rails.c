@@ -296,12 +296,47 @@ void test_rails(void)
 		CHECK_TRUE("and the ordinary end was accepted", accepted > 700);
 	}
 
-	// -- degenerate: every output pointer optional ----------------------------------
+	// -- degenerate: every output pointer optional, and independently so ------------
 	{
 		RailsState rs;
-		(void)railsCapture(&rs, wv(PLANET_R + 60000.0, 0.0), wv(0.0, 1700.0),
-		             PLANET_MU, 0.0, 0.0f, 0.0f);
+		// Nonzero rot and spin: at zero either would still read as zero after ANY
+		// (or no) update, which would let a broken rot pass by accident below.
+		const bool captured = railsCapture(&rs, wv(PLANET_R + 60000.0, 0.0),
+		                                    wv(0.0, 1700.0), PLANET_MU, 0.0, 0.5f, 0.3f);
+		CHECK_TRUE("the reference state for this block captures", captured);
+
+		// All-NULL genuinely cannot be made falsifiable by a smarter literal — the
+		// one failure mode is a crash, and a crash ends the process before this
+		// CHECK_TRUE would ever run (see the module's other NULL smoke tests for the
+		// full reasoning). What CAN be checked, and is checked below, is that the
+		// outputs are not just individually safe to omit but INDEPENDENT: asking for
+		// one alone must equal asking for all three together, not some shortcut value
+		// that only comes out right when its neighbours are also requested.
 		railsEval(&rs, 1.0, NULL, NULL, NULL);
 		CHECK_TRUE("railsEval with no outputs does not crash", true);
+
+		wvec2 r_full, v_full;
+		float rot_full;
+		railsEval(&rs, 1.0, &r_full, &v_full, &rot_full);
+
+		wvec2 r_only;
+		railsEval(&rs, 1.0, &r_only, NULL, NULL);
+		CHECK_TRUE("r-only output matches the r from a full call",
+		           wvDist(r_only, r_full) <= 1e-9);
+
+		wvec2 v_only;
+		railsEval(&rs, 1.0, NULL, &v_only, NULL);
+		CHECK_TRUE("v-only output matches the v from a full call",
+		           wvDist(v_only, v_full) <= 1e-9);
+
+		float rot_only;
+		railsEval(&rs, 1.0, NULL, NULL, &rot_only);
+		CHECK_NEAR_F("rot-only output matches the rot from a full call",
+		             rot_only, rot_full, 1e-6f);
+
+		// And rot is actually moving, so the check above is not just re-reading a
+		// constant that would look the same whether or not `t` was ever used.
+		CHECK_TRUE("rot actually advanced from the captured value",
+		           fabsf(rot_full - rs.rot) > 0.01f);
 	}
 }

@@ -76,8 +76,13 @@ static float s_master = 1.0f;
 
 void audioSetMaster(float m)
 {
-	if (m < 0.0f) m = 0.0f;
-	if (m > 1.0f) m = 1.0f;
+	// P24 — `!(m >= 0.0f)` rather than `m < 0.0f`, so a NaN lands on 0 instead of sailing
+	// through both tests and into s_master, where audioEngine multiplies it into the mix and
+	// hands it to ndspChnSetMix. scene/config.c now refuses a NaN at its own boundary, which
+	// is the only caller today; this is the guard on the value that actually reaches the DSP,
+	// and the two are worth having separately — the clamp belongs where the hardware is.
+	if (!(m >= 0.0f)) m = 0.0f;
+	if (m > 1.0f)     m = 1.0f;
 	s_master = m;
 }
 
@@ -249,6 +254,7 @@ bool audioAvailable(void)
 // audioUpdate runs, so a probe on 30 would be overwritten on every 15th frame and read as
 // an intermittent probe rather than a stable one.
 #include <stdio.h>
+#include <sys/stat.h>
 static unsigned s_probeCalls[AUDIO_SND_COUNT];
 static unsigned s_probeQueued[AUDIO_SND_COUNT];
 static unsigned s_probeRearm;
@@ -320,11 +326,27 @@ void audioEngine(bool on, float throttle, float pressure_ratio)
 		return;
 	}
 
-	if (throttle < 0.0f)
+	// P24, wave 7 — DEFECT: `<` / `>` against NaN are both false, so the old
+	// less-than/greater-than pair let a NaN throttle or pressure_ratio sail through
+	// untouched into `rate` and `gain` below, which go straight to ndspChnSetRate() and
+	// ndspChnSetMix() with nothing downstream able to reject them. audioSetMaster() eight
+	// lines above this function already carries the house NaN-safe spelling for exactly
+	// this reason — `if (!(m >= 0.0f)) m = 0.0f;` catches NaN because EVERY comparison
+	// against NaN, including `>=`, is false, so inverting the test is what makes NaN fail
+	// it instead of slipping through. These two clamps are brought into line with their
+	// own neighbour.
+	//
+	// Said plainly: this pass could not confirm whether today's sim math can actually
+	// hand audioEngine a NaN throttle or pressure ratio — no reproduction was found or
+	// attempted. What is documented is that this clamp is the defensive backstop for a
+	// per-frame audio path with nowhere to send an error if its input is bad, and the
+	// backstop had the one gap the house NaN rule exists to close. Closing it costs
+	// nothing on the frames where the input was already fine.
+	if (!(throttle >= 0.0f))
 		throttle = 0.0f;
 	else if (throttle > 1.0f)
 		throttle = 1.0f;
-	if (pressure_ratio < 0.0f)
+	if (!(pressure_ratio >= 0.0f))
 		pressure_ratio = 0.0f;
 	else if (pressure_ratio > 1.0f)
 		pressure_ratio = 1.0f;
@@ -404,6 +426,16 @@ static void probePrint(int playing)
 // sdmc:/apsis/audioprobe.txt. Called once from audioExit.
 static void probeDump(void)
 {
+	// P24, wave 7 — DEFECT: this used to fopen() straight into sdmc:/apsis with no mkdir
+	// first. If nothing else had touched that directory yet, fopen failed, the silent
+	// `if (!f) return;` swallowed it, and the probe run produced no file at all — the
+	// exact "did this even run" ambiguity the probe exists to remove (see the block
+	// comment above, lines 246-247 in the audit's numbering). Matches debug/metrics.c's
+	// own probeLogOpen()/overdrawLogWrite() form: mkdir unconditionally, ignore its
+	// result, because an already-existing directory is not an error and there is no
+	// other case worth branching on here.
+	mkdir("sdmc:/apsis", 0777);
+
 	FILE *f = fopen("sdmc:/apsis/audioprobe.txt", "w");
 	if (!f)
 		return;

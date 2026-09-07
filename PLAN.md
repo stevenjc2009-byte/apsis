@@ -207,6 +207,20 @@ dropped** — a dropped item is marked `[-]` with a reason.
   occlusion test would be a predicate that can never return true — a check that cannot
   go red, which by this project's own rule proves nothing. It re-opens the moment a
   wider part or a fairing is added; that is a content decision, not a code one.
+
+  > **That moment has arrived (2026-09-06).** The sentence above named its own expiry
+  > condition and the condition is now met. `data/parts.txt` holds **48 parts**
+  > (`grep -c "^part " data/parts.txt`) spanning **1.0 m to 6.0 m**: `engine_huge` is
+  > `size 6.0 4.0`; `tank_wide`, `tank_large`, `nose_cone_wide` and `adapter_wide` are
+  > all 4.0 m; `probe_core`, `battery_small`, `docking_port`, `tank_slim_small` and
+  > `fin_small` are all 1.0 m. A 1.0 m part behind a 6.0 m one IS enclosure, so the
+  > predicate can now return true and the stated reason for the drop no longer holds.
+  >
+  > This note retires the **justification**, not the decision. Nobody has measured
+  > whether occlusion culling earns its cost on the current catalogue — there is no
+  > measurement in either direction — and reinstating C7 is the project owner's call,
+  > not a documentation edit's. The same correction is recorded at item 9.2, where the
+  > drop was originally made.
 - `[x]` **C8 — Backface / degenerate reject** on the terrain strip. *Phase 3.*
 - `[x]` **C9 — Trajectory line adaptive density.** More sample points near the
   craft, fewer far away; segments outside the viewport are dropped before they are
@@ -225,9 +239,11 @@ dropped** — a dropped item is marked `[-]` with a reason.
   throttled-down engine below a threshold emits nothing. *Phase 4.* **CLOSED
   2026-08-19 at 9.1**, all three clauses located in code and confirmed live in the
   9.3 fill audit: the throttle floor is `PLUME_MIN_THROTTLE 0.02f`
-  (`source/sim/plume.c:15`), the per-engine screen test is `sh.visible`
-  (`source/gfx/plumedraw.c:40`), and the whole-body early-out is at
-  `source/gfx/plumedraw.c:17`. Measured consequence: the plume layer is
+  (`source/sim/plume.c:26`), the per-engine screen test is `sh.visible`
+  (`source/gfx/plumedraw.c:40` [target not found — no `sh.visible` in this file; closest
+  candidates are `fl.outer.visible` at line 119 and the `viewportAccepts(...)` call at
+  line 140]), and the whole-body early-out is at
+  `source/gfx/plumedraw.c:94`. Measured consequence: the plume layer is
   **129 px peak / 12 px mean per frame** over 127 windows — 0.006% of the fill.
 - `[~]` **C13 — Map-view body dots.** Planets smaller than a few pixels on the map
   draw as a fixed dot with zero geometry generation. *Phase 6.* **Built and
@@ -276,9 +292,9 @@ dropped** — a dropped item is marked `[-]` with a reason.
 - `[x]` **C18 — Aero culling.** Drag is computed per-craft from a cached
   cross-section, not per-part per-frame, unless the craft's shape changed. *Phase 4.*
   **CLOSED 2026-08-19 at 9.1.** The cache is filled by `aeroGroupCrossSection`
-  (`source/sim/craftbody.c:145`) and by nothing else — it is written on a shape change
+  (`source/phys/craftbody.c:223`) and by nothing else — it is written on a shape change
   and read every frame — and the per-frame path is the single call
-  `aeroDrag(&cb->cross, vloc, rho)` at `source/sim/craftbody.c:625`. There is no
+  `aeroDrag(&cb->cross, vloc, rho)` at `source/phys/craftbody.c:818`. There is no
   per-part per-frame aero anywhere in the tree.
 
 ## Draw-call / state culling
@@ -301,7 +317,7 @@ dropped** — a dropped item is marked `[-]` with a reason.
   and in `frames.csv`/`overdraw.csv` per refresh window. Standing caveat: it is an
   **estimate**, not a hardware fill register — each draw site declares its own covered
   pixel count, and one of those declarations (terrain) is a hardcoded half-screen
-  constant at `source/scene/world.c:3595`. It is the right shape for finding the
+  constant at `source/scene/world.c:7164`. It is the right shape for finding the
   expensive layer; it is not a fragment counter.
 
 ---
@@ -1400,6 +1416,13 @@ it stutter.
   for a manual save, so powering off without pressing START loses the session; and
   `worldstore`'s async `BeginSave/Poll/Busy/Wait` half has no caller.
 
+  > **The save path moved.** v1.1.0's four-named-worlds feature put each slot in its own
+  > directory: `source/scene/worldstore.c`'s `slotPath()` (line 30) now builds
+  > `"sdmc:/apsis/worlds/w%d/world.sav"` from `slotsActive() + 1`, not the single fixed
+  > path above. The old constant, `WORLDSTORE_PATH` in `source/scene/worldstore.h` (line
+  > 66), is still defined but dead — `grep -rn WORLDSTORE_PATH source/` finds only its own
+  > definition, no callers.
+
 **⇒ PHASE 8 GATE — playtest.** Fly Earth → Moon and land.
 
 ---
@@ -1416,11 +1439,22 @@ it stutter.
   silently: **C14** (0.063358 ms/frame, 0.49% of budget, and forcing it would change
   the simulation) and **C7** (see 9.2). One bug in my own apparatus was found and fixed
   doing this: the C1 proof I first built compared `bod_dot` against `map_dots`, and
-  `world.c:3926–3927` logs **the same field into both columns** — it could not have gone
+  `world.c:7842-7843` logs **the same field into both columns** — it could not have gone
   red. The real counter (`bodies_dot_culled`, `source/gfx/mapdraw.h`) replaced it.
 - `[-]` **9.2 — Occluded-part culling (C7).** **DROPPED 2026-08-19 with the
   measurement** — all four parts in `data/parts.txt` are 2.0 m wide, nothing encloses
   anything, so the predicate could never return true. Full reasoning at C7 above.
+
+  > **The justification has expired.** `data/parts.txt` now defines 48 parts
+  > (`grep -c "^part " data/parts.txt` → 48) with widths from 1.0 m to 6.0 m, not a
+  > uniform 2.0 m: `engine_huge` is `size 6.0 4.0`; `tank_wide`, `tank_large`,
+  > `nose_cone_wide` and `adapter_wide` are all `size 4.0 …`; `probe_core`,
+  > `battery_small`, `docking_port`, `tank_slim_small` and `fin_small` are all 1.0 m
+  > wide. Parts of different sizes stacking on each other is now geometrically
+  > possible, so the "could never return true" reasoning no longer holds. That is not
+  > the same as C7 being worth reinstating — nobody has measured whether occlusion
+  > culling pays for itself on the current catalogue, and that measurement, and the
+  > decision, are still open.
 - `[x]` **9.3 — Overdraw audit.** Drive the overdraw factor down layer by layer.
   **DONE 2026-08-19.** `APSIS_OVERDRAW_PROBE` writes `sdmc:/apsis/overdraw.csv`, one
   row per refresh window with a column per layer. 127 windows, frames 30–3,810 of a
@@ -1443,7 +1477,7 @@ it stutter.
   layers, a thinner atmosphere band) which is not mine to make. Three caveats stated
   rather than buried: the stars figure is honest (the field really is up to six
   screen-covering textured quads); the **terrain figure is a hardcoded half-screen
-  estimate** (`world.c:3595`), so 23.9% of this table is an assumption, not a
+  estimate** (`world.c:7164`), so 23.9% of this table is an assumption, not a
   measurement; and `map` and `heat` read 0 only because the scripted ascent never
   zoomed to map range and never re-entered.
 - `[x]` **9.4 — Memory audit.** Peak linear heap, peak VRAM, fragmentation over a
@@ -1522,6 +1556,12 @@ as Blocksmith.
   per bind. Second, `frames.csv` **frame numbering now restarts at 1 on every scene
   entry** — one file, one header, several segments — which is a consequence of the loop
   and not corruption; see problem (52).
+
+  > **The menu itself has since changed.** `scene/title.c`'s list is now `{ "PLAY",
+  > "OPTIONS", "QUIT" }` (`title.c:204`), not FLY / BUILD / QUIT. The code's own comment at
+  > `title.c:103-104` explains why: PLAY goes to the VAB (the build editor) until the world-slot
+  > flow lands, and FLY went away with the old menu, coming back as "open a saved world"
+  > when the slots do.
 - `[x]` **10.4 — Final part art pass** — extend `tools/gen_atlas.py` to the full
   part catalogue in the APSIS palette. Re-runnable and deterministic. **DONE 2026-08-19,
   and it produced no pixel change**: the atlas the generator emits for the shipped
@@ -1640,7 +1680,7 @@ as Blocksmith.
   the only visual confirmation available here. Queued as **H50**.
 - `[ ]` **11.2 — Final hardware pass** on a real Old 3DS. **HARDWARE-ONLY, deferred to
   the single end-of-run batch** by steve's 2026-08-18 09:29 instruction, like 9.6 before
-  it. This IS the batch: `HARDWARE-TESTS.md` now holds **H1–H50**.
+  it. This IS the batch: `HARDWARE-TESTS.md` now holds **H1–H60**.
 - `[x]` **11.3 — README, QR code, release notes.** **README and release notes DONE
   2026-08-19; the QR code is blocked, see below.** `README.md` covers what APSIS is, both
   install routes with the title ID to check for a collision first, the **complete** control
@@ -1762,7 +1802,7 @@ no way to catch, plus the repository work 11.4 had deliberately left alone.
 - `[x]` **12.5 — Repository.** `git init`, `core.autocrlf` turned off locally and the
   index rebuilt through `.gitattributes` so the first commit is 332 files and 4.1 MB
   with no CRLF churn. Secret scan clean — the one grep hit was the word "secretly" in
-  a comment at `source/scene/spike.c:40`. **Public**, by his decision:
+  a comment at `source/scene/spike.c:39`. **Public**, by his decision:
   <https://github.com/stevenjc2009-byte/apsis>.
 - `[x]` **12.6 — Release v1.0.0.** Tagged `v1.0.0` and published with `apsis.cia`
   (754,624 B) and `apsis.3dsx` (625,540 B) attached.
@@ -1794,3 +1834,1441 @@ From the model-kit and Blocksmith projects on this machine:
   `-Wdouble-promotion` to catch it. *(Note: this rule is deliberately inverted for
   the orbital layer, which uses doubles on purpose — see step 2.1.)*
 - **Test on a real pad, not a keyboard** — no keyboard key reaches the console.
+
+## Phase 16 — The part library, and the rule that a rocket needs a pilot (2026-08-23)
+
+Phases 13 through 15 landed against the master development prompt and are recorded in
+`CHANGELOG.md` and the code-vault rather than here; this section exists because P16 is a
+DESIGN change and not only an implementation one, and the design is steve's, given by
+voice on 2026-08-23:
+
+> "some more parts such as structural pieces working and deployable landing legs,
+> parachutes, more nose cones, different size fuel tanks, different looking engines
+> because they all look the same. I want them to look more like the space flight
+> simulator engines... And bigger engines, smaller engines, RCS thrusters, command
+> pods... so rockets cannot launch unless they have a command pod."
+
+### 16.1 — Seventeen parts, 14 → 31 — DONE
+
+Every one of them is a line in `data/parts.txt` and nothing else. That file's philosophy
+holds: **no `kind` field**, one number per capability that both says what a part is and
+says how much of it there is. The pod's `crew 1` is that rule applied to command, and it
+is the only new key the parser learned.
+
+The two new tanks obey the file's tank law — 50 kg structure and 450 kg fuel per square
+metre of drawn size — because a tank whose masses are typed rather than derived is a tank
+that will disagree with the other six the first time anyone retunes the law.
+
+### 16.2 — Flank attach nodes on the tank family — DONE
+
+Fins and radial separators are worth nothing without somewhere to mount. Every node in
+the game sat on the centreline before this, so `left` and `right` were added at half-width
+and mid-height to all five tanks. Save-safe by construction: `sim/craftfile.c` stores
+node OFFSETS and not indices, so no existing craft file changed meaning.
+
+### 16.3 — The browser's seven categories — DONE
+
+`fuel, command, propulsion, utility, aerodynamics, separation, structural`, the master
+spec's own words and its own order. It was four, one of which (`command`) was empty and
+therefore never drawn.
+
+### 16.4 — The atlas, 512 → 1024 wide — DONE
+
+The 128-wide parts strip was full and `tools/gen_atlas.py`'s packer said so. WIDTH and not
+height: `ATLAS_H` is the divisor in every V calculation in `gfx/atlas.h`, and growing it
+would have moved the star tile, whose 1:1 texel-to-pixel mapping is the one thing in that
+file that cannot absorb a rescale. 768–1024 is deliberately left empty so the next part
+family costs no resize at all.
+
+### 16.5 — Six engines that look like six engines — DONE
+
+Measured off the reference sprites rather than invented: flare is exit ÷ throat, and the
+three archetypes are a ribbed bell with one offset turbopump, a dark squat bell with
+symmetric plumbing, and a bright wide ribless vacuum bell starting at the bottom 56% of
+the sprite. `ribbed_bell` gained a brightness parameter and `ENGINE_TIERS` a pump count,
+which is what turns one drawing routine into three silhouettes.
+
+### 16.6 — The command-pod launch gate — DONE
+
+`partIsCommand()` asks it of a part, `craftHasCommand()` (in **sim/**, not in the scene)
+asks it of a craft, and `scene/editor.c` refuses the LAUNCH tap on the answer. The rule
+lives in the sim layer because an editor refusal is only checkable on a handheld and a
+predicate is checkable on a PC — and because the editor is the first thing to ask this
+question, not the last.
+
+`craftHasCommand` walks SLOTS and not the attachment graph. A pod on an island the editor
+left detached still counts: the question is "is there a pilot on this thing", not "is
+there a pilot on the main stack".
+
+**This deliberately repealed Phase 15's "an empty canvas is not an error".** LAUNCH on a
+blank canvas used to save a header-only file and fly the built-in demo stack. An empty
+canvas has no pod, so it is precisely the case the rule refuses. The demo stack is still
+reachable the way it always was — by flying a world that has never had a craft saved into
+it. The gate does not touch the save path; a podless craft can still be saved with L,
+because steve asked for a launch rule and losing a half-built rocket is not one.
+
+The refusal is two lines of text and not the amber toast bar, for the reason
+`NOPOD_TEXT_MAX` gives in `scene/editor.c`: amber already means five other things on that
+screen, and a refusal that does not name the missing part is not a refusal.
+
+### 16.7 — the VAB: deferred here, and BUILT in Phase 17
+
+His sentence was "There is an actual VAB, an actual launch pad". **The launchpad half is
+built and photographed** — a craft assembled in the builder now stands on the drawn slab
+beside the service tower. **The VAB half was not built in this phase.** It was left open
+because "a VAB" could mean a building on the launch site or a rework of what the builder
+screen IS, and that is a scope decision, not an implementation detail.
+
+**He answered it in Phase 17**: a building on the launch site, made of solid matter. See
+Phase 17 below. This section stays as written because it records why nothing was built
+here, and because the answer he gave is only meaningful next to the question that was
+actually asked.
+
+---
+
+## Phase 17 — a SOLID VAB, speed-gated DESTRUCTION, and the flight audit
+
+**What he asked for**, verbatim: *"Can you build me an actual VAB that has a solid object?
+If I fly a rocket into it, it will crash, break, and be destroyed. Also, another thing, I
+want destruction. So if I'm in a rocket and I crash or something, I don't want the parts
+just to fall apart. I want them to explode and be destroyed depending on the speed. If
+it's just a little bump, don't explode them. But if I'm actually crashing into it, then,
+yes, explode the vehicle. Um, so Also, just quickly do a quick audit over the flying
+system, the orbiting system, the trajectories, the landing, make sure the entry and re
+entry heating are a thing at the correct altitudes and the correct speeds. Make sure
+parachutes actually function, deploy, have an animation, and wobble. Make sure there's air
+resistance and the basic stuff."*
+
+Three things, and they are genuinely three: a building that is matter, a destruction rule
+that reads the speed, and an audit that reports rather than changes.
+
+### 17.1 — the building is matter, not scenery
+
+`source/sim/vab.{h,c}` holds the outline and nothing else — eight points in the pad frame
+(`s` = arc metres screen-right of the datum, `h` = metres above the local surface),
+`VAB_LOW_S -30`, `VAB_STEP_S -48`, `VAB_FAR_S -74`, `VAB_LOW_H 26`, `VAB_HIGH_H 44`,
+`VAB_BURY 1.6`. It is a stepped silhouette: a tall high bay on the far side, a lower
+assembly bay nearer the pad. It sits at NEGATIVE `s`, which is the opposite side of the
+pad from the service tower, so it is not under the ascent line.
+
+Three things about a static chain go wrong invisibly, and all three are pinned in
+`tests/test_vab.c` against the same planet `scene/world.c` builds:
+
+- **Winding.** Box2D's chain normal is `(e.y, -e.x)`, so walking the outline
+  COUNTER-CLOCKWISE in physics (x, y) puts every normal outside. Get it backwards and the
+  building does not error — it quietly swallows the rocket. The test checks the signed
+  area is positive.
+- **Planting.** Each vertex is placed at ITS OWN longitude's terrain radius. Plant the
+  whole outline at the datum's radius and it is a chord: the building floats at one end
+  and is buried at the other, on a planet this size by metres.
+- **Clearance.** A building on the ascent line is a wall, not a landmark. The test asserts
+  the outline stays clear of the pad and the tower.
+
+`source/phys/craftbody.c` builds the chain into a body's world as a static body, and only
+while the craft is within `VAB_NEAR_M` (140 m) of the site, widened by the craft's own
+radius. The gate is asked about the craft's CENTRE, and a long stack's nose reaches
+further than its centre does — too tight and a fast craft tunnels past a building that
+does not exist yet; too loose and every craft on the planet pays for a static chain it
+will never touch.
+
+### 17.2 — destruction reads the speed
+
+`source/sim/impact.{h,c}` is the whole rule, and it is in **sim/** so it is host-testable:
+
+- Under **`IMPACT_BUMP_MPS` 4.0 m/s** — nothing. Not a scratch. A normal landing is here.
+- **4 to 12 m/s** — joins shed, the craft comes apart and lies there. This is the
+  pre-existing heavy-landing behaviour, deliberately kept, because it is exactly the "just
+  fall apart" he contrasted destruction against.
+- At or above **`IMPACT_DESTROY_MPS` 12.0 m/s** — DESTROYED. The parts are gone the frame
+  it happens, replaced by a fireball. `impactSeverity` ramps linearly from 12 to
+  **`IMPACT_FULL_MPS` 45.0** and clamps, so a harder crash is a visibly bigger explosion.
+
+Every comparison is written negated, so a NaN closing speed falls through to the safe
+answer instead of exploding a craft that is sitting still.
+
+`source/sim/explosion.{h,c}` is the fireball pool — `EXPLOSION_MAX 6`, `EXPLOSION_LIFE
+1.10 s`, radius growing as `sqrt(age)`, a four-stop ramp from white-hot through orange to
+smoke. The pool EVICTS the oldest rather than refusing a new one: a refusal is a crash
+with no explosion, which on screen reads as the destruction being broken.
+
+Two things in `scene/world.c` had to change for any of it to be visible:
+
+1. **`destroyCrashed` no longer rebuilds the world on the frame the craft dies.** A new
+   static `s_respawn` holds the pad rebuild back for `EXPLOSION_LIFE` with the camera left
+   at the crash site. Every body is torn down immediately, so the parts really are gone —
+   that is the difference he drew between exploding and falling apart. The first cut
+   rebuilt on the same frame and the explosion was never drawn once; `scratchpad/p17j`
+   shows the craft falling at t=41 and re-seated on the pad at t=42.
+2. **`boomEmit` is two triangle fans, not one quad.** `BOOM_SEGS 14` with a per-segment
+   bite table so the edge is ragged, plus a lighter inner core pass. The one-quad version
+   drew a flat orange RECTANGLE standing on the pad (`scratchpad/p17k/t041`) — it was
+   "working" by every test that existed and was only caught by looking at it.
+
+### 17.3 — the audit, and one defect it found
+
+The audit was asked for as a check, so it is reported and not acted on, except for one
+thing that was plainly broken.
+
+- **Air resistance** is real and per-part (`phys/craftbody.c:653,673-674` [target not
+  found — lines 653/673-674 are now unrelated engine-gimbal code; the per-part cross-
+  section build has since moved to `aeroGroupCrossSection` in `source/sim/aero.c`, and
+  the per-craft force application is in `craftbody.c`'s `applyFields`, drag section
+  around lines 811-826]), not a single hull-level fudge.
+- **Re-entry heating** does destroy — `HEAT_BURNUP` fires at `temp >= fail_t`. It is
+  driven by power-per-mass rather than by a fixed altitude or speed, which is the answer
+  to "the correct altitudes and the correct speeds": there is no threshold table, there is
+  a heat balance, and the altitude and speed at which it bites fall out of it. The
+  atmosphere heights are deliberately UNSCALED against the 1:20 inner system.
+- **Parachutes** function, deploy, and sway — and **the canopy was drawing beside the
+  rocket like a flag**, which is the one thing that was fixed. `chuteEmit` took "up" to be
+  planet-frame (0, 1), which is the local vertical at exactly ONE longitude and nowhere
+  else; at the pad's longitude that direction points along the ground. It now hangs from
+  `vert = wvAngle(s_bodyOrigin[b])` — the radial direction, the same one `cameraUp`
+  projects to screen up — plus the sway angle. `scratchpad/p17t/t044` is the flag;
+  `p17u/t045` and `t048` are the fix.
+
+Eight further findings — an unguarded divide in `orbit.c`, a heating read that
+under-reports because the momentum clamp lands before it, two clamps that can sum to
+twice the bound, a 4x area snap at drogue-to-full, no overspeed rip — are recorded in the
+code-vault log and left alone. They were found while auditing, and finding a thing is not
+authority to change it.
+
+### 17.4 — what is proven, and what is not
+
+Proven by looking: **`scratchpad/p18k/t089`** — a rocket flown off the pad and dropped
+onto the assembly bay, a bright fireball sitting ON the roof corner, the craft gone. The
+flight terminated at the roof and not at ground level, and at 30 m and 25 m/s the only
+path to that is a contact. **`p17u/t045`** and **`t048`** — the canopy overhead, inflated,
+on risers, at two different sway angles over a tilted hull.
+
+Not proven: nothing has run on hardware (H56-H60 in `HARDWARE-TESTS.md`), the 4 and 12 m/s
+BOUNDARIES are pinned only in `tests/test_impact.c` and not on screen, and Azahar's GPU
+timer is a stub so the vertex cost of the fireball is unmeasured on device.
+
+---
+
+## Phase 18 — the electrical spine, the flip button and the trash band (2026-08-24)
+
+steve's overnight brief of 2026-08-24 is one long request covering parts, art, physics, UI,
+settings, the updater, EVA and a bug audit. It is too large to be a phase, so it is being
+worked as P18 through P24. P18 is the part of it that is INVISIBLE — the simulation layer
+everything later stands on — plus the two controls he added two minutes afterwards.
+
+### 18.1 — electricity in the part format — DONE
+
+`source/sim/part.h` gains `charge_max` (JOULES), `solar_output`, `rtg_output`, `power_draw`
+(WATTS) and `probe`. Same rule as every capability in that file: the number IS the flag, and
+zero means "not one of those". `partIsBattery`, `partIsSolar`, `partIsRtg`,
+`partDrawsPower`, `partIsProbe` and `partPeakOutput` read them. `partIsCommand` was widened
+to `crew > 0 || probe > 0`, which is what makes an unmanned satellite legal to launch.
+
+### 18.2 — `source/sim/electric.{h,c}` — DONE
+
+The bank: capacity, charge, generation, draw, and a per-stage-group split so a jettisoned
+stage takes its own batteries with it. Solar output falls off with distance from the sun
+(`ELECTRIC_SOLAR_REF_DIST`) and is floored at `ELECTRIC_DARK_FRACTION` on the night side
+rather than at zero. Host-tested in `tests/test_electric.c`.
+
+### 18.3 — the flip bit — DONE
+
+`craft.h` gains `flip`, carried through eighteen hull and node sites, `editorFlip`,
+`editorMirror` and craftfile VERSION 2. THE DEFECT THIS FOUND IS THE LESSON OF THE PHASE:
+the whole sim side was green across sixteen host checks and the button still did nothing on
+screen, because `PartSprite` had no flip field and `partDrawBuild` never looked at one. The
+render half is a swap of the quad's `u0` and `u1` — mirroring the GEOMETRY instead would
+reverse the winding, and the pipeline culls back faces, so a flipped part would simply stop
+being drawn.
+
+### 18.4 — the trash band — DONE
+
+Drag a part to the bottom `CANVAS_GROUND_Y` pixels of the canvas and the band lights hazard
+amber; release and the part is gone. Stylus only, because on an Old 3DS this scene already
+spends A, B, X, Y, L, R, SELECT and the whole D-pad, and START belongs to `main.c`.
+
+### 18.5 — the atlas takes the last of the texture — DONE
+
+`PARTS_W` 384 -> 640, `ATLAS_STAR_X` 512 -> 768. The star tile MOVED rather than shrank: it
+is drawn at 1:1 texel-to-pixel and that is the one mapping in the atlas that cannot absorb a
+rescale. There is no reserve left; the next family needs a TALLER atlas, and `ATLAS_H` is
+the divisor in every V calculation in `gfx/atlas.h`.
+
+---
+
+## Phase 19 — the parts catalogue, 31 -> 48 (2026-08-24) — DONE
+
+Seventeen parts and an eighth browser category, answering the catalogue half of the brief.
+Full detail is in the code-vault log entry of 2026-08-24 06:40; the two things worth having
+here are the decisions, because both are the kind that get re-litigated:
+
+**The 2 m and 4 m tank families were NOT renamed** into a tidy size matrix. Part ids are
+what `sim/craftfile.c` writes into a save, so renaming them silently breaks every craft on
+the card. Both of those widths already had three or more rungs; the 1 m width had none, and
+that gap was the whole job.
+
+**The browser rail could not simply take an eighth entry.** `RAIL_Y` 8 plus seven entries at
+pitch 34 minus `RAIL_GAP` 6 is 240 — the top screen EXACTLY. An eighth at that pitch starts
+at y 246 and is never drawn, and the failure is silent. `RAIL_ENTRY_H` is now 24 and
+`RAIL_GAP` 4, giving pitch 28 and a total of 228.
+
+Verified: 48 sprites packing into 184 rows, `--check` byte-identical, `tests: 3248 passed, 0
+failed`, a clean device build, the sprite art looked at family by family at 6x, and an
+Azahar run showing all eight rail entries drawn and the ELECTRICAL grid open with its five
+parts wearing their new art.
+
+---
+
+## Phase 20 — flight systems (2026-08-24) — DONE
+
+Electricity, the flight instrument panel, and the three things in the brief that were meant
+to move and did not. Full detail in the code-vault log; the parts worth keeping here are the
+four bugs, because every one of them was invisible from the code and only fell out of a
+screenshot.
+
+**The flight bottom screen is a C3D target, not a console.** The forward note below said it
+was a text console and that the job was a layout problem. It was wrong: `scene/flighthud.c`
+draws quads and glyphs against the atlas and the font sheet exactly as the editor does, so
+gauges were possible and the readout is not competing for console rows. Recorded because the
+mistaken version of that sentence is what nearly turned this into a much smaller feature.
+
+**BUG — a parked craft never runs its mechanisms.** `worldStepBody` tests `s_landed[].landed`
+FIRST and returns from inside that branch without calling `craftBodyStep`, which is correct
+for the solver and fatal for anything inside that step which is a clock rather than a force.
+The gear fraction and the parachute state machine are both in there, so a rocket on the pad
+accepted SELECT+X, set `legs_out`, and then held `leg_frac` at 0.0 for ever. Fixed with
+`craftBodyStepGear` (`phys/craftbody.c`), called from the parked branch on UNWARPED dt —
+a mechanism is something the player watches, unlike heat, which is a process they wait out.
+Rails bodies deliberately do NOT get it: `craftbody.h` says a rails body holds its pose until
+it is handed back, and changing that is a design question, not a bug fix.
+
+**BUG — the SELECT chords were order-sensitive.** Both read "SELECT is held AND the other key
+went down this frame", which quietly demanded SELECT strictly first. Measured through the
+harness: X-then-SELECT reads `1028` (`KEY_X|KEY_SELECT`) and fires; SELECT-then-X reads `4`,
+SELECT alone. `SEL_CHORD` in `world.c` now fires on whichever key COMPLETES the pair, and
+`main.c`'s pause-menu suppression matches it.
+
+**BUG — the HUD dirty digest did not include the gear.** `hudDigest` gates the whole bottom
+redraw, and a craft parked on the pad moves nothing else in it — so `p20legs9` has the struts
+fully out on the top screen and `GEAR UP` in the footer of the SAME frame. Any new field the
+footer prints must go into that digest or it will never appear on a parked craft. Docking
+state was added to the same word when it was written, for the same reason.
+
+**BUG — the separation puff fanned the wrong way.** Found and fixed during the particle work;
+the debris spread against the seam normal instead of along it.
+
+**Docking feedback, not docking mechanism.** The magnet, the soft weld and the link table all
+worked already and were left alone. What was missing was any way to know: the footer now
+reads `DOCKING - HOLD STILL` while the ports are being pulled and `DOCKED` for five seconds
+after the weld, and only for the player's own craft. Undocking stays on staging, which is
+what already cuts the seam.
+
+**Not changed, and reported instead: the Sun, Jupiter and Saturn are not landable.** All the
+other bodies are, and always were. Those three have a `kill_radius` by documented design —
+they have no surface — so making them landable is a design fork and his call, not a bug.
+
+Verified: `tests: 3309 passed, 0 failed`; a clean device build; and on Azahar, `p20legsA`
+toggling the gear both ways with the top screen and the footer agreeing at every step —
+struts absent / `GEAR UP`, struts out / `GEAR DOWN`, struts absent / `GEAR UP`. NOT verified:
+the flame's per-frame flicker, which is real in the sim and sub-pixel at flight zoom, and the
+docking TRIGGER, which needs two craft in orbit and is beyond what the key harness can fly.
+
+---
+
+## Phase 21 — the builder screen looks like a product (2026-08-24) — DONE
+
+**What he asked for:** *"refine the builder. So the buttons look better. The UI looks
+better… Make it look like from a project to an actual released game… like a game that's
+been on the Apple App Store."*
+
+**The one new primitive.** `uiDrawButton` in `gfx/uidraw.{h,c}` — a fill plus four one-pixel
+bars, light along two sides and dark along the other two, with `pressed` swapping which two
+get which. 30 vertices. It is a primitive and not `uiDrawRect` + `uiDrawOutline` at each call
+site because an outline is one colour on all four sides and a bevel is two, and written out
+per button the light would eventually come from a different direction in different corners of
+the same screen — which is exactly what makes a UI look homemade. The edge colours are
+DERIVED from the fill (lightened/darkened by `bevel`), not passed, so every button in the
+project is lit by the same lamp and a new one cannot get it subtly wrong. Both derivations go
+through a clamp: a fill near white would otherwise produce a highlight above 1.0, which
+`vertexPackRGBA` wraps rather than saturates, so the light edge would come out DARK on
+exactly the brightest buttons.
+
+**Pressed state.** `s_btnHeld` in `scene/editor.c`, an enum of the four chrome buttons, set
+at each button's press site and cleared in `dragEnd()`. It exists because these buttons act
+on PRESS, not on release — the press is over in one frame, so without a latch there is
+nothing left to draw depressed while the stylus is still down. The plate also dims by 0.06 as
+well as inverting the bevel: two one-pixel bars on a 240 px screen, under the player's own
+hand, are not reliably visible, so the fill change is what actually carries "you are touching
+this" and the bevel is what makes it look like a button in the first place. Glyphs sink one
+pixel with the plate.
+
+**LAUNCH is the one accented control.** Solid Orbit teal (`#3FD0C9`) with a VOID label,
+against the neutral bevelled chrome everything else uses. Decided rather than asked: a
+primary action drawn identically to the zoom buttons is a primary action nobody finds. Only
+BRANDING.md colours were used, so this is a re-emphasis inside the existing palette and not a
+new look.
+
+**The canvas-framing bug, found by looking.** `p20legs3_bot_t046_none.png` showed a loaded
+craft as the pod's nose alone at the very bottom edge, everything else off-screen. Cause: the
+view opens with craft (0,0) at `CANVAS_ORIGIN_Y` 48 px (≈4 m up the screen) and craft space
+puts +y along the rocket's own up, so every part below the pod is at negative y and hangs off
+the bottom. Fixed by `frameCraftInView()`, which fits `craftBounds` into the free canvas
+window — inside the stage panel, the zoom column, the ground band and the LAUNCH button — and
+picks the zoom to match, clamped to `CANVAS_PPM_MIN`/`MAX`. Called from the craft-store POLL
+and not from the R press, because on the press `s_craft` still holds the previous craft;
+framing there would frame the old one. Load only, never on an edit: reframing under a
+dragging hand is the one thing a build screen must not do.
+
+**The toast/LAUNCH collision, found by the same looking.** `drawToast` sat flush in the
+top-right corner — "the one corner of the canvas nothing else uses", which stopped being true
+in P15 when LAUNCH moved there. The overlap showed on the press that matters most: refusing a
+pod-less launch fires `TOAST_FAIL`, so the amber bar was drawn across the top strip of the
+plate being held down. Moved to hang off LAUNCH's bottom edge, sharing its right margin, and
+derived from `LAUNCH_MARGIN`/`LAUNCH_H` so resizing the button carries the bar with it.
+
+Verified on Azahar, all four by screenshot, each with a control arm in the same frame:
+`p21ui_bot_t046_none` — the whole five-part craft framed and centred where `p20legs3` had
+shown the nose alone; `btncmp.png` — zoom minus held, light edge moved top→bottom and glyph
+sunk, while the plus in the SAME frame stays released; `flipcmp.png` — the same for FLIP;
+`p21ui2_bot_t086_none` — the four SELECT rows as bevelled plates with the amber outline still
+marking the selected one; `p21ui2_bot_t102` — LAUNCH depressed under the no-pod refusal; and
+`p21toast_bot_t052` — the same refusal after the fix, amber bar clear of the plate. Device
+build clean after every edit.
+
+---
+
+## Phase 22 — settings, and an updater that answers (2026-08-24) — DONE
+
+**What he asked for:** *"don't forget the whole options thing. How I want you to add basic
+settings, like graphics or visual audio, all this kind of stuff. Also, refine the update
+because all the text is clipping on the update section. Make sure the update is on button. I
+can click check for update. It'll come back, and it will say, like, yes, there's an update
+available or no there isn't."*
+
+**OPTIONS opened the updater, and the volume was a squatter on its bottom screen.** Two
+unrelated things sharing one door, with the volume slider bolted onto the panel because there
+was nowhere else for it. OPTIONS now opens a settings list; the updater is one row on it.
+
+**The list is a VIEW of scene/title.c, not a scene.** A scene would have to be threaded
+through seven dispatch sites in main.c to gain nothing — this screen has no simulation, no
+camera and no lifetime beyond the menu it was opened from.
+
+**Five rows, every one of them wired.** config.h's opening rule is that a switch with
+nothing behind it is worse than no switch, so: VOLUME (`configSetVolume`, applied to the
+mixer on the frame it changes), PARTICLES (`configParticles`, already read by the plume, the
+staging puff and the reentry sparks), TRAJECTORY (new — `configTrajectory`), METRICS
+(`configMetrics`), and UPDATES, which opens the panel. Every change is written to
+`sdmc:/apsis/config.txt` immediately.
+
+TRAJECTORY is gated at the DRAW and not at the solve. `sampleTrajectory` also feeds the Ap/Pe
+readouts and the manoeuvre-node maths, so skipping the solve would have turned a view setting
+into a gameplay one. Gating the draw drops the line layer's fill and nothing else. Doing it
+exposed a latent bug: `s_mkScr.soi_initial` was never cleared alongside `ap_label` and
+`pe_label`, which only mattered on frames where the marker build is skipped — rare before,
+every frame now. Left unset the font pass would keep drawing the last hand-off letter at a
+stale position. Cleared.
+
+**The clipping he reported was three collisions, not one**, and all three were visible in a
+single screenshot (`p22upd_top_t044_none.png`):
+
+1. The title's CREDIT lines sit at y 92 and 106, inside the panel body — and the body is a
+   RECT in the atlas span while the credit is FONT in the span after it. Near-opaque or not,
+   a panel cannot cover something painted on top of it. The credit read straight through the
+   header and the rule. Fixed by not drawing it while a panel is open; more alpha would never
+   have helped.
+2. The header is scale 2, so 24 px tall starting 8 px into the panel, and the rule sat 26 px
+   down. It went through the letters. `PANEL_RULE_DY` is now 36 — derived from the header's
+   cell height.
+3. `PANEL_ROW_STEP` was 11 against a `FONT_LINE_PX` of 12, so consecutive rows overlapped by
+   a pixel. Now 13.
+
+A fourth was found while fixing them: at three message lines the third would land on the
+progress percentage. The message is capped to ONE line whenever a bar is on screen, which
+makes the collision impossible by construction rather than by hoping every DOWNLOADING
+message stays short.
+
+**The check is a button now.** `CHECK FOR UPDATE` is a plate on the touch screen; the same
+plate reads `INSTALL NOW` when there is something to install, `RESTART NOW` once it is in,
+`PLEASE WAIT` (flat, unpressable) while the worker owns the job, and `UNAVAILABLE` on a
+.3dsx. `BACK` is a button too. Both feed the SAME switch the A key feeds, so there is exactly
+one description of what each state does. The answer he asked for is the header plus the two
+version rows: UP TO DATE / UPDATE AVAILABLE, INSTALLED 1.4.0, NEWEST v1.4.0.
+
+**And the panel's bottom screen was frozen.** `screenMarkBottomDirty()` sat AFTER the early
+return into `panelUpdate`, so with the panel open the touch screen kept whatever frame it had
+when the panel opened. Invisible while that screen held a slider that only moved on touch;
+immediately visible once it held a state-driven label — the first run of the new buttons
+showed the top screen reading UP TO DATE over a bottom screen still reading PLEASE WAIT. The
+mark moved above the branch.
+
+Verified on Azahar: `p22set_t028_A` — the five rows drawn, VOLUME highlighted with its teal
+edge, 80% between a minus and a plus, ON/ON/OFF/OPEN down the list, and the top screen
+carrying the heading and the help line for the highlighted row. `p22set3_bot_t072_none` — the
+live CHECK FOR UPDATE plate. `p22set3_top_t096_none` — after TAPPING it, UP TO DATE with
+INSTALLED 1.4.0 and NEWEST v1.4.0, no text crossing anything. Host suite `tests: 3309 passed,
+0 failed`; device build clean. NOT verified: the DOWNLOADING and INSTALLING states and their
+progress bar, because reaching them needs a GitHub release newer than this build — the states
+themselves are drawn by the same three call sites as the ones that were exercised.
+
+---
+
+## Phase 23 — the astronaut (2026-08-24) — DONE
+
+**What he asked for:** *"maybe add some sort of astronaut leaving the command pod so you can
+walk around and stuff."*
+
+**An astronaut is a LONGITUDE, not a physics body.** `source/sim/eva.h` / `.c` is a new
+host-testable module holding four numbers: whether anyone is outside, their angle about the
+primary, which way they face, and a stride phase. Every frame the draw seats them on
+`terrainRadiusAt(theta)`, exactly the way the launchpad is seated. They were NOT given a
+Box2D body, and the header says why: a body needs a fixture, a contact filter against
+terrain that is regenerated per frame, and a mass that would let a stray craft collision
+launch a person into orbit. Nothing in the brief needs any of that — he asked to walk
+around. The cost of the choice is that an astronaut cannot be knocked over or crushed.
+
+**Which is what makes it testable.** `Makefile.host` globs `source/sim/*.c`, so the sign
+convention, the exit offset, the boarding radius and the stride all landed under
+`tests/test_eva.c` — **41 checks**, and it went red twice on real problems before it went
+green. Once because walking to exactly `EVA_BOARD_M` at a float `dt` overshoots seven metres
+by a few hundred nanometres and `> BOARD_M` then refuses (the boundary test now SETS the
+longitude, with a control check a centimetre outside so it cannot pass by there being no
+radius at all); once because the wrap test placed the craft at `2*pi - 0.001`, which IS
+`-0.001` — the same longitude as the astronaut. Two points that were one point.
+
+**The sign convention is written down because it is not guessable.** Screen-right is
+DECREASING theta, so walking right SUBTRACTS from the angle. It is in the header, in the
+test names, and folded into `evaProject` so the figure's facing and its motion cannot
+disagree.
+
+**SELECT+B, chosen by elimination.** Every key on an Old 3DS is bound. Only X, Y and B
+already carry a SELECT chord and can therefore have their solo meaning suppressed, and A was
+refused outright: A both stages and deploys the chute, and gating the most important control
+in the game behind *as long as you are not also touching SELECT* is a way to lose a rocket.
+Warp-down on B is now gated on SELECT not being held, exactly as warp-up on Y already was,
+and `source/main.c`'s chord suppression gained `KEY_B` — without that, releasing the chord
+opened the pause menu and the hatch never opened. That is the same failure the legs chord had
+before the suppression block existed.
+
+**The hatch only opens on a landed, crewed craft.** `worldCraftLanded()` and a scan for a
+part with `crew > 0` — crew, deliberately, and not `partIsCommand`: a probe core commands a
+rocket and has nobody in it. A refused press is not silent; it sets a 90-frame flag that puts
+`NO CREW ABOARD - CANNOT WALK` or `TOO FAR FROM THE HATCH` in the footer, in Alert.
+
+**Every rocket control is dead while they are outside**, behind one `flying` flag read at the
+top of the input block — throttle, steer, translate, stage, RCS, legs and chute. Not
+tidiness: the astronaut only ever leaves a LANDED craft, so a throttle press from outside
+would light the engines of the rocket they are standing beside. The one control NOT gated on
+`flying` is the chord itself, because that is what ends the EVA.
+
+**Three new FlightHud fields, and all three are in `hudDigest`.** The digest is the
+bottom-screen dirty test; the P20 landing-gear bug was a field the footer printed that the
+digest never hashed, so on a parked craft — which is the only place an EVA can happen, where
+nothing else in the digest is moving — the footer would never have changed. `eva_on`,
+`eva_board` and `eva_denied` went into the flags word as bits 256, 512 and 1024.
+
+**Two art defects were found by looking at the first run's screenshots and fixed.** At
+`step == 0` both legs sat at the same s, so a standing astronaut read as a pedestal; and both
+arms started at s = 0, inside a torso spanning ±0.12H, so they were invisible in every frame
+of `p23eva`. The legs gained a constant splay and the arms hang from shoulders set ±0.03H
+outboard, swinging opposite their own leg, the near one a shade down so it stays visible when
+it crosses the chest. The splay is 0.075H and not 0.055H for a measured reason: at four taps
+of zoom the whole figure is about seventeen pixels tall, and 0.055H put the leg centres two
+pixels apart, which the boots then re-merged.
+
+**Verified.** Host suite `tests: 3350 passed, 0 failed` (3309 + 41, and red twice first);
+device build clean with `-Wdouble-promotion` at zero. On Azahar, the whole cycle:
+`p23eva_bot_t076` the footer live in teal; `p23eva_top_t098` the astronaut standing beside
+the rocket; `t118` walked right with the camera following and the legs split into a stride;
+`t138` walked left with the whole figure FLIPPED, visor and backpack swapped; `t150` boarded,
+figure gone, footer back to `SUN 100%`, camera back on the rocket with no jump. The pose fixes
+were re-photographed in `p23pose`. **NOT verified:** an EVA on any body other than Earth, and
+an EVA from a craft landed on a slope — every run was from the pad.
+
+---
+
+## Phase 24 — the bug audit (2026-09-03/04) — first wave landed
+
+Four sub-agents were dispatched in parallel, each with a read allowlist, a hard ban on
+reading `scene/world.c` whole (7,919 lines), and a checklist of the bug families this
+codebase has actually produced before. Every finding was re-read in the source by hand
+before anything was touched; the ones below are the ones that survived that.
+
+**The best find was not theirs.** It came out of BUILDING the check for three of their
+findings. `scratchpad/p24quit` quits the builder to the title and then re-enters world 1:
+`t052` is the pause menu, so the first input landed; `t090` is the world list, so the second
+input landed; `t106` is **the title menu again**. The builder never drew a frame. Grep then
+showed `s_wantTitle` is SET at `editor.c:1651` by QUIT TO TITLE and cleared nowhere in the
+process — `main.c` reads `editorWantsTitle()` on the frame after `editorUpdate`, sees a
+request left over from the previous visit, and bounces straight back out. **The first quit
+out of the builder poisoned the builder for the rest of the run.** Nothing in the three
+findings I was testing would have surfaced it.
+
+### What was fixed
+
+1. **`scene/editor.c` — the scene never reset itself.** `editorInit` now clears
+   `s_wantTitle`, the drag (`dragEnd()`), `s_menuOpen`, `s_menuSel`, `s_penDown`,
+   `s_selSlot`, `s_selPart`, `s_stageRow`, `s_saveConfirmArmed`, `s_toast`, `s_toastKind`
+   and `s_ioLoading`. Before this, every one of them survived a scene change: re-entering
+   the builder could open with the pause menu already up, a part still stuck to the pen, or
+   a stale toast.
+2. **`scene/editor.c` — the overwrite confirmation was invisible.** Arming it draws a
+   prompt and changes nothing else on that frame, so the C20 canvas digest saw no change,
+   the bottom target was never redrawn, and `OVERWRITE SAVED CRAFT?` stayed unseen until
+   something unrelated moved. `CanvasState` gained a `saveArmed` field. A confirmation
+   nobody can see is worse than none, because the second L press then saves.
+3. **`scene/editor.c` — R (load) now disarms that confirmation.** Arming with L then
+   pressing R left the flag set across the load, so the prompt reappeared over a craft
+   nobody had armed a save against.
+4. **`scene/editor.c` — QUIT TO TITLE now closes the pause menu on its way out**, so the
+   last frames of the scene do not draw the overlay over a craft already leaving.
+5. **`sim/craftfile.c` — the group field had no ceiling.** Only `group < 0` was refused.
+   `craft.h:243` has flight finding every island by scanning `0..CRAFT_GROUP_MAX-1`, so a
+   part filed under group 8 parsed, loaded and DREW in the editor, then never got a body at
+   launch: a part the player can see and cannot fly, with nothing printed anywhere. Every
+   in-game path that assigns a group already refused past the ceiling (`placement.c` twice,
+   `docking.c`); the file loader was the one path taking the number from outside.
+   **Test written first, watched go red:** `tests: 3350 passed, 6 failed`, three checks
+   failing on `a group at the island ceiling is refused`. Green after the fix at
+   `tests: 3356 passed, 0 failed`.
+6. **`scene/world.c` — the flight HUD digest went one bucket stale.** Three of the twenty
+   digest fields truncated a value that `flighthud.c` PRINTS rounded. TWR ticking
+   1.234 -> 1.236 at a held throttle prints 1.23 -> 1.24 while `(int)(twr*100)` stays 123
+   both times, so the footer kept the old digit until something else moved. A `hudRound`
+   helper (round half away from zero, matching `%.1f`, and written out rather than
+   `lroundf` because altitude is signed) now covers the km branch of altitude, TWR, and the
+   tonnes branch of mass. The metre, m/s, kg and kelvin rows are printed with `%d` and are
+   deliberately still truncated, because truncation is what matches them.
+7. **`scene/world.c` — the HUD dirty test cached across a scene change.** `have` was a
+   function static inside `gatherHud`; the bottom render target is shared with the title
+   screen, which draws its menu on it. Fly from the pad, quit, fly the same craft again, and
+   the first digest of the new flight is bit-identical to the last of the old one — same
+   body, parts, full tanks, zero throttle, zero altitude. `memcmp` saw no change, so the
+   screen was never marked dirty and the flight ran under a picture of the title menu. Now a
+   file static, `s_hudDigestHave`, cleared by `worldInit`.
+8. **`scene/world.c` — docking merge lost the charge.** The merge copied `fuel.remaining[]`
+   across for the absorbed group and not `power.charge[]`, out of an identically-shaped
+   table (`sim/electric.h`: one float per craft slot, "shaped exactly like sim/fuel.h, on
+   purpose"). A half that had been drifting in shadow on its probe core came back aboard
+   with the survivor's stale copy of those slots — whatever they held at the moment of the
+   SPLIT: a flat battery reading full, or a charged one reading dead.
+9. **`phys/craftbody.c` + `.h` — the docking weld rebuilt the world sixty times a second.**
+   `dockingStep` wrote velocity through `craftBodySetState`, which also replants the body's
+   physics frame and rebuilds its terrain chain — and, over the pad, the VAB collider — per
+   body, per frame, for the whole length of the magnetic pull. New `craftBodySetMotion(cb,
+   v, spin)` writes velocity and spin only, in whatever frame the body already has.
+   `craftBodySetState` stays heavy on purpose: it is for the moments a craft ARRIVES
+   somewhere. Frame maintenance during flight is `craftBodyStep`'s job and it already does
+   it on its own schedule.
+
+### Verified
+
+Host suite `tests: 3356 passed, 0 failed`, device build clean. The quit-to-title fix has
+both arms: `scratchpad/p24quit` `t106` is the title menu (RED, bug present) and
+`scratchpad/p24quit2` `t106` and `t112` are the builder canvas with the LAUNCH button, the
+zoom pair and the ground band (GREEN, bug gone). The craft-file ceiling has both arms too,
+quoted above.
+
+**NOT verified, and honestly so:** fixes 6, 7, 8 and 9 are compiled and host-green but have
+no visual proof. 6 and 7 need a second flight of the same craft after a quit; 8 and 9 need
+two craft docked in orbit, which the input harness cannot practically set up — an orbital
+rendezvous by scripted key presses at 25% emulator speed is not a check that could be
+trusted even if it ran.
+
+> **6 and 7 are verified now.** The second-flight run those two needed got built for a
+> different reason (below) and covers them: `scratchpad/p24relaunch_green` `t202_none`
+> bottom screen is the live HUD of a SECOND flight in the same process — Earth, PARTS 3,
+> FUEL 100%, THROTTLE 0%, ALT 49 m — drawn over the flight scene and not over a leftover
+> picture of the title menu. 8 and 9 (the docking merge) remain unproven for the reason
+> stated above, which has not changed.
+
+### Wave 3 — the audit's own siblings, and the save proven on disk
+
+Three more sub-agents, on the orbital layer, the craftbody physics layer, and the
+title/settings/`main.c` layer, each with an explicit read allowlist. Every finding re-read
+by hand before anything was touched; two of the three agents' best material was a list of
+things that turned out to be correctly guarded, which is recorded in the vault so the next
+wave does not re-flag them.
+
+10. **`scene/world.c` — `s_wantExit` set by QUIT TO TITLE, cleared nowhere.** `main.c` owns
+    the loop, so the flight scene cannot tear itself down; QUIT raises a request and
+    `main.c` breaks on it next frame. Its outer `while (scene >= 0)` then re-enters
+    `worldInit` in the same process with every static as the last flight left it. **The
+    second launch of a session read the first flight's request on frame one and bounced
+    back to the title. For the rest of the process.** This is `s_wantTitle` in `editor.c`
+    exactly — the reason wave 3 went looking for siblings at all. `s_paused` was the second
+    half, hidden behind the first: QUIT leaves the menu open, so with only the flag fixed
+    the next flight would have begun under an overlay nobody opened. `worldInit` now clears
+    `s_wantExit`, `s_paused`, `s_pauseSel`, `s_savedFlash` and `s_savedOk` as one block.
+
+11. **`phys/craftbody.c`, `compileGroup` — the old body was destroyed before the new one was
+    built.** Its own comment said the caller could "decide whether a failure here is fatal",
+    and neither caller decided. A failed `craftBodyRebuild` therefore left `cb->body` NULL
+    on a `CraftBody` still in `s_body[]`, still drawn, still read for the HUD — and
+    `craftBodyOrigin`, `craftBodyDrawRot`, `craftBodyComState`, `craftBodyAltitude`,
+    `craftBodyGroundClearance` and `craftBodyMass` all call into Box2D with no NULL check.
+    A decoupler firing on a stack whose surviving half welds to a polygon Box2D refuses was
+    a null dereference on the next draw, not a refused separation. Fixed by REORDERING —
+    build into a local, add the polygon, then destroy the old one and swap — so a failure
+    changes nothing at all. Six NULL checks in six accessors would have papered over it.
+
+12. **`scene/world.c:1863-1868` and `:2040-2048` — an orphaned Box2D world.** Both read
+    `if (!craftBodySplit(...) || !craftBodyRebuild(src))` and rolled back by reassigning
+    part groups. `craftBodySplit` cleans up after its own failures; it does not undo a split
+    that SUCCEEDED. When the split worked and the rebuild did not, `dst` held a live world
+    and body, `s_bodyCount` was never incremented, and `worldExit` only walks up to
+    `s_bodyCount`. The `||` was hiding two failures that need different cleanup; both sites
+    are now two arms and the rebuild arm calls `craftBodyExit(dst)` first.
+
+13. **`phys/craftbody.c`, `craftBodyInit` — false returned with the world still live.** If
+    `buildGround` left `cb->ground` NULL the function returned false with the world and body
+    allocated, contradicting the header's "false means it built nothing" promise that all
+    three callers rely on. Unreachable today (`WIN_POINTS` is a fixed 48 against a Terrain
+    with a positive radius); closed so the path is honest before a terrain gains a failure
+    mode.
+
+### Verified — wave 3
+
+Both arms of 10, on the emulator, same step list, only the build differing.
+**RED** (`scratchpad/p24relaunch_red`): `t072_none` is the first flight on the pad;
+`t168_none` is the builder on the second visit, holding the loaded craft with LAUNCH live;
+`t194_none` is **the APSIS title screen**. **GREEN** (`scratchpad/p24relaunch_green`):
+`t202_none` is the rocket back on the pad, FPS 59.83, with the live flight HUD under it and
+no pause overlay — which proves the `s_paused` half as well as the `s_wantExit` half.
+
+**And the save format proven ON DISK.** That run wrote
+`sdmc:/apsis/worlds/w1/world.sav`, 734 bytes, beginning `apsis-world 3` and carrying a
+`charge 3` line. Until this file existed the version bump and the battery persistence were
+host-green and nothing more. It also proves `worldstore.c`'s write-aside-then-rename on a
+real FAT filesystem for the first time: the directory holds `craft.txt` and `world.sav` and
+no `.tmp`.
+
+### Found in wave 3, deliberately NOT fixed
+
+- **`sim/orbit.c:99-170`, `orbitSolveKepler`** — caps at 24 elliptic / 64 hyperbolic
+  iterations and returns whatever it last computed, with no way for a caller to learn it did
+  not converge; all three callers treat the answer as converged. Adding that signal changes
+  the signature and every caller's error handling, which is an architectural decision rather
+  than a bug fix.
+- **`sim/orbit.c:329`, `orbitFromState`** — a `mu <= 0` would make `h_floor` NaN and silently
+  disable the radial-degeneracy guard, since every NaN comparison is false. `mu` is always
+  `bodyMu()`, positive by construction, on every traced path.
+- **`sim/terrain_chunk.c:136-173`, `terrainCacheArc`** — its returned chunk pointers alias
+  and are overwritten under the caller once one call asks for more than `TCHUNK_SLOTS` (32)
+  distinct chunks. The function has no callers anywhere in the tree.
+
+### Wave 4 — the gfx layer, the sim gameplay layer, and the editor
+
+14. **`sim/staging.c:77-94`, `stagingSplitAt` — the group-id ceiling, missing on the only
+    path that mints an id in FLIGHT.** `sim/placement.c` guards it twice, `sim/craftfile.c`
+    guards it on load, and craftfile.c's own P24 comment lists the sites that guard it and
+    does not list this one. Ids are never recycled on purpose, so the EIGHTH separation of a
+    flight computes 8 — `CRAFT_GROUP_MAX` — whether or not the earlier boosters have long
+    since been evicted. Nothing crashed, which is exactly why it was invisible:
+    `scene/world.c` builds bodies with `for (g = 1; g < CRAFT_GROUP_MAX)`, so the subtree
+    moved into an id no body is ever built for. **A stage the player watched fire and then
+    never saw again** — drawn by nothing, simulated by nothing, reported nowhere. Now a
+    refusal, not a clamp: both callers already treat a negative return as "this separation
+    does not happen" and put the part groups back, so the player gets a dud decoupler on a
+    rocket that is still whole. Clamping to 7 would have welded the new stage to whatever was
+    already flying under that id, across whatever distance was between them.
+
+15. **`gfx/trajdraw.h:88-89` — the apoapsis and periapsis labels were nine digits wide.**
+    `"AP %.0f KM"` into `char[16]` leaves nine digits, and nine digits of kilometres runs out
+    just past Neptune's orbit at this scale. `snprintf` truncates rather than overflows, so
+    this was never a crash — the label quietly loses its `" KM"` and then its last digits,
+    which a player reads as a SMALLER apoapsis rather than as a broken string. Widened to 24.
+
+### Verified — wave 4
+
+Fix 14 has both arms, on real output, from a new section in `tests/test_staging.c` that
+builds an eight-decoupler stack and fires it dry. **RED**, before the fix:
+
+```
+FAIL  the cut that would mint CRAFT_GROUP_MAX is REFUSED  (got 8, want -1)
+FAIL  ...and nothing moved while it was refused  (got 1, want 3)
+FAIL  no part is filed under an id no body is ever built for  (got 2, want 0)
+FAIL  ...and still believes it can stage
+```
+
+`got 8` is the bug stating itself, and `got 2` is the payoff check — two parts sitting in
+group 8. The seven cuts before it are asserted BY VALUE (1 through 7), so a guard that
+refuses too early fails there instead of passing the ceiling case for the wrong reason.
+**GREEN**, after: `tests: 3393 passed, 0 failed`. Device rebuilt clean from `make clean`,
+because `gfx/trajdraw.h` changed a struct size and the Makefile has no header dependencies.
+
+Fix 15 is a buffer width with no visual proof, and is stated as such: the orbit that would
+show it takes a burn well past Neptune to set up.
+
+**Addendum, written 2026-09-07 — two wave-4 fixes that were missing from this section.**
+Noticed while the wave 5-7 sections below were being back-ported from the vault log: the
+log's wave-4 entry records four pieces of work and this section only ever carried two of
+them. Recorded here rather than renumbered, so items 14 and 15 keep the numbers anything
+else may already cite.
+
+- **`editor.c` second-visit state.** `s_catPartCount`, `saveArmed` and `ghostRot` all
+  survived leaving and re-entering the builder, so the second visit began with the first
+  visit's category count, a save button still armed from last time, and a ghost part
+  carrying the previous rotation. Reset on entry.
+- **`dockingCanCapture` and coincident ports.** This one IS written up below, as Wave 5 item
+  17, because that is where its RED/GREEN proof lives in the log — the vault documents it
+  under both waves and it is placed once, next to its evidence.
+
+---
+
+### Wave 5 — the save-file parsers, and what a card is allowed to fail at
+
+Five parallel sub-agents swept the parts of the tree waves 1-4 had not reached: the two text
+parsers that read files off the SD card, the four world/craft slot files, `sim/docking.c`'s
+remaining functions, and eleven `sim/` gameplay modules. Every finding below is either fixed
+with a red-then-green proof, or reported without a fix and labelled as such.
+
+16. **`sim/worldsave.c` + `sim/craftfile.c` — both save parsers accepted `nan`, `inf` and
+    `9e999`.** Both formats validate a number with `strtod` plus an end-pointer check, which
+    rejects `1.5x` and the empty string and nothing else — `strtod` is C99-conformant, so
+    `nan`, `inf`, `infinity` and an overflowing literal like `9e999` (returns `HUGE_VAL`) all
+    consume their whole token and pass. Test written first, a control arm loads an untouched
+    save, then each of `nan`/`inf`/`-inf`/`9e999` is substituted into the `time` line in
+    place. RED, verbatim:
+    ```
+    FAIL a save saying the sim time is nan is refused (!ok)
+    FAIL and the world was left exactly what worldSaveClear defines as empty
+    FAIL and the failure said why
+    ```
+    `asDouble` now ends `if (!isfinite(v)) return false;`; `asFloatV` checks again AFTER the
+    cast to float, since `1e300` is a finite double and `+inf` as a float; `craftfile.c`'s
+    `asFloat` got the same guard. Rejected rather than clamped: a NaN reaching the orbital
+    integrator does not error, the craft simply vanishes, and clamping would silently move the
+    player's rocket somewhere they did not put it. Green: `tests: 3417 passed, 0 failed`.
+
+17. **`sim/docking.c`, `dockingCanCapture` — the coincident-capture branch could not run.**
+    The early return for two ports at zero separation sat below the two facing checks; at
+    zero separation `sep` is the zero vector, so both facing dots are exactly `0.0f` and both
+    strict `> 0.0f` tests refuse — a pair that had closed the whole way was rejected as though
+    it were back to back. Not exotic: the soft weld damps the residual gap toward zero on
+    purpose. RED: `FAIL two coincident ports capture` / `FAIL ...and coincident capture is
+    symmetric too`, `tests: 3394 passed, 2 failed`. Fix moves the early return above the facing
+    checks (a zero vector carries no direction to have an opinion about), with a `near_away`
+    guard added beside it — two ports a millimetre apart with the axis reversed — which passed
+    in the RED run, proving the move did not loosen the facing rule for anything actually apart.
+
+18. **`gfx/screen.c` — a fresh bottom target with no frames owed, and a pixel format left
+    half-restored on failure.** `s_bottomDirty` is set once at process load and
+    `screenInitBottomTarget` never re-seeded it, so a second scene visit got a brand-new target
+    with the dirty counter wherever it had decayed to; now re-seeded to `BOTTOM_REDRAW_FRAMES`
+    on every successful create. Masked today only by luck — `title.c:768` marks dirty on its
+    own update. Second: the failure path restored double buffering but not the format switch
+    to BGR8 made just before the create, so a failed create left the console printing 3-byte
+    pixels into a 2-byte framebuffer, over the error message explaining why the game would not
+    start. `gfxSetScreenFormat(GFX_BOTTOM, GSP_RGB565_OES)` added before the existing
+    `gfxSetDoubleBuffering` call.
+
+19. **`scene/slots.c` — three ways to lose a world.** Not host-testable (`<3ds.h>`), so all
+    three are build-verified only. `slotsName`'s `fread(out, 1, len - 1, f)` wraps to
+    `SIZE_MAX` when `len == 0`, turning a bounded read into an unbounded one; guarded, though
+    no caller passes 0 today. `slotsCreate` returned `true` unconditionally after `fwrite`, so
+    a card filling between `fopen` and `fwrite` left a zero-length `name.txt` while
+    `slotsExists()` kept claiming the slot was in use — both `fwrite`'s count and `fclose`'s
+    result are now checked, `fclose` separately because that is where a buffered stream's
+    write actually reaches the card, and the file is removed on failure. `slotsMigrateLegacy`
+    discarded the result of `remove(dest); rename(legacy[i], dest);` in a `void` function with
+    no error path, so a rename failing for any reason destroyed the destination and stranded
+    the legacy file under a name nothing reads any more — both halves of the save gone from a
+    one-shot housekeeping path that reports nothing. Now tries the rename FIRST and only clears
+    the destination if the move says it is in the way.
+
+### Verified — wave 5
+
+Host `tests: 3417 passed, 0 failed`. Device `built ... apsis.3dsx`, zero warnings, after
+touching `slots.c`, `worldsave.c`, `craftfile.c`, `docking.c`, `screen.c`, `editor.c`. Throttle
+and ascent proven for the first time on the emulator (`scratchpad/p24throttle`) — the earlier
+runs had been pressing the circle pad and reading `THROTTLE 0%` as a bug, when throttle is
+D-pad up: `t100` reads `Earth / PARTS 3 / FUEL 50% / THROTTLE 100% / ALT 1493 m / V/S +105 m/s
+/ TWR 2.04`, and `t155` shows burnout and a correct ballistic fall with no chute fitted,
+`THROTTLE 100% / ALT 1113 m / V/S -136 m/s / TWR 0.00 / SKIN 221 K` (SKIN is kelvin ABOVE
+ambient, a delta not an absolute — read before reporting).
+
+### Found in wave 5, deliberately NOT fixed
+
+- `sim/craft.c:154-160`, `craft.c:198-200`, `sim/placement.c:372-377` walk parent chains with
+  no iteration bound. Verified NOT reachable from disk: `craftfile.c:286-309` validates
+  `parent < slot` and rejects `parent == -1` on a non-root, and the editor builds valid trees
+  by construction. A bound on a walk that cannot loop is a cost with no payer.
+- `scene/worldstore.c:73-80` and `scene/craftstore.c:142-149` still do `remove(path)` before
+  `rename(tmp, path)`, leaving a window where neither file exists, by the code's own comment.
+  Closing it properly needs a different scheme on FAT and is a design call.
+- `scene/slots.c:13` — the active slot is read on the worker thread via `slotsActive()` with no
+  barrier. Whether it is exploitable depends on where `worldStoreWait()`/`craftStoreWait()` are
+  called from; not established, so not touched.
+- `scene/flighthud.c:218-266` casts possibly non-finite floats to `int`, UB. Largely mitigated
+  now that the parsers refuse non-finite input at the boundary.
+- `scene/title.c:395-405` leaks the VBO plus `atlasInit()`/`textInit()` if
+  `screenInitBottomTarget()` then fails. Unreachable: `main.c:267-278` treats a scene-init
+  failure as fatal and exits.
+
+---
+
+### Wave 6 — the NaN spelling, the save-replace window, and the vertex budget that stopped matching its arrays
+
+Ten parallel audit agents, settled one item at a time. The through-line is one spelling:
+`x <= 0.0f` is FALSE for a NaN — every comparison against NaN is false — so a guard written
+that way lets through the one value it exists to catch. Several modules already knew this and
+were spelled `!(x > 0.0f)` with a "NaN-safe" comment beside them; this wave found the ones left
+the loose way, sitting within twenty lines of a correct sibling.
+
+20. **`sim/mechanics.c` — three NaN holes in the parachute and landing-leg maths.**
+    `mechChuteArea`'s `if (f <= 0.0f) return 0.0f;` let a NaN `inflate` through to be SQUARED
+    into the area; `mechChuteDrag`'s matching `if (area <= 0.0f || rho <= 0.0f)` mattered most
+    on the RHO half, since air density comes from the atmosphere model, not the canopy, so a
+    healthy chute could still be handed one. Worst of the three: `mechLegStep`'s
+    `if (f < 0.0f) f = 0.0f; if (f > 1.0f) f = 1.0f;` failed both tests on a NaN, and because
+    its result is fed back to the caller and returned next frame, one bad frame made the leg
+    NaN forever — it neither retracted nor extended again and the contact path could not
+    detect a landing. Nine new checks in `tests/test_mechanics.c`, six red before the fix:
+    ```
+    FAIL  a NaN inflation is no area at all  (area == 0.0f)
+    FAIL  a NaN air density is no drag  (f.x == 0.0f && f.y == 0.0f)
+    FAIL  a NaN leg fraction comes back finite  (!isnan(out))
+    FAIL  and a recovered leg still finishes deploying  (got nan, want 1.000000, ...)
+    tests: 3420 passed, 6 failed
+    ```
+    Recovery lands on 0 rather than the current value, deliberately — the one starting point
+    every travel path can reach from. Green: **3426 passed, 0 failed**.
+
+21. **`sim/node.c`, `nodeTimeAtTrue` — an infinite manoeuvre time from entirely finite
+    inputs.** The whole-period jump `k = ceil((after - t) / period); t += k * period` can
+    overflow the SUBTRACTION when `o->t0` and `after` are both finite, legal timestamps far
+    apart on the double range (the sim clock moves under time warp), giving an infinite `k`
+    and `t`; the mop-up loop then does nothing because infinity is never less than anything,
+    and the function returns TRUE with `*out_t` infinite. Guard added after the loop, red-armed
+    by disabling it: `FAIL an overflowing period jump is refused rather than returned (!ok ||
+    isfinite(t))`, `tests: 3426 passed, 1 failed`. Restored: **3427 passed, 0 failed**.
+
+### Refuted with evidence, wave 6 — nothing changed
+
+- **`orbit.c`'s elliptic Kepler branch does not need a trust-region clamp.** The hyperbolic
+  branch clamps its Newton step to +/-1 with a comment about overflowing `cosh`; the elliptic
+  branch three lines earlier clamps nothing, and its derivative collapses toward zero near
+  e=1. But `tests/test_orbit.c` had only swept e up to 0.891 — the near-escape band a player's
+  own prograde burn produces was untested. Extended to 0.93 through 0.9999: worst residual
+  **elliptic 8.882e-16, hyperbolic 1.421e-14** — machine precision. Confirmed able to go red by
+  cutting the Newton loop from 24 iterations to 3 (worst elliptic residual **4.704e-01**).
+  `orbit.c` left alone; the extended sweep stays as the standing proof.
+- **A zero-mass weld cannot happen.** Traced the mass all the way back: `sim/part.c:140-141`
+  already refuses a non-positive `dry_mass` at the parser boundary in the NaN-safe spelling;
+  `sim/fuel.c:128-134` zeroes rather than overshoots negative; `phys/craftbody.c:126-139`'s
+  `weldSetMass` is only reached after `weldHull` returns `hn >= 3`. Nothing changed.
+- **The star-tile UV clamp is deliberate and already documented** in `gfx/atlas.h:138-142` as a
+  half-texel error on a 1 px star that "has not been looked at on a screen". Code and comment
+  agree; left alone, and NOT verified visually.
+
+22. **`scene/worldstore.c` and `scene/craftstore.c` — two more `remove()`-before-`rename()`
+    windows.** Both wrote the new save to a temp file, verified it, then
+    `remove(path); rename(tmp, path);` — between the two calls the previous save was already
+    gone and the replacement still under a temporary name, so any failure in that window lost
+    BOTH halves, despite a comment in both files promising the previous save was untouched.
+    Both now try the move first and only clear the destination if it is in the way, since FAT's
+    rename already refuses to overwrite.
+
+23. **`scene/flighthud.c` — the fuel and electricity screen was undefined behaviour on a
+    NaN.** `flightHudText` casts six flight-state floats straight to `int` (`(int)h->altitude`,
+    speed, vspeed, mass, heat, and the `x*100+0.5` percentage forms), UB on a non-finite value
+    and a garbage integer on ARM — on precisely the screen steve asked for to "monitor the
+    fuel, the electricity". `flightHudPanels` had the same problem the other way, a NaN
+    fraction becoming a NaN gauge width. Fixed at the boundary: both entry points now sanitise
+    a local copy (`hudSanitised`, twelve fields through `isfinite`, plus a NULL check), so
+    every present and future reader is covered by one guard. Zero is the substitute for all
+    twelve fields, since each is a magnitude or a 0..1 fraction whose zero already reads as
+    "nothing".
+
+24. **`net/updater.c` — 21 state writes now go through a barriered setter.** The comment
+    already promised the worker fills `s_msg`/`s_latest`/`s_assetUrl` before moving `s_state`,
+    but `volatile` only orders accesses to the volatile object itself, not the plain stores
+    into those three buffers — nothing stopped the main thread seeing `UPDATE_AVAILABLE` beside
+    last check's asset URL. Every write now goes through `setState()`, which puts a `__dsb()`
+    ahead of the store, the same discipline `debug/metrics.c` and `scene/craftstore.c` already
+    use.
+
+25. **`debug/metrics.c` — the draw-layer guard only checked one end.** The comment promised to
+    catch "a stray cast" and tested only the upper bound, so a cast of -1 indexed the layer
+    arrays backwards. Now an unsigned comparison on both sides, because devkitARM can give the
+    enum an unsigned underlying type under `-fshort-enums`, at which point `layer < 0` is a
+    compiler-known-always-false comparison and this tree is kept at zero warnings.
+
+26. **`scene/slots.c` — the active slot is now `volatile`.** Written on the main thread, read
+    on the save worker; an aligned word store on ARM11 cannot tear, but the compiler could
+    hoist the read out of the worker's loop and pin it to whichever slot was active when the
+    worker started, so a save begun before a slot change would finish writing into the OLD
+    slot's directory.
+
+27. **`gfx/atlas.c` — two `_Static_assert`s the star tile was relying on by luck.**
+    `paintStarTile` writes a fixed-size block at `(ATLAS_STAR_X, ATLAS_STAR_Y)` with no bounds
+    check of its own, safe only because `768 + 256 == 1024 == ATLAS_W` and
+    `0 + 256 == 256 == ATLAS_H` happen to hold today. Both relationships are now asserted at
+    compile time.
+
+28. **`scene/world.c` — a vertex budget that had stopped matching its own arrays.** Everything
+    on both screens draws out of ONE shared vertex buffer sized `MAX_VERTS`; an over-run has
+    never crashed (`push()` bounds each write) but silently starves whatever draws last — the
+    bottom-screen flight HUD, exactly the panel steve asked for. Two things had gone wrong,
+    quietly cancelling out against a shrinking margin: `MAX_PARTS` (16, a "Phase 4" relic)
+    still sized `PART_MAX_VERTS` and `PLUME_MAX_VERTS` while the arrays those budgets cover are
+    sized `CRAFT_PART_MAX` (160) — ten times the parts, the same budget; and THREE drawers had
+    no term in the sum at all: `sepfxEmit`, `evaEmit`, and the HUD's own
+    `flightHudPanels`/`flightHudText`. `MAX_PARTS` was deleted (no other user in the tree); the
+    two derived budgets now read `6 * CRAFT_PART_MAX`; the new terms are each derived from a
+    real constant — `SEPFX_MAX_VERTS` (192, from `sim/sepfx.h`), `EVA_MAX_VERTS` (78, the
+    actual count of `evaBar`/`evaQuad` calls), `HUD_PANEL_MAX_VERTS` (132, thirteen
+    unconditional rect/outline calls), `HUD_TEXT_MAX_VERTS` (3,318, from `flighthud.c`'s real
+    `char buf[48]` ceiling). MEASURED: **20,812 vertices (406.5 KB) -> 26,260 vertices
+    (512.9 KB)**, +5,448 verts (~+107 KB). Two smaller fixes rode along: `padPushQuad` and
+    `evaPushQuad` gained a whole-quad guard (`if (s_used + 6 > MAX_VERTS) return;`) rather than
+    relying on `push()`'s per-vertex check, which can tear a partial quad; and both had the
+    loose `(unsigned)(area < 0.0f ? 0.0f : area)` cast, false for NaN, now `!(area > 0.0f)`.
+    `buildFreshWorld` also never reset `s_landed[0]`, `s_fix[0]`, `s_bodyOrigin[0]` or
+    `s_bodyRot[0]`, reachable when `applyWorld` fails after writing `s_landed[0] = true` and the
+    recovery calls `buildFreshWorld`.
+
+### Refuted with evidence, wave 6 — `gfx/text.c`
+
+Flagged for casting possibly non-finite `scale`/`x`/`y` to int and for a missing NULL check on
+its string argument — real as described, and settled by walking all 102 call-site expressions
+across `title.c`, `editor.c`, `world.c` and `flighthud.c`: every `scale` is a compile-time
+constant, the only live-state `x`/`y` (the trajectory marker labels) are already guarded three
+times over between `sim/trajectory.c` and `sim/camera.c`, and every string argument is a
+literal, a table entry, or already null-checked at its one nullable source. Nothing changed;
+recorded so the next audit does not spend the same hours on it.
+
+### Verified — wave 6
+
+Host `make -f Makefile.host test` -> **`tests: 3612 passed, 0 failed`**, zero warnings. Device
+build clean, zero warnings under `-Wdouble-promotion`, across `world.c, atmosphere.c, damage.c,
+docking.c, gravity.c, rcs.c, uilayout.c, weld.c, worldsave.c, craftbody.c`.
+
+---
+
+### Wave 7 — the same NaN spelling again, a discarded return, and a save destroyed by its own recovery
+
+Wave 7 is the continuation of wave 6, into the modules wave 6 did not reach: `sim/fuel.c`,
+`sim/engine.c`, `sim/aero.c`, `sim/craft.c`, `sim/camera.c`, `sim/orbit.c`,
+`sim/trajectory.c`, `sim/thrust.c`, the rest of `gfx/`, `scene/world.c`, `scene/worldstore.c`,
+`scene/slots.c`, `scene/config.c`, `scene/title.c`, `scene/editor.c`, `net/updater.c`,
+`phys/craftbody.c` and `phys/b2c.cpp`. The house spelling stayed `!(x > 0.0f)`, with one
+nuance the wave had to learn: it is correct only for a field that must also reject zero — an
+optional capability field where zero is legitimate (a part with no battery) keeps the plain
+`< 0.0f` form, because the spelling follows the meaning of the field, not a rule applied by
+grep.
+
+29. **`sim/fuel.c`, `sim/engine.c`, `sim/aero.c`, `sim/craft.c` — the NaN holes on the thrust
+    path.** `craftGroupFuelBurn`'s `if (kg <= 0.0f)`, `craftGroupMassFlow`, the engine's
+    throttle `clamp01`, `aeroDrag`'s `rho <= 0.0f || vsq <= 0.0f`, and the two density
+    helpers — the whole chain from a throttle input to a force on a Box2D body, which does not
+    recover from a NaN impulse. Thirteen checks red before the fix:
+    ```
+    FAIL  a NaN burn request returns zero  (got nan, want 0.000000)
+    FAIL  ...and leaves the engine's tank bit-for-bit untouched
+    FAIL  a NaN air density gives zero drag, not NaN  (got -nan(ind))
+    tests: 3436 passed, 13 failed
+    ```
+    After: **`tests: 3449 passed, 0 failed`**. One check nearly passed for the wrong reason — a
+    reused, already-poisoned `CraftFuel` short-circuited before the function under test was
+    ever reached — caught by giving it a fresh struct.
+
+30. **`gfx/plumedraw.c`, `gfx/text.c`, `gfx/uidraw.c`, `gfx/trajdraw.c`.** `flameQuad`'s guard
+    made NaN-safe; `textDraw` now REFUSES (returns 0) on a non-finite x or y instead of casting
+    it, UB on ARM that yields a garbage integer rather than trapping; four `uidraw` guards
+    flipped; `trajdraw`'s three `*_on` flags now come from `emitRing`'s actual return value
+    instead of being asserted true.
+
+31. **`gfx/uidraw.c:122` and `gfx/plumedraw.c:80` — two inverse-polarity guards the first gfx
+    pass missed.** A later full sweep of the twelve `gfx/` files found the family had mostly
+    already been corrected and two were not. `uiDrawButton`'s `if (t <= 0.0f) return n;` became
+    `if (!(t > 0.0f)) return n;` — a NaN `thick` used to skip the "no bevel" early return and
+    write NaN straight into the shared vertex buffer, corrupting whatever geometry batched
+    after it; not reachable today, all five call sites pass a literal. `plumeDrawBuild`'s
+    `if (throttle < PLUME_MIN_THROTTLE)` became `if (!(throttle >= PLUME_MIN_THROTTLE))` — a
+    NaN throttle used to silently skip the documented "cheapest reject first" gate and run a
+    full per-engine pass instead of returning; `throttle` IS sim-derived (`craftBodyThrottle()`)
+    but `flameQuad`'s own finiteness guard a few lines later already blocked the NaN from the
+    vertex buffer, so this closes wasted work rather than a stomp.
+
+32. **`scene/world.c:4249` — a `craftBodyRebuild` return thrown away at the docking merge.**
+    The only one of the file's six `craftBodyRebuild` call sites that discarded the answer. It
+    cannot roll back — the incoming section's offsets are already rewritten into the survivor's
+    frame and the freed group id is already retired — so completing it is the only
+    self-consistent thing left; what the discarded `false` cost was the chance to NOTICE, not
+    the ability to recover. A single retry was added, placed AFTER `dropBody` (which hands a
+    whole Box2D world back to the heap, so the retry runs in materially different conditions),
+    with the pointer trap noted: `dropBody` swap-lasts, so `&s_body[ki == last ? di : ki]` is
+    what stays correct rather than lucky.
+
+33. **`scene/world.c` — an SOI trajectory label drawn with no ring under it.** The label loop
+    gated on an empty-string test alone, but `gfx/trajdraw.h` says a label draws only when its
+    OWN flag says so — `soi_initial` is written non-empty whenever there is a target at all, on
+    screen or not, three lines before any culling runs. The SOI caption was drawn every frame
+    it had a target, anchored to an unchecked projection. The string test stays alongside the
+    flag test; both now have to hold.
+
+34. **`scene/worldstore.{c,h}` + `scene/world.c` — a save destroyed by its own recovery.**
+    `worldStoreLoad` answers `false` for two different situations — no save, or a save that
+    cannot be used (truncated, corrupt, describing groups that no longer compile) — and
+    `world.c` correctly sent both to `buildFreshWorld`. The bug is at session end: `worldExit`
+    calls `worldStoreSave` unconditionally, writing the fresh pad world straight over the file
+    that failed to parse — one bad load and the player's world is gone permanently, with
+    nothing printed. New `worldStorePreserveUnusable()` renames the slot's `world.sav` to
+    `world.sav.bad` before the fresh save lands, checked at the call site (since
+    `worldStoreLoad`'s own failure guarantee has already zeroed `s_save`). A failed rename is
+    ignored (leaves the old behaviour, no worse); only ONE `.bad` per slot is kept. Same shape
+    as the wave-5/6 remove-before-rename family — try the move first. **NOT YET PROVEN ON A
+    SCREEN**: the settling check is a corrupt `world.sav`, a boot, an exit, and confirming
+    `world.sav.bad` exists beside a fresh save; queued, not yet run.
+
+35. **`scene/flighthud.c` and `scene/spike.c` — two colours drifted off `BRANDING.md`.**
+    flighthud's ALERT was `0.902/0.263/0.208`, now `0.898/0.282/0.302` = `#E5484D` — the
+    bus-dark warning wash, the weak-TWR text, the EVA-denied message and the "BUS DARK - NO
+    CONTROL" footer. `spike.c`'s Burn was `1.0/0.72/0.28`, now `1.0/0.604/0.235` = `#FF9A3C`
+    (benchmark scene only). Both checked against their surrounding comments first; neither
+    claimed the drift was deliberate.
+
+36. **`scene/title.c` — three defects.** Version rows overrunning their panel are now
+    truncated to `PANEL_MSG_COLS` (46) rather than wrapped, because the row's first space sits
+    right after the label and wrapping would push the whole version number onto the next line
+    and off the panel. Tapping an empty slot now clears `s_deleteArmed`. `titleInit()` unwinds
+    the atlas, font and VBO in reverse order on each failure path instead of leaking whichever
+    it had already taken.
+
+37. **`phys/craftbody.c` + `phys/b2c.cpp`.** `isfinite()` guards added to `craftBodySetState`,
+    `craftBodySetMotion` and `craftBodySetThrottle` — these REFUSE rather than substitute, since
+    a substituted position teleports the craft and a refused one keeps its last good state.
+    `weldSetMass`'s `<= 0.0f` flipped to the house spelling. `b2cWorldCreate` now uses
+    `new (std::nothrow)`, since a throwing `new` in a C++ TU called from C has nowhere to go.
+    `craftBodySplit` now `memset`s `dst` as its first statement, matching `craftBodyInit`, so
+    its two early-return refusals stop leaving the destination half-built.
+
+38. **`phys/craftbody.c`, `weldSetMass` — the guard's own comment named the fields it did not
+    check.** The mass fix above left a comment stating a NaN mass sailed through "along with
+    whatever NaN COM and inertia came with it" — and the code did not act on it. A finite
+    `w.mass` says nothing about `w.com` or `w.inertia`, which come from separate accumulators
+    and, for the COM, a division BY the mass total. `b2Body::SetMassData` stores the centre and
+    inertia verbatim, so a NaN centre makes every torque arm NaN and a NaN inertia makes the
+    angular solve NaN — the craft's rotation is gone, indistinguishable from the controls
+    dying, with nothing raised anywhere. Fixed with
+    `if (!isfinite(w.com.x) || !isfinite(w.com.y) || !isfinite(w.inertia)) return;`, on the
+    same "skip this update, fly on stale-but-real weight" reasoning as the mass guard. The
+    lesson kept alongside it: a fix comment that enumerates the values it is worried about is a
+    checklist, and this one listed three fields nobody had re-read.
+
+39. **`phys/craftbody.c` — three more NaN holes, the last stretch of pipe before Box2D.**
+    `craftBodySetSteer` (line 1191) and `craftBodySetTranslate` (line 1212) both clamped with
+    `if (s < -1.0f) s = -1.0f; if (s > 1.0f) s = 1.0f;`, both comparisons false for NaN, so the
+    clamp let a NaN through untouched into `cb->steer`/the translate fields; both now
+    `if (!isfinite(s)) return;`, matching `craftBodySetThrottle`'s already-fixed pattern.
+    `pushRcs` (line 761) had the inverse shape, `if (level[i] <= 0.0f) continue;`, which let a
+    NaN level through to be handed to `b2cBodyApplyForceLocal` as a live RCS force every step;
+    now `if (!(level[i] > 0.0f)) continue;`. None of the three reachable today — the steer and
+    translate call sites pass a literal D-pad value or a scaled circle-pad reading, and
+    `rcsSolve` only ever writes `0.0f` or `1.0f` into `level[]`.
+
+40. **`sim/thrust.c`, `thrustGimbalAngle` — a reported bug with a second, unreported defect
+    hiding above it.** Reported as the clamp shape (`if (command < -1.0f) ... if (command >
+    1.0f) ...`, both false for NaN); reading the reported lines turned up a second defect one
+    line above them, `if (range_rad <= 0.0f) return 0.0f;`, also false for NaN, so a NaN RANGE
+    fell through to `command * range_rad` too. The first attempted fix, `!(range_rad > 0.0f)`,
+    caught the NaN but not an infinite range (`+inf > 0` is true), which still multiplied out
+    to an infinite angle; shipped as `if (!isfinite(range_rad) || range_rad <= 0.0f) return
+    0.0f;` followed by `if (!isfinite(command)) return 0.0f;`. The return value drives
+    `thrustDirection`, which rotates the thrust unit vector and is handed to
+    `b2cBodyApplyForceLocal` every thrusting substep — a NaN force is stored verbatim and the
+    rocket simply stops being drawable, with nothing raised anywhere. Nine new checks in
+    `tests/test_thrust.c`, all red before the fix:
+    ```
+    FAIL  a NaN command comes back finite  (isfinite(thrustGimbalAngle(nan_f, range)))
+    FAIL  a NaN gimbal range comes back finite  (isfinite(thrustGimbalAngle(1.0f, nan_f)))
+    FAIL  an infinite command centres rather than saturating  (got 0.100000, want 0.000000, ...)
+    FAIL  an infinite gimbal range comes back finite  (isfinite(thrustGimbalAngle(1.0f, inf_f)))
+    tests: 3712 passed, 9 failed
+    ```
+    Restored: **`tests: 3721 passed, 0 failed`**. A deliberate behaviour change, stated so it is
+    not discovered later as a surprise: an infinite `command` used to saturate to full
+    deflection and now centres at 0.0 — one rule for all non-finite input rather than two.
+
+41. **`scene/editor.c` — a stale drag surviving the SELECT menu.** `dragEnd()` moved to the
+    `KEY_SELECT` PRESS handler, the single unbypassable choke point, rather than the close
+    sites — `selMenuUpdate` has THREE exits (KEY_B, case 0 RESUME, case 3 TITLE), not the two
+    the file's own comment claimed, which is exactly why the original fix had missed one.
+
+42. **`main.c` — a non-finite altitude no longer casts.** `(int)worldAltitudeM()` now renders
+    `"----"` instead of casting a possibly non-finite double, `APSIS_HUD_DEBUG` builds only;
+    that build was compiled with the flag to prove the changed line goes through a compiler.
+
+43. **`scene/slots.c` — a legacy migration that could never finish.** `slotsMigrateLegacy()`
+    moves `craft.txt` and `world.sav` independently but was guarded at the top by
+    `if (slotsHasCraft(0)) return;`, which tests only whether the craft arrived, with each
+    rename's result discarded. A migration that moves craft.txt and fails silently on
+    world.sav leaves the function returning immediately on every later boot, forever — the
+    world.sav bytes stranded at the old path nothing reads any more, the in-progress flight
+    functionally gone. The guard is now per-file, inside the loop, so a half-done migration
+    finishes on a later boot; the existence check IS the retry mechanism.
+
+44. **`scene/config.c` — settings destroyed by `fopen`.** `configWrite()` opened
+    `CONFIG_PATH` with `"wb"`, which truncates the previous good file to zero bytes on the
+    OPEN, before one byte of the replacement exists; a failed write or close then removed the
+    empty remnant. A full card during a volume change lost all four settings, including three
+    never touched that session, with nothing shown. Now write-aside-then-swap, following
+    `craftstore.c`'s `ioWrite()`.
+
+45. **`net/updater.c` — the updater could outlive the OS's request to close.**
+    `applyCommonOptions` set a connect timeout and a low-speed watchdog but never
+    `CURLOPT_TIMEOUT`, and `updaterExit()` reaps with an unbounded `threadJoin`, so a download
+    that is slow but ALIVE satisfies the low-speed floor forever and blocks teardown. Two
+    ceilings added, both sized from measurements: `UPDATER_TIMEOUT_CHECK_S` 60s (a check
+    fetches at most 128 KB); `UPDATER_TIMEOUT_INSTALL_S` 600s (`apsis.cia` measures 1,573,824
+    bytes, needing ~300s at a pessimistic 5 KB/s, above the 64 B/s low-speed floor). NOT
+    verified against a real slow connection.
+
+46. **`scene/title.c` — six unsynchronised cross-thread reads became one snapshot.**
+    `titleDraw()` read the updater's state six separate times while drawing one frame, so the
+    progress bar, percentage and message could each describe a different moment. Now
+    snapshotted once at the top of the frame into locals plus two bounded `snprintf` copies; a
+    seventh read (the progress-bar rect width) not originally flagged was found and folded in.
+
+47. **`scene/editor.c` — a truncated tile label now falls back to the last whole word.**
+    Emulator photographs showed FUEL-category tiles reading **"SMALL TAN"**, **"MEDIUM TA"**
+    and **"LARGE TAN"** — the documented glyph-cut rule working exactly as written, and still
+    reading as a rendering fault. Now, only when the glyph cut actually fired, the label backs
+    up to the last whole word ("SMALL TAN" -> "SMALL"), never when the space is at index 0
+    (which would blank the tile), and a single long word keeps the glyph cut. Filed as a
+    defect rather than polish because steve has already called clipped text a fault on the
+    update screen, and this is the same appearance.
+
+48. **`sim/camera.c` — three copies of `r <= 0.0`, and a guard nobody had tested with a
+    NaN.** `cameraUp`, `cameraPan`'s centre lift, and `cameraFollow`'s final clamp all used the
+    loose spelling against `camera.h`'s own documented +y fallback for "no defined up".
+    `cameraFollow`'s copy was the worst: control reaches that clamp with the position ALREADY
+    NaN, so a plain spelling fix is not enough — both `r < lo` and `r > r_max` are false, so the
+    clamp examines the NaN, agrees, and writes it straight back to `c->pos`. It now actively
+    pushes a non-finite position to the inner limit; dead centre is still left alone.
+    `cameraPan` also gained an `isfinite(th)` guard, since a finite radius at a NaN angle still
+    multiplies back out to a NaN position. RED, together with `sim/orbit.c` below:
+    ```
+    FAIL  a NaN VELOCITY component still gives finite elements
+    FAIL  a NaN camera position still has a finite up vector
+    FAIL  ...and it is the documented +y fallback (x)  (got nan, want 0.000000000)
+    FAIL  panning from a NaN position recovers to a finite one
+    FAIL  following from a NaN position does not store a NaN back
+    tests: 3544 passed, 6 failed
+    ```
+    Green: **`tests: 3550 passed, 0 failed`**.
+
+49. **`sim/orbit.c` — the reported fix was insufficient as reported.** An audit agent's
+    diagnosis named `v2 = wvLen2(v)` as the guard site; reading the function showed the
+    eccentricity vector uses `wvScale(v, rv)` — the vector `v` directly — so a NaN component
+    reaches `o.e` without ever passing through `v2`. The whole vector is sanitised at the top
+    instead, to zero rather than a clamped magnitude, since a craft at rest is a radial fall
+    this function already handles completely. Covered by the same red/green run as item 48.
+
+50. **`sim/trajectory.c` + `gfx/trajdraw.c` — a clip test that reported NaN geometry as
+    visible.** `trajSegmentVisible`'s Liang-Barsky test has all four slab comparisons come out
+    false for a NaN component, falling through to `return t0 <= t1`, still true. Fixed with a
+    single upfront `isfinite` gate, fail-closed. RED: four FAILs at `tests: 3550 passed, 4
+    failed`; green: `tests: 3554 passed, 0 failed`. `gfx/trajdraw.c` got a matching per-point
+    skip — not required for buffer safety, but without it one bad sample poisons `prev` and
+    drops two segments instead of one. Build-verified only.
+
+51. **`scene/world.c` — `padBar` and `evaBar` both spelled the length guard `len <= 0.0f`**
+    while `legBar`, the third identical function, already carried the correct form with the
+    same comment text above it — the fix that never travelled to its siblings. `padBar`'s
+    callers pass compile-time literals (unreachable); `evaBar`'s four callers derive from
+    `s_eva.step`, a live animation phase (not unreachable).
+
+52. **`scene/world.c`, `buildFreshWorld` — four session counters and a manoeuvre node left
+    stale.** The function resets eight counters and had skipped `s_touchdowns`, `s_liftoffs`,
+    `s_soiEnters` and `s_soiExits`, all read by the HUD — reachable the ordinary way: fly,
+    land, return to the builder, launch again, and the second flight reports the first
+    flight's numbers. `s_node` is the same omission with a bigger consequence: written
+    wholesale only by `applyWorld`, and never touched by `buildFreshWorld` or `worldInit`, so a
+    manoeuvre node planned on a previous flight stayed live and drew a planned burn for an
+    orbit that no longer existed, on a rocket still on the pad.
+
+53. **`scene/world.c`, `buildFreshWorld` — a SECOND call site that skipped the resets the
+    first one performs.** `buildFreshWorld` had one call site, inside `worldInit()`, until this
+    wave added a second: `destroyCrashed()`, the mid-session respawn handler inside
+    `worldUpdate()`, which runs with no `worldInit()` in between. Two statics were left stale
+    on that path. `dockingSceneReset()` was missing beside the existing `dockingLinksClear()` —
+    the persisted link table was cleared but not the in-progress `s_dockWeld`/`s_dockJoined`,
+    and since `dockingBodyOfGroup()` matches purely on the `.group` id with no generation or
+    epoch, a respawn followed by ordinary staging recreating the same group numbers could blend
+    the velocity and spin of two unrelated bodies through `craftBodySetMotion` — the exact
+    corruption the code's own comment already calls "far worse", fixed once for the
+    return-to-title path and missed here. And `evaReset(&s_eva)` — called at the other three
+    places a flight can begin — was missing too, so a player OUTSIDE the craft when it was
+    destroyed kept `s_eva.on` set, leaving the camera tracking a phantom astronaut with no
+    self-correction and no way back into the new craft short of quitting to the title. Fixed by
+    adding `dockingSceneReset();` beside the existing clear (not instead of it — the two are
+    complementary, verified by reading `dockingSceneReset`'s body first) and
+    `evaReset(&s_eva); s_evaFollowSeeded = false; s_evaDenied = 0;`. **NOT yet fired in-game**:
+    proven to compile and traced through real call sites, but nothing has yet crashed a craft
+    hard enough to hit `destroyCrashed()` on hardware or in the emulator.
+
+54. **`sim/aero.c` — three real defects found while measuring drag against seven physical
+    behaviours.** A new 57-check suite (drag opposing velocity, v-squared scaling, density
+    falling monotonically with altitude, zero velocity giving zero not NaN, linear
+    cross-section scaling, reentry heating matching drag*speed rather than an additive
+    control, and finiteness under abuse) turned up three finiteness holes beyond wave 7's own
+    NaN sweep. `unionSpans`'s comparisons are false for NaN, so a NaN part offset or rotation
+    behaved as "no update" in one direction and poisoned the cached cross-section in the
+    other — measured `axial=nan lateral=nan cd_axial=0 cd_lateral=0`, fixed with an `isfinite()`
+    skip-this-part guard in `aeroGroupCrossSection`; not reachable today, `craftfile.c`'s
+    `asFloat()` already rejects non-finite offsets at load. `aeroDrag`'s `vel / |vel|` gives
+    `inf / inf` = NaN component-wise for an infinite velocity, which the existing NaN-only guard
+    did not catch (measured `(-nan(ind), -nan(ind))`); fixed by adding `isinf(vsq)` to the
+    guard. **This one is live** — reachable whenever the craft's own velocity goes infinite,
+    which an integrator blow-up can produce. The same defect in `aeroCentreOfPressure` was
+    fixed identically. `tests: 3712 passed, 0 failed`, confirmed twice, plus a standalone
+    harness compiling only `aero.c` + `atmosphere.c` + `heating.c`.
+
+55. **`sim/aero.c` — `aeroDensity`'s `rho0` field was the one the earlier NaN hardening
+    missed.** `atmosphere.c` guards `height`, `scale_height`, `camera_radius`,
+    `ground_radius` and `radius`, but `rho0` is the only `Atmosphere` field consumed OUTSIDE
+    `atmosphere.c` — `aeroDensity` multiplies it in at the very end
+    (`return (float)(a->rho0 * atmosphereDensity(a, (double)altitude));`), so every guard that
+    file added returned a finite curve value and the multiply turned it back to NaN. An audit
+    scoped to a file cannot see a field that leaves it. Fixed with
+    `if (!isfinite(a->rho0)) return 0.0f;`. Invisible in play only by luck — the single
+    caller's own `!(rho > 0.0f)` guard happened to catch the NaN one call downstream.
+
+56. **`sim/gravity.c` — a correct guard held in place only by its own comment.**
+    `gravityAccel`'s guard is spelled `!(r > 0.0)`, with a comment stating the spelling exists
+    so a NaN radius fails the test — but `tests/test_aero.c` covered `r = 0.0` and `r = -1.0`
+    and never `r = NaN`, the one case the guard exists for. Added the missing check. RED
+    (reverting `gravity.c` to `r <= 0.0` alongside deleting the `rho0` guard above):
+    ```
+    FAIL  a NaN radius is guarded too  (got nan, want 0.000000000, ...)
+    FAIL  a NaN r returns 0, not a NaN  (gravityAccel(mu, (double)NAN) == 0.0)
+    FAIL  a NaN a->rho0 returns a finite density, not a NaN  (isfinite(aeroDensity(&a, 100.0f)))
+    tests: 3721 passed, 4 failed
+    ```
+    Restored: **`tests: 3725 passed, 0 failed`**. The new `rho0` checks ship with a positive
+    control (an untouched atmosphere must still read above 0.5 kg/m3 near the ground), so an
+    unconditional `return 0.0f;` could not have passed both checks.
+
+57. **`scene/world.c` — `MARKER_LABEL_MAX_VERTS` undercounted, and the marker RINGS had no
+    budget term at all.** The constant was `(15+15+1)*2*6`, priced for `char[16]` labels that
+    had since been widened to `char[24]` in an earlier pass and never repriced — a 192-vertex
+    undercount. Separately, the three trajectory marker rings (Ap, Pe, SOI — 48 verts each)
+    draw into the same shared buffer and were counted nowhere; only their text labels had a
+    term. A new `MARKER_RING_MAX_VERTS` now prices them, and three `_Static_assert`s were
+    added, each individually red-armed with its error captured before restoration. Neither
+    could corrupt memory (`push()` hard-bounds every write) — the failure mode was silent
+    starvation of whatever draws later in the shared span, which is the flight HUD.
+
+58. **`scene/editor.c` — `RAIL_W` 68 -> 72.** A captured frame showed `AERODYNAMIC` reading
+    as clipped against both walls of its category-rail button. Measured off the real frame
+    first: `AERODYNAMIC glyphs=11 nominal=66px inked x 4.3..71.2 button 4.0..72.0` — nothing
+    was actually clipped, eleven glyphs at 6px is 66px of ink in a 68px button, sitting one
+    pixel from each wall. Widened anyway, because a word touching both walls of its box reads
+    as clipped whether or not the renderer is at fault. The number that had to not move — the
+    column count — was checked, not assumed: `uiPaletteCols` is
+    `floor((w - gap) / (cell + gap))`; at `RAIL_W 68`, `w = 312`, `floor(304/74) = 4`; at
+    `RAIL_W 72`, `w = 308`, `floor(300/74) = 4`. Four columns either way. `RAIL_W 76` was
+    rejected even though it centres the label more tidily, because `floor(296/74)` lands
+    exactly on the integer boundary `4.0` — one float rounding from silently dropping a whole
+    column with no error raised. Confirmed later by two captured frames: COMMAND and UTILITY
+    both render four columns with every renamed label in full and visible margin either side
+    of `AERODYNAMIC`.
+
+59. **`scene/world.c` — `PLASMA_MAX_VERTS` was sized on a sentence that was never true, and
+    the fireball quad had no budget term at all.** The comment "the worst case is one glowing
+    body per frame" sized the constant, but the draw loop runs once per body with each glow
+    gated independently — several bodies glowing at once is not exotic, it is what
+    `heatInherit` produces on purpose when a fiery breakup splits a craft. The 8.4 fireball
+    quad was not undercounted, it was ABSENT from the sum entirely — up to
+    `WORLD_BODY_MAX * 6` vertices spent every breakup frame with nothing charged for it. Both
+    are now sized against `WORLD_BODY_MAX`, the same repair `PART_MAX_VERTS`/`PLUME_MAX_VERTS`
+    received in wave 6. Total cost 174 vertices (~3.5 KB). Not a memory-safety bug (every
+    builder bounds against the caller's `max`) — the cost was silent starvation of the flight
+    HUD, drawn last, during exactly the frames a breakup makes it matter most.
+
+60. **`scene/editor.c` — three more stale-budget and stale-state finds from a full
+    line-by-line re-read.** `editorInit` set `s_stagesDirty = true` and stopped, but the dirty
+    flag only promises a rebuild, it does not empty the list — so in the window before the
+    first update completes, `s_stages` still described the PREVIOUS visit's craft;
+    `s_stages.count = 0` now sits beside the dirty flag. `legPreviewQuad` was the only emitter
+    (of roughly thirty) in the file checking capacity against the fixed `MAX_VERTS_ATLAS`
+    instead of `MAX_VERTS - s_used`, the real remaining room, so it could return early —
+    dropping some landing-gear preview ghosts and not others — while every other emitter on
+    the same frame still had space; never corruption, since `push()` bounds on the real
+    `MAX_VERTS`. And `uiPaletteCols` documents 0 as a valid return for an invalid layout, which
+    every caller except the D-pad grid-navigation handler already checked before dividing —
+    that caller feeds `s_gridSel % cols`, undefined behaviour on an actual zero. Guarded,
+    though today's layout constants give `cols == 3` so nothing reaches it; falls back to 1
+    rather than dropping the press.
+
+61. **`data/parts.txt` — eight tile-label renames to resolve truncation collisions.** The
+    builder's tile-label rule (`source/scene/editor.c:3255-3292`) cuts at 9 glyphs and, once a
+    cut fires, backs up to the last whole word — so an adjective-first name like `Small Chute`
+    loses the noun it needs. Renamed noun-first: `docking_port` Docking Port -> Dock Port,
+    `docking_port_large` Docking Port L -> Dock Ring, `parachute_small` Small Chute -> Chute,
+    `parachute_large` Large Chute -> Big Chute, `legs_small` Small Legs -> Legs, `legs_large`
+    Large Legs -> Big Legs, `battery_large` Battery Bank -> Batt Bank, `probe_core_large`
+    Probe Core L -> Probe Bus. `label` is display-only (`sim/part.c:308`; saves reference part
+    ids), so every rename is save-compatible. `SLIM` (three tanks) and `SOLAR` (two panels)
+    remain first-word collisions separated only by their size lines, left alone deliberately
+    since size is the only real difference between them. Confirmed later by two captured
+    frames: COMMAND reads `COMMAND 2X2, LANDER, HEAVY 4X3, PROBE, PROBE BUS`; UTILITY reads
+    `RCS BLOCK, CHUTE 2X1, LEGS, DOCK PORT, BIG CHUTE, BIG LEGS 3X1, RCS, DROGUE, DOCK RING` —
+    every renamed label in full, none truncated.
+
+### Verified — wave 7
+
+Host suite reached **`tests: 3554 passed, 0 failed`** by the end of the NaN/camera/orbit/
+trajectory sweep, and **`tests: 3725 passed, 0 failed`** after the gravity/aeroDensity pass.
+Device build clean, zero warnings under `-Wdouble-promotion`. Real flight readouts on the
+emulator, read rather than inferred: on the pad, `FUEL 100% / THROTTLE 0% / ALT 48 m / SPD 0
+m/s / TWR 0.00 / MASS 2.8 t / SKIN 0 K / SUN 100%` — no negative, huge, NaN or infinite value
+on the screen steve asked for — with `FPS 59.83-60.77`, `FRAME 16.46-16.71 ms`, `WORK
+2.22-2.42 ms`. The FUEL grid shows exactly ten tanks with no restart or duplication,
+confirming the wave-6 `MAX_VERTS` fix stays fixed.
+
+### NOT verified, wave 7
+
+- The `worldStorePreserveUnusable()` fix (item 34) and the `buildFreshWorld` second-caller fix
+  (item 53) have not been fired against a real corrupt save or a real mid-session respawn, on
+  device or emulator.
+- Several of the world.c budget/state fixes (items 51, 52, 57, 59, 60) are compiled and
+  reasoned through real call sites but have no visual proof beyond the tile-label and RAIL_W
+  frames captured for items 58 and 61.
+- `net/updater.c`'s new timeout ceilings (item 45) are not verified against a real slow
+  connection.
+
+---
+
+## Phases 23 to 24 — what remains of the overnight brief
+
+Stated here so the shape is on record before the work starts, and so anything dropped is
+visibly dropped rather than quietly forgotten.
+
+**Phase 21 — the editor UI overhaul.** Buttons with a bevel and a pressed state, layout
+polish, and rounding `textDraw`'s x and y to whole pixels (`gfx/text.c:236-245`), which is
+the one live suspect for the blurry font he reported. His answer on the font itself was
+LEAVE IT ALONE, so this is sub-pixel placement only, not a new sheet.
+
+**Phase 22 — title, settings and the updater.** A settings scene for graphics, visual and
+audio. The title's fourth menu row does not fit without shrinking `BTN_STEP` / `BTN_H` or
+moving `BTN_HINT_Y` 226, and a new scene touches seven hardcoded dispatch sites in
+`main.c`. The updater needs its clipping fixed (`scene/title.c:840-854` and `1076`
+[target not conclusively located — the file has grown past 1,300 lines and no single
+current block is an unambiguous match; closest candidates are the P22 panel-layout
+comment at lines 153-165, which reads as already fixed, and the P24 wave-7 "textDraw has
+no clip rectangle" comment at lines 1300-1319, which documents a truncation workaround
+rather than a fix]), an
+explicit CHECK FOR UPDATE button that reports yes or no, and copy that distinguishes
+DOWNLOADING from INSTALLING.
+
+**Phase 23 — EVA.** An astronaut who leaves a crewed pod and walks around. Note the pod must
+be crewed: a probe core commands but carries nobody, which is why `partIsProbe` exists
+separately from `partIsCommand`.
+
+**Phase 24 — the bug audit, and the final verification pass.**
+
+**BLOCKED, and not to be worked around: the hardware batch H1-H60.** There is no physical
+3DS on this machine. Every phase above is verified on Azahar and by host tests, and Azahar
+is not a 3DS — it has a stub GPU timer, it runs at 25% speed, and it does not have the
+console's 128 MB ceiling or its real touch panel. `HARDWARE-TESTS.md` is his to run.

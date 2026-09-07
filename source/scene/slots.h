@@ -21,8 +21,9 @@
 void slotsSetActive(int slot);
 int  slotsActive(void);
 
-// True if the slot holds a saved craft. Opens and closes the file without reading it,
-// so it is cheap enough for a draw loop.
+// True if the slot has been USED — named, flown, or saved into. A slot the player named
+// and then left without saving a craft is still theirs and still shows its name.
+// Opens and closes the files without reading them, so it is cheap enough for a draw loop.
 bool slotsExists(int slot);
 
 // The slot's display name into `out` ("" when unnamed). `len` is out's size.

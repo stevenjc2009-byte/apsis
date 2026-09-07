@@ -2,8 +2,15 @@
 
 static inline float clamp01(float v)
 {
-	if (v < 0.0f) return 0.0f;
-	if (v > 1.0f) return 1.0f;
+	// P24, wave 7. `v < 0.0f` and `v > 1.0f` are both false for a NaN v — every comparison
+	// against NaN is false — so a NaN throttle or density_norm used to fall through this
+	// clamp unchanged and poison whatever multiplied it next (engineThrust, engineIsp).
+	// Flipped to `!(v > 0.0f)` / `!(v < 1.0f)`, which catch NaN the same way they catch an
+	// out-of-range value, and land it on 0 — inert, the same substitute heating.c and
+	// electric.c use for input with no sane physical meaning. Every finite in-range v still
+	// clamps exactly as before.
+	if (!(v > 0.0f)) return 0.0f;
+	if (!(v < 1.0f)) return 1.0f;
 	return v;
 }
 

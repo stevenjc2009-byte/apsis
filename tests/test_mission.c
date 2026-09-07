@@ -119,8 +119,16 @@ static void test_rejects_bad_input(void)
 	CHECK_TRUE("a NULL log has nothing", !missionHas(NULL, BODY_EARTH, MISSION_ARRIVED));
 	CHECK_EQ_INT("a NULL log scores zero", missionScore(NULL), 0);
 	CHECK_TRUE("a NULL log has no recent entry", missionRecent(NULL, 0) == NULL);
+	// SMOKE TEST, not a falsifiable check: missionInit(MissionLog *m) takes exactly one
+	// pointer, it is what is NULL here, and the function's whole body is `if (!m)
+	// return; memset(m, 0, sizeof(*m));` (source/sim/mission.c). There is no other
+	// pointer, return value, or static/global state left behind for a later CHECK to
+	// read — the call either returns having touched nothing, or it crashes, and a
+	// literal argument cannot turn a crash into a red CHECK line (the process would be
+	// gone before the next line ran). This line exists to exercise the call site and to
+	// record why a smarter literal was deliberately not written here.
 	missionInit(NULL);   // must not fault
-	CHECK_TRUE("missionInit(NULL) is survivable", true);
+	CHECK_TRUE("missionInit(NULL) is survivable (smoke test — see comment above)", true);
 }
 
 // Reading backwards is the whole point of the ring, and it is the only arithmetic here.
@@ -285,7 +293,11 @@ static void test_perfect_game(void)
 
 	CHECK_EQ_INT("a perfect game scores bodies times flags",
 	             missionScore(&m), BODIES_COUNT * MISSION_FLAG_COUNT);
-	CHECK_EQ_INT("which is the ceiling the HUD prints", missionScore(&m), 32);
+	// 40 since P5 added Jupiter and Saturn — ten bodies times four flags. The literal is
+	// deliberate and has to be hand-edited whenever the table grows: worldMissionMax()
+	// derives the HUD's ceiling from BODIES_COUNT so nothing can DRIFT, but a body added
+	// without anyone noticing the perfect score moved is exactly what this line catches.
+	CHECK_EQ_INT("which is the ceiling the HUD prints", missionScore(&m), 40);
 	CHECK_EQ_INT("every body visited", missionBodiesVisited(&m), BODIES_COUNT);
 	CHECK_TRUE("a perfect game is not a flyby of anything",
 	           !missionFlyby(&m, BODY_SUN) && !missionFlyby(&m, BODY_DEIMOS));

@@ -85,6 +85,16 @@ int damageFailedJoints(const Craft *c, const CraftFuel *f, int group,
 			continue;   // strength 0 is indestructible; see sim/part.h
 
 		const float load = damageJointForce(c, f, group, i, accel, gravity, group_thrust);
+
+		// P24, wave 7: the OPPOSITE polarity from this wave's other guards. Everywhere else
+		// a `<=`-shaped check lets a NaN through; here a NaN load would instead get treated
+		// as an OVERLOAD, because `load <= p->joint_strength` is false for NaN just like
+		// every other comparison, and "not <=" reads as "over the limit". Left unguarded, a
+		// NaN acceleration would report a phantom joint failure and break a part that never
+		// actually overloaded. isfinite() is checked explicitly, before the real strength
+		// comparison, rather than folded into it.
+		if (!isfinite(load))
+			continue;
 		if (load <= p->joint_strength)
 			continue;
 
